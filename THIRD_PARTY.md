@@ -29,8 +29,3 @@ three.js is released under the MIT License:
     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
     THE SOFTWARE.
-
-## Screenshots
-
-The city screenshot `docs/city_150m.jpg` shows map data © OpenStreetMap contributors,
-available under the Open Database License (ODbL).

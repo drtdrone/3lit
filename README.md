@@ -114,7 +114,7 @@ These keep tile-based GPUs (Apple) fast and cost nothing on desktop GPUs:
 ![warehouse](docs/warehouse.jpg)
 ![city at 150 m](docs/city_150m.jpg)
 
-Map data in the city screenshot © OpenStreetMap contributors (ODbL).
+Both scenes come from the flight simulator 3lit was built for (an indoor warehouse, and a virtual city seen from 150 m).
 
 ## License
 
