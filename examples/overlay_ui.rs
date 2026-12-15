@@ -41,7 +41,7 @@ impl Demo for Hud {
         self.last = Some(now);
         orbit(r, Vec3::new(0.0, 0.0, 2.0), 50.0, 18.0, 45.0, t)
     }
-    fn draw(&mut self, r: &mut Renderer, view: &View, shot: Option<&std::path::Path>) -> Result<(), String> {
+    fn draw(&mut self, r: &mut Renderer, view: &View, shot: Option<&std::path::Path>) -> Result<(), trilit::Error> {
         // Rebuild the triangles each frame into reused buffers (no allocation once they have grown).
         self.verts.clear(); self.idx.clear();
         let (x0, y0, w, h) = (16.0, 16.0, 2.0 * N as f32 + 16.0, 96.0);
@@ -63,4 +63,4 @@ impl Demo for Hud {
     }
 }
 
-fn main() -> Result<(), String> { run("trilit: overlay_ui", Hud { times: [0.0; N], k: 0, last: None, verts: vec![], idx: vec![], made_tex: false }) }
+fn main() -> Result<(), Box<dyn std::error::Error>> { run("trilit: overlay_ui", Hud { times: [0.0; N], k: 0, last: None, verts: vec![], idx: vec![], made_tex: false }) }

@@ -82,4 +82,4 @@ impl Demo for WaterGrass {
     }
 }
 
-fn main() -> Result<(), String> { run("trilit: water_grass", WaterGrass) }
+fn main() -> Result<(), Box<dyn std::error::Error>> { run("trilit: water_grass", WaterGrass) }

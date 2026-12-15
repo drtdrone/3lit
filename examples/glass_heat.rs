@@ -88,4 +88,4 @@ impl Demo for GlassHeat {
     }
 }
 
-fn main() -> Result<(), String> { run("trilit: glass_heat", GlassHeat { heat: None }) }
+fn main() -> Result<(), Box<dyn std::error::Error>> { run("trilit: glass_heat", GlassHeat { heat: None }) }

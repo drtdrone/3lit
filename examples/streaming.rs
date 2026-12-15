@@ -61,4 +61,4 @@ impl Demo for Stream {
     }
 }
 
-fn main() -> Result<(), String> { run("trilit: streaming", Stream { tiles: HashMap::new(), speed: 60.0 }) }
+fn main() -> Result<(), Box<dyn std::error::Error>> { run("trilit: streaming", Stream { tiles: HashMap::new(), speed: 60.0 }) }

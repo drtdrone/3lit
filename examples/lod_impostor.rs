@@ -112,4 +112,4 @@ impl Demo for Forest {
     }
 }
 
-fn main() -> Result<(), String> { run("trilit: lod_impostor", Forest) }
+fn main() -> Result<(), Box<dyn std::error::Error>> { run("trilit: lod_impostor", Forest) }

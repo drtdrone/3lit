@@ -50,7 +50,13 @@ See `examples/headless_shot.rs` for the full version without helpers.
 
 Conventions:
 
-- World coordinates are ENU (x east, y north, z up), in metres.
+- World coordinates are ENU (x east, y north, z up), in metres, right-handed.
+  Y-up assets (glTF, most engines, Three.js) convert with `trilit::axes`:
+  `y_up_to_enu` for vertices and normals, `y_up_world` or `y_up_transform` for
+  object transforms (the same rotation Blender applies on glTF import).
+- Errors are `trilit::Error`, an enum you can match on (surface, adapter,
+  device, worker thread, screenshot). It implements `std::error::Error`, and
+  converts to `String` for code that reports errors as text.
 - `View::view_proj` must be a reverse-Z infinite perspective
   (`Mat4::perspective_infinite_reverse_rh`).
 - Colours in materials and lights are linear; overlay colours are sRGB with premultiplied alpha.
@@ -87,10 +93,17 @@ All scenes are built in code; no asset files are needed.
 | `overlay` | `Frame`, `Vertex`, `Draw`, `TexId`, `TexWrite` |
 | `ext` | `ShaderExt`, `ExtBinding`, `ExtData`: shader extensions (contract in `src/ext.rs`) |
 | `world` | `PartId`, `PartDesc`, `GroupId`, `GroupDesc`, `GroupState`, `HIDDEN` |
+| `axes` | ENU and Y-up conversion: `Y_UP_TO_ENU`, `ENU_TO_Y_UP`, `y_up_to_enu`, `y_up_world`, `y_up_transform` |
+| `Error` | Error enum returned by renderer creation and `frame` |
 | `merge`, `lod` | Static batching and level-of-detail building, run before `set_scene` |
 
-Material modes 0 to 5 belong to the renderer (standard, tree leaves, tree bark,
-height-map terrain, impostor, water). Extensions use mode 6 and above.
+Mode 0 is the general material that any ordinary model uses: base colour or
+texture, metalness, emission, alpha cut or blend, double-sided, unlit. Modes 1
+to 5 are built-in special cases you only use on purpose (tree leaves, tree
+bark, height-map terrain, impostor, water). Extensions use mode 6 and above.
+
+There is no model file loader in the crate. You fill `Scene` from your own
+loader; `axes` covers the axis change.
 
 ## Design rules
 
@@ -99,7 +112,10 @@ These keep tile-based GPUs (Apple) fast and cost nothing on desktop GPUs:
 - No `discard` in opaque shaders. Alpha-cut materials draw a depth pre-pass,
   then shade only equal depth.
 - No allocation inside a frame. Adding and removing parts happens between frames.
-- MSAA is off on Metal; the scene copy is available only without MSAA.
+- MSAA is off by default on Metal, where the multisample targets cost a lot
+  of tile memory and bandwidth. Turn it on with
+  `Options { tune: Tune { msaa: Some(true), ..Default::default() }, .. }`.
+  The scene copy (refraction, heat haze) currently needs MSAA off.
 
 ## Status
 
@@ -107,7 +123,7 @@ These keep tile-based GPUs (Apple) fast and cost nothing on desktop GPUs:
 
 - Indoor scenes need pre-baked lighting (`Scene::bake`); there is no dynamic indoor light yet.
 - Water has no large ocean waves or shore foam yet.
-- Error messages are plain strings.
+- No model file loader (glTF and others): you convert into `Scene` yourself.
 
 ## Screenshots
 

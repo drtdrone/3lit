@@ -17,7 +17,7 @@ fn cube() -> (Vec<Vertex>, Vec<u32>) {
     (v, i)
 }
 
-fn main() -> Result<(), String> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out = std::env::args().nth(1).unwrap_or_else(|| "headless_shot.png".into());
     let (w, h) = (1280, 720);
     let mut r = Renderer::new_headless((w, h), &Options::default())?;

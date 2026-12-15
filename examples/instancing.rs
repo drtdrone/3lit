@@ -42,4 +42,4 @@ impl Demo for Swarm {
     }
 }
 
-fn main() -> Result<(), String> { run("trilit: instancing", Swarm { id: None, seeds: vec![], mats: vec![] }) }
+fn main() -> Result<(), Box<dyn std::error::Error>> { run("trilit: instancing", Swarm { id: None, seeds: vec![], mats: vec![] }) }

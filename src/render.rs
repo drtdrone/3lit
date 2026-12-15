@@ -333,13 +333,13 @@ impl Progress {
 struct Opened { adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue, wt: WindowTarget, tinfo: String, ov: crate::overlay::Painter }
 /// While heavy pipelines are built, only overlay is drawn to the window surface (that one pipeline is prebuilt by the thread that opened the device; the renderer reuses it)
 struct Splash { device: wgpu::Device, queue: wgpu::Queue, wt: WindowTarget, ov: crate::overlay::Painter }
-enum StartState { Opening(std::sync::mpsc::Receiver<Result<Opened, String>>), Building(Splash, std::sync::mpsc::Receiver<Result<Renderer, String>>), Done }
+enum StartState { Opening(std::sync::mpsc::Receiver<Result<Opened, crate::Error>>), Building(Splash, std::sync::mpsc::Receiver<Result<Renderer, crate::Error>>), Done }
 
 /// Window renderer under construction. Meanwhile draw renders the loading screen (overlay), and poll returns the finished renderer
 pub struct Starting { state: StartState, opt: Options, progress: Arc<Progress> }
 impl Starting {
     /// Result when done, None if not yet (does not wait). Once the device is open, heavy pipeline creation is handed to another thread
-    pub fn poll(&mut self) -> Option<Result<Renderer, String>> {
+    pub fn poll(&mut self) -> Option<Result<Renderer, crate::Error>> {
         use std::sync::mpsc::TryRecvError;
         match std::mem::replace(&mut self.state, StartState::Done) {
             StartState::Opening(rx) => match rx.try_recv() {
@@ -350,28 +350,28 @@ impl Starting {
                     if let Err(e) = std::thread::Builder::new().name("renderer-build".into()).spawn(move || {
                         let ph = Target::Headless(HeadlessTarget::new(&device, (1, 1)));
                         let _ = tx.send(Renderer::build(adapter, device, queue, ph, tinfo, &opt, Some(desc), Some(&pr)));
-                    }) { return Some(Err(e.to_string())); }
+                    }) { return Some(Err(crate::Error::Thread(e))); }
                     self.state = StartState::Building(Splash { device: o.device, queue: o.queue, wt: o.wt, ov: o.ov }, brx);
                     None
                 }
                 Ok(Err(e)) => Some(Err(e)),
                 Err(TryRecvError::Empty) => { self.state = StartState::Opening(rx); None }
-                Err(_) => Some(Err("device thread ended".into())),
+                Err(_) => Some(Err(crate::Error::ThreadEnded("device"))),
             },
             StartState::Building(sp, rx) => match rx.try_recv() {
                 Ok(Ok(mut r)) => { self.progress.set(Stage::Ready, 0); r.attach_window(sp.wt, sp.ov); Some(Ok(r)) }
                 Ok(Err(e)) => Some(Err(e)),
                 Err(TryRecvError::Empty) => { self.state = StartState::Building(sp, rx); None }
-                Err(_) => Some(Err("renderer build thread ended".into())),
+                Err(_) => Some(Err(crate::Error::ThreadEnded("renderer build"))),
             },
-            StartState::Done => Some(Err("already finished".into())),
+            StartState::Done => Some(Err(crate::Error::AlreadyFinished)),
         }
     }
     pub fn progress(&self) -> (Stage, u32, u32) { self.progress.get() }
     /// Can the loading screen be drawn (is the device open)? If not, do not build a UI frame (texture updates would be lost)
     pub fn can_draw(&self) -> bool { matches!(self.state, StartState::Building(..)) }
     /// Draw the loading screen (background = clear (linear), overlay on top). Returns false if the device is not open yet (nothing drawn)
-    pub fn draw(&mut self, ui: Ui, clear: [f32; 3]) -> Result<bool, String> {
+    pub fn draw(&mut self, ui: Ui, clear: [f32; 3]) -> Result<bool, crate::Error> {
         let StartState::Building(sp, _) = &mut self.state else { return Ok(false) };
         // Upload textures even if the surface cannot be acquired (the producer sends only changed parts, so they must not be dropped)
         let Some(t) = sp.wt.get(&sp.device)? else { sp.ov.write_textures(&sp.device, &sp.queue, &ui); sp.ov.free(&ui); return Ok(true) };
@@ -421,20 +421,20 @@ struct Desc { format: wgpu::TextureFormat, size: (u32, u32), dpr: f32, late: boo
 
 impl Renderer {
     /// Renderer that draws to a window (same as new_window)
-    pub fn new(window: Arc<Window>, opt: &Options) -> Result<Self, String> { Self::new_window(window, opt) }
+    pub fn new(window: Arc<Window>, opt: &Options) -> Result<Self, crate::Error> { Self::new_window(window, opt) }
     /// Renderer that draws to a window: the target decides whether the surface is decoupled from display sync (default unless vsync) and late acquire
-    pub fn new_window(window: Arc<Window>, opt: &Options) -> Result<Self, String> {
+    pub fn new_window(window: Arc<Window>, opt: &Options) -> Result<Self, crate::Error> {
         let instance = crate::backend::gpu::instance(opt.backends);
-        let surface = instance.create_surface(window.clone()).map_err(|e| match opt.backends { Some(b) => format!("GPU backend {b:?} is not available here ({e})"), None => e.to_string() })?;
+        let surface = instance.create_surface(window.clone()).map_err(|source| crate::Error::Surface { backends: opt.backends, source })?;
         let (adapter, device, queue) = crate::backend::gpu::open(&instance, Some(&surface), opt.exit_on_gpu_error)?;
         let (wt, tinfo) = WindowTarget::new(surface, window, &adapter, &device, opt.vsync, opt.max_latency, opt.tune.uncapped, opt.tune.late_acquire);
         Self::build(adapter, device, queue, Target::Window(wt), tinfo, opt, None, None)
     }
     /// Start creating a window renderer on another thread (only the surface is created on this thread). During device open and pipeline compile (DX12 FXC: tens of seconds)
     /// the caller can keep handling window events (so Windows does not mark the window "Not Responding"). Starting::poll returns it when done
-    pub fn start_window(window: Arc<Window>, opt: &Options) -> Result<Starting, String> {
+    pub fn start_window(window: Arc<Window>, opt: &Options) -> Result<Starting, crate::Error> {
         let instance = crate::backend::gpu::instance(opt.backends);
-        let surface = instance.create_surface(window.clone()).map_err(|e| match opt.backends { Some(b) => format!("GPU backend {b:?} is not available here ({e})"), None => e.to_string() })?;
+        let surface = instance.create_surface(window.clone()).map_err(|source| crate::Error::Surface { backends: opt.backends, source })?;
         let opt = opt.clone();
         let progress = Arc::new(Progress::default());
         let (tx, rx) = std::sync::mpsc::channel();
@@ -447,11 +447,11 @@ impl Renderer {
                 Ok(Opened { adapter, device, queue, wt, tinfo, ov })
             })();
             let _ = tx.send(r);
-        }).map_err(|e| e.to_string())?;
+        }).map_err(crate::Error::Thread)?;
         Ok(Starting { state: StartState::Opening(rx), opt, progress })
     }
     /// Windowless renderer (regression tests, sensor images). Size = pixels, device scale 1. Capture via frame's shot
-    pub fn new_headless(size: (u32, u32), opt: &Options) -> Result<Self, String> {
+    pub fn new_headless(size: (u32, u32), opt: &Options) -> Result<Self, crate::Error> {
         let instance = crate::backend::gpu::instance(opt.backends);
         let (adapter, device, queue) = crate::backend::gpu::open(&instance, None, opt.exit_on_gpu_error)?;
         let ht = HeadlessTarget::new(&device, size);
@@ -459,7 +459,7 @@ impl Renderer {
     }
     /// If desc is given, target values come from desc (window surface is added later with attach_window). Pipeline count is reported to progress
     #[allow(clippy::too_many_arguments)]
-    fn build(adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue, target: Target, tinfo: String, opt: &Options, desc: Option<Desc>, progress: Option<&Progress>) -> Result<Self, String> {
+    fn build(adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue, target: Target, tinfo: String, opt: &Options, desc: Option<Desc>, progress: Option<&Progress>) -> Result<Self, crate::Error> {
         let desc = desc.unwrap_or(Desc { format: target.format(), size: target.size(), dpr: target.dpr(), late: target.late() });
         let format = desc.format;
         if let Some(p) = progress { p.set(Stage::Shaders, 14 + 3); }
@@ -1000,7 +1000,7 @@ impl Renderer {
     pub fn aspect(&self) -> f32 { let (w, h) = self.target.size(); w as f32 / h as f32 }
 
     /// Draw and present one frame. Without view, draws without a scene (start screen). With shot, saves that frame as PNG (only when surface copy is possible)
-    pub fn frame(&mut self, view: Option<&View>, ui: Option<Ui>, shot: Option<&std::path::Path>) -> Result<(), String> {
+    pub fn frame(&mut self, view: Option<&View>, ui: Option<Ui>, shot: Option<&std::path::Path>) -> Result<(), crate::Error> {
         self.pump_uploads();
         let t0 = std::time::Instant::now();
         let uncap = self.target.uncap();
@@ -1200,7 +1200,7 @@ impl Renderer {
             let bgra = matches!(self.target.format(), wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Bgra8Unorm);
             let mut px = Vec::with_capacity((w * h * 4) as usize);
             for y in 0..h { let row = &data[(y * bpr) as usize..(y * bpr + w * 4) as usize]; for c in row.chunks(4) { if bgra { px.extend_from_slice(&[c[2], c[1], c[0], 255]); } else { px.extend_from_slice(&[c[0], c[1], c[2], 255]); } } }
-            image::save_buffer(path, &px, w, h, image::ColorType::Rgba8).map_err(|e| e.to_string())?;
+            image::save_buffer(path, &px, w, h, image::ColorType::Rgba8).map_err(crate::Error::Shot)?;
         }
         Ok(())
     }

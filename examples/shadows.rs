@@ -45,4 +45,4 @@ impl Demo for Shadows {
     }
 }
 
-fn main() -> Result<(), String> { run("trilit: shadows", Shadows { env: Env::default() }) }
+fn main() -> Result<(), Box<dyn std::error::Error>> { run("trilit: shadows", Shadows { env: Env::default() }) }

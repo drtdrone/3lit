@@ -32,4 +32,4 @@ impl Demo for Hello {
     }
 }
 
-fn main() -> Result<(), String> { run("trilit: hello_cube", Hello { cube: None }) }
+fn main() -> Result<(), Box<dyn std::error::Error>> { run("trilit: hello_cube", Hello { cube: None }) }

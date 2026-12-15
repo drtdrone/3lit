@@ -2,6 +2,9 @@
 //! The caller (app) creates the window and passes it to `render::Renderer::new`, then each frame passes a `View` (view and projection) and the 2D overlay triangles (`overlay`).
 /// Re-exported so callers use the same wgpu version for its types (texture formats etc.)
 pub use wgpu;
+pub mod axes;
+pub mod error;
+pub use error::Error;
 pub mod quality;
 pub mod options;
 pub mod ext;

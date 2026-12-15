@@ -51,7 +51,7 @@ impl WindowTarget {
         let info = format!("{present_mode:?}, max latency {max_latency}, present modes {:?}", caps.present_modes);
         (Self { surface, config, window, can_copy, uncap, late, last_present: Instant::now(), period: 1.0 / 60.0, pending: None }, info)
     }
-    pub(crate) fn get(&mut self, device: &wgpu::Device) -> Result<Option<wgpu::SurfaceTexture>, String> {
+    pub(crate) fn get(&mut self, device: &wgpu::Device) -> Result<Option<wgpu::SurfaceTexture>, crate::Error> {
         if let Some(t) = self.pending.take() { return Ok(Some(t)); }
         match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) => Ok(Some(t)),
@@ -59,7 +59,7 @@ impl WindowTarget {
             wgpu::CurrentSurfaceTexture::Suboptimal(t) => { self.surface.configure(device, &self.config); Ok(Some(t)) }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => Ok(None),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => { self.surface.configure(device, &self.config); Ok(None) }
-            wgpu::CurrentSurfaceTexture::Validation => Err("acquire surface: validation error".into()),
+            wgpu::CurrentSurfaceTexture::Validation => Err(crate::Error::Acquire),
         }
     }
 }
@@ -111,7 +111,7 @@ impl Target {
         match self { Target::Window(w) => !(late && w.uncap) || shot || w.last_present.elapsed().as_secs_f32() >= w.period * 0.9, Target::Headless(_) => true }
     }
     /// Get the image to draw. None = the surface was reconfigured, so skip this frame
-    pub fn get(&mut self, device: &wgpu::Device) -> Result<Option<Out>, String> {
+    pub fn get(&mut self, device: &wgpu::Device) -> Result<Option<Out>, crate::Error> {
         match self {
             Target::Window(w) => Ok(w.get(device)?.map(|t| Out { view: t.texture.create_view(&Default::default()), surf: Some(t) })),
             Target::Headless(h) => Ok(Some(Out { view: h.view.clone(), surf: None })),

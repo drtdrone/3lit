@@ -30,7 +30,7 @@ pub trait Demo {
     /// Called every frame with the time in seconds. Returns the camera.
     fn update(&mut self, r: &mut Renderer, t: f32) -> View;
     /// Draws one frame. Override to pass a 2D overlay.
-    fn draw(&mut self, r: &mut Renderer, view: &View, shot: Option<&std::path::Path>) -> Result<(), String> { r.frame(Some(view), None, shot) }
+    fn draw(&mut self, r: &mut Renderer, view: &View, shot: Option<&std::path::Path>) -> Result<(), trilit::Error> { r.frame(Some(view), None, shot) }
 }
 
 pub struct Args { pub shot: Option<PathBuf>, pub frames: u32, pub size: (u32, u32) }
@@ -50,7 +50,7 @@ pub fn args() -> Args {
 }
 
 /// Runs a demo: headless with `--shot`, otherwise in a window (Esc closes).
-pub fn run<D: Demo + 'static>(title: &str, mut demo: D) -> Result<(), String> {
+pub fn run<D: Demo + 'static>(title: &str, mut demo: D) -> Result<(), Box<dyn std::error::Error>> {
     let a = args();
     if let Some(shot) = a.shot.clone() {
         let mut r = Renderer::new_headless(a.size, &Options { vsync: false, ..demo.options() })?;
@@ -66,22 +66,22 @@ pub fn run<D: Demo + 'static>(title: &str, mut demo: D) -> Result<(), String> {
         println!("saved {}", shot.display());
         return Ok(());
     }
-    let el = EventLoop::new().map_err(|e| e.to_string())?;
+    let el = EventLoop::new()?;
     let mut app = App { title: title.into(), size: a.size, demo, win: None, r: None, t0: Instant::now(), err: None };
-    el.run_app(&mut app).map_err(|e| e.to_string())?;
+    el.run_app(&mut app)?;
     app.err.map_or(Ok(()), Err)
 }
 
-struct App<D: Demo> { title: String, size: (u32, u32), demo: D, win: Option<Arc<Window>>, r: Option<Renderer>, t0: Instant, err: Option<String> }
+struct App<D: Demo> { title: String, size: (u32, u32), demo: D, win: Option<Arc<Window>>, r: Option<Renderer>, t0: Instant, err: Option<Box<dyn std::error::Error>> }
 
 impl<D: Demo> ApplicationHandler for App<D> {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.win.is_some() { return; }
         let attrs = Window::default_attributes().with_title(&self.title).with_inner_size(winit::dpi::PhysicalSize::new(self.size.0, self.size.1));
-        let w = match el.create_window(attrs) { Ok(w) => Arc::new(w), Err(e) => { self.err = Some(e.to_string()); el.exit(); return; } };
+        let w = match el.create_window(attrs) { Ok(w) => Arc::new(w), Err(e) => { self.err = Some(e.into()); el.exit(); return; } };
         match Renderer::new_window(w.clone(), &self.demo.options()) {
             Ok(mut r) => { let sc = self.demo.scene(); r.set_scene(&sc); self.demo.setup(&mut r); self.r = Some(r); }
-            Err(e) => { self.err = Some(e); el.exit(); return; }
+            Err(e) => { self.err = Some(e.into()); el.exit(); return; }
         }
         self.win = Some(w);
         self.t0 = Instant::now();
@@ -94,7 +94,7 @@ impl<D: Demo> ApplicationHandler for App<D> {
             WindowEvent::RedrawRequested => if let Some(r) = &mut self.r {
                 let t = self.t0.elapsed().as_secs_f32();
                 let view = self.demo.update(r, t);
-                if let Err(e) = self.demo.draw(r, &view, None) { self.err = Some(e); el.exit(); }
+                if let Err(e) = self.demo.draw(r, &view, None) { self.err = Some(e.into()); el.exit(); }
             },
             _ => {}
         }

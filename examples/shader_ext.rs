@@ -62,4 +62,4 @@ impl Demo for Ext {
     }
 }
 
-fn main() -> Result<(), String> { run("trilit: shader_ext", Ext) }
+fn main() -> Result<(), Box<dyn std::error::Error>> { run("trilit: shader_ext", Ext) }

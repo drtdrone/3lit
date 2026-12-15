@@ -56,4 +56,4 @@ impl Demo for SkyFog {
     }
 }
 
-fn main() -> Result<(), String> { run("trilit: sky_fog", SkyFog) }
+fn main() -> Result<(), Box<dyn std::error::Error>> { run("trilit: sky_fog", SkyFog) }
