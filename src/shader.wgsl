@@ -1,0 +1,609 @@
+// Extension materials (ext.rs) may use screen derivatives inside branches: derivatives are computed the same as outside the branch; only the uniformity check is disabled
+diagnostic(off, derivative_uniformity);
+// Draw shader. No tone mapping; the sRGB surface does the output conversion.
+// Indoor: no sun or sky light; baked illuminance (floor map -> detail map -> spatial grid) x luminaire color x Lambert (1/π) + emission.
+// Outdoor: sun (shadow map, follows the camera) + hemisphere light, Lambert (1/π) + emission, fog (exponential is 1 − exp(−σ distance), linear is smoothstep).
+struct Frame {
+  view_proj: mat4x4<f32>,
+  floor0: vec4<f32>,
+  vol0: vec4<f32>,
+  vols: vec4<f32>,
+  lamp: vec4<f32>,
+  detr: vec4<f32>, // detail map lookup range (X0, Y0, 1/(X1−X0), 1/(Y1−Y0))
+  dets: vec4<f32>, // (1/atlas width, 1/atlas height, on, 0)
+  sun_dir: vec4<f32>,  // xyz toward the sun (ENU), w = 1 outdoor
+  sun_col: vec4<f32>,  // sun color x intensity, w = shadows on
+  hemi_sky: vec4<f32>,
+  hemi_gnd: vec4<f32>,
+  fog: vec4<f32>,      // x mode (0 none, 1 linear, 2 exponential), y near or σ, z far
+  fog_col: vec4<f32>,
+  cam: vec4<f32>,      // camera position
+  cam_fwd: vec4<f32>,
+  zenith: vec4<f32>,
+  horizon: vec4<f32>,
+  sun_disc: vec4<f32>, // w = sun visible
+  cloud: vec4<f32>,    // w = overcast layer
+  macro_lo: vec4<f32>,
+  macro_hi: vec4<f32>,
+  shadow_vp: mat4x4<f32>,
+  inv_vp: mat4x4<f32>,
+  shadow_px: vec4<f32>, // (1/shadow map size, depth bias, normal bias m, screen height pixels / (2 tan(fov/2)))
+  water: vec4<f32>,     // (time s, wind direction x, y (ENU), wave slope = waterSlope(wind speed))
+  water2: vec4<f32>,    // x = capillary ripple slope variance (capillaryVar), y = river time s
+  shadow_vp2: mat4x4<f32>, // far shadow cascade
+  shadow_px2: vec4<f32>,   // (normal bias m, depth bias, cascade count, 0)
+};
+struct Mat {
+  base: vec4<f32>,
+  emissive: vec4<f32>, // w = metalness
+  flags: vec4<f32>,    // x = 0 no texture, 1 UV texture, 2 image surface (three-direction projection in part coordinates); y = tile length [m]; z = brightness scale; w = alpha cut
+  photo: vec4<f32>,    // x = rotate 90°, y = per-object offset, z = unlit, w = ground (macro variation)
+  extra: vec4<f32>,    // x = priority pull (distance ratio), y = mode (0 default, 1 tree leaves, 2 tree bark, 3 heightmap terrain, 4 tree impostor, 5 water), z, w = switch to impostor (screen size [part m/pixel], band fraction) / for water z = kind (1 lake, 2 river, 3 sea)
+  imp: vec4<f32>,      // impostor (half extent, center height, 0, variant) / for water (shallow water color rgb, turbidity) / for extension modes defined by the extension
+  ext: array<vec4<f32>, 22>, // extension material values (mode 6 and up, ext.rs)
+};
+@group(0) @binding(0) var<uniform> fr: Frame;
+@group(0) @binding(1) var t_floor: texture_2d<f32>;
+@group(0) @binding(2) var t_vola: texture_3d<f32>;
+@group(0) @binding(3) var t_volb: texture_3d<f32>;
+@group(0) @binding(4) var s_lin: sampler;
+@group(0) @binding(5) var t_det: texture_2d<f32>;
+@group(0) @binding(6) var t_meta: texture_2d<f32>;
+@group(0) @binding(7) var t_idx: texture_2d<f32>;
+@group(0) @binding(10) var t_macro: texture_2d<f32>;
+@group(1) @binding(0) var<uniform> mat: Mat;
+@group(1) @binding(1) var t_base: texture_2d<f32>;
+@group(1) @binding(2) var s_rep: sampler;
+@group(0) @binding(8) var t_shadow: texture_depth_2d;
+@group(0) @binding(9) var s_cmp: sampler_comparison;
+
+struct VIn {
+  @location(0) pos: vec3<f32>,
+  @location(1) nrm: vec3<f32>,
+  @location(2) uv: vec2<f32>,
+  @location(7) col: vec4<f32>,
+  @location(3) m0: vec4<f32>,
+  @location(4) m1: vec4<f32>,
+  @location(5) m2: vec4<f32>,
+  @location(6) m3: vec4<f32>,
+  @location(8) icol: vec4<f32>,
+  @location(9) ext: vec4<f32>,  // vertex value used by extension materials
+};
+struct VOut {
+  @builtin(position) @invariant clip: vec4<f32>, // same depth as the alpha-cut material depth pre-pass (Equal compare)
+  @location(0) wpos: vec3<f32>,
+  @location(1) nrm: vec3<f32>,
+  @location(2) uv: vec2<f32>,
+  @location(3) lp: vec3<f32>,   // position and normal in part coordinates (Y-up axes: x, up, −y), for image surfaces
+  @location(4) ln: vec3<f32>,
+  @location(5) vo: vec3<f32>,   // per-object image offset (0-1)
+  @location(6) col: vec4<f32>,  // vertex color x instance color
+};
+
+// Indoor: no vertex color varying and no outdoor lighting. Indoor scenes can have many triangles (8.8 M in the test scene), so even one varying or shader size alone drops fps by 20 %
+struct VOutI {
+  @builtin(position) clip: vec4<f32>,
+  @location(0) wpos: vec3<f32>,
+  @location(1) nrm: vec3<f32>,
+  @location(2) uv: vec2<f32>,
+  @location(3) lp: vec3<f32>,
+  @location(4) ln: vec3<f32>,
+  @location(5) vo: vec3<f32>,
+};
+
+// Fixed material kind (pipeline constant): per-material pipelines bake in MODE and GROUND so the shader compiler
+// removes branches of other materials (with all materials in one shader, every face pays the register and branch cost). −1 = read the material value (mat) at run time
+override MODE: f32 = -1.0;
+override GROUND: f32 = -1.0;
+fn mmode() -> f32 { if (MODE >= 0.0) { return MODE; } return mat.extra.y; }
+fn mground() -> f32 { if (GROUND >= 0.0) { return GROUND; } return mat.photo.w; }
+
+fn vary(m3: vec4<f32>) -> vec3<f32> {
+  // per-object image offset: hash of the object position (Y-up coordinates) rounded to 1 dm
+  let k = floor(vec3<f32>(m3.x, m3.z, -m3.y) * 10.0 + 0.5);
+  return fract(sin(vec3<f32>(dot(k, vec3<f32>(12.9898, 78.233, 37.719)), dot(k, vec3<f32>(39.346, 11.135, 83.155)), dot(k, vec3<f32>(73.156, 52.235, 9.151)))) * 43758.5453);
+}
+
+@vertex
+fn vs_in(v: VIn) -> VOutI {
+  let m = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+  let w = m * vec4<f32>(v.pos, 1.0);
+  var o: VOutI;
+  o.clip = fr.view_proj * w;
+  o.clip.z = o.clip.z * (1.0 + mat.extra.x);
+  o.wpos = w.xyz;
+  o.nrm = (m * vec4<f32>(v.nrm, 0.0)).xyz;
+  o.uv = v.uv;
+  o.lp = vec3<f32>(v.pos.x, v.pos.z, -v.pos.y);
+  o.ln = vec3<f32>(v.nrm.x, v.nrm.z, -v.nrm.y);
+  o.vo = vary(v.m3);
+  return o;
+}
+
+// Tree mesh fraction (near 1 to 0 impostor): switch distance D = switch screen size x screen scale x tree scale; the switch happens in the band before it (fraction extra.w). Mesh and impostor use the same value
+fn tree_mix(v: VIn) -> f32 {
+  if (mat.extra.z <= 0.0) { return 1.0; }
+  let scl = max(length(v.m0.xyz), max(length(v.m1.xyz), length(v.m2.xyz)));
+  let D = mat.extra.z * fr.shadow_px.w * scl;
+  return 1.0 - smoothstep(D * (1.0 - mat.extra.w), D, distance(fr.cam.xyz, v.m3.xyz));
+}
+// Per-pixel threshold (interleaved gradient noise): the mesh draws only pixels with threshold < fraction, the impostor only pixels with threshold >= fraction, so the two share coverage in the overlap band
+fn swap_noise(p: vec2<f32>) -> f32 { return fract(52.9829189 * fract(dot(floor(p), vec2<f32>(0.06711056, 0.00583715)))); }
+// Per-mode vertex color (tree leaves and bark, summer): instance color x = per-tree color jitter (−1..1), vertex color a = baked shading
+fn tree_col(v: VIn) -> vec4<f32> {
+  let t = v.icol.x;
+  let ao = v.col.a;
+  if (mmode() < 1.5) {
+    var c = vec3<f32>(0.9 + 0.2 * (t * 0.5 + 0.5));
+    c = mix(c, c * vec3<f32>(1.12, 1.05, 0.8), max(t, 0.0) * 0.4);
+    return vec4<f32>(c * (0.62 + 0.38 * ao) * 1.15, 1.0);
+  }
+  return vec4<f32>(vec3<f32>((0.92 + 0.12 * t) * (0.55 + 0.45 * ao)), 1.0);
+}
+
+// Impostor: the quad faces the camera. Camera direction into tree body coordinates -> hemi-octahedral cell, blend four neighboring cells.
+// Cell layout (variant v is 2 x 2, cell (i, j) is row j from the top). Body-coordinate Y-up axes (x, up, z) = ENU (x, −z, y)
+fn imp_vs(v: VIn) -> VOut {
+  var o: VOut;
+  let sxz = length(v.m0.xyz); let sy = length(v.m2.xyz);
+  let R = mat3x3<f32>(v.m0.xyz / sxz, v.m1.xyz / sxz, v.m2.xyz / sy);
+  let half = mat.imp.x; let cy = mat.imp.y;
+  let ctr = v.m3.xyz + vec3<f32>(0.0, 0.0, cy * sy);
+  let b = transpose(R) * normalize(fr.cam.xyz - ctr);
+  var l3 = vec3<f32>(b.x, b.z, -b.y);
+  l3.y = max(l3.y, 0.02); l3 = normalize(l3);
+  let l1 = abs(l3.x) + abs(l3.y) + abs(l3.z);
+  let oc = vec2<f32>(l3.x, l3.z) / l1;
+  let hv = vec2<f32>(oc.x + oc.y, oc.x - oc.y);
+  let gq = clamp((hv * 0.5 + 0.5) * 8.0 - 0.5, vec2<f32>(0.0), vec2<f32>(7.0));
+  let fq = floor(gq);
+  let fd = R * vec3<f32>(l3.x, -l3.z, l3.y);
+  var upv = vec3<f32>(0.0, 0.0, 1.0);
+  if (fd.z > 0.999) { upv = R * vec3<f32>(0.0, 1.0, 0.0); }
+  let rgt = normalize(cross(upv, fd)); let up2 = cross(fd, rgt);
+  let q = (rgt * v.uv.x * sxz + up2 * v.uv.y * sy) * 2.0 * half;
+  let wp = ctr + q;
+  let m = tree_mix(v);
+  o.clip = fr.view_proj * vec4<f32>(wp, 1.0);
+  if (m > 0.999) { o.clip = vec4<f32>(0.0, 0.0, 0.0, 1.0); } // near tree: collapse the quad to a point (not drawn)
+  o.wpos = wp;
+  // quad normal shaped like a round crown (center = toward the camera, sideways and up toward the edges)
+  o.nrm = normalize(fd + q / half * 0.8);
+  let vi = i32(mat.imp.w);
+  let off = vec2<f32>(f32(vi % 2), f32(vi / 2)) * 8.0;
+  let loc = vec2<f32>(v.uv.x + 0.5, 0.5 - v.uv.y);
+  o.uv = (off + fq + loc) / 16.0;
+  o.col = vec4<f32>(fq, min(fq + vec2<f32>(1.0), vec2<f32>(7.0)));
+  o.lp = vec3<f32>(loc, v.icol.x);
+  o.ln = vec3<f32>(gq - fq, m);
+  o.vo = vec3<f32>(off, 0.0);
+  return o;
+}
+fn imp_frag(i: VOut) -> vec4<f32> {
+  let g0 = dpdx(i.uv); let g1 = dpdy(i.uv);
+  let s = 1.0 / 16.0;
+  let w = i.ln.xy;
+  // pull inward from cell edges (half a pixel at the mip level) so neighboring cells (other view directions) do not bleed in through mip filtering
+  let mp = max(0.0, log2(max(length(g0), length(g1)) * 1024.0));
+  let mg = 0.5 * exp2(mp) / 64.0;
+  let lc = clamp(i.lp.xy, vec2<f32>(mg), vec2<f32>(1.0 - mg));
+  let t = mix(mix(textureSampleGrad(t_base, s_rep, (i.vo.xy + i.col.xy + lc) * s, g0, g1), textureSampleGrad(t_base, s_rep, (i.vo.xy + i.col.zy + lc) * s, g0, g1), w.x),
+              mix(textureSampleGrad(t_base, s_rep, (i.vo.xy + i.col.xw + lc) * s, g0, g1), textureSampleGrad(t_base, s_rep, (i.vo.xy + i.col.zw + lc) * s, g0, g1), w.x), w.y);
+  let sz = vec2<f32>(textureDimensions(t_base));
+  let mip = max(0.0, log2(max(length(g0 * sz), length(g1 * sz))));
+  var col = t.rgb / max(t.a, 0.02);
+  let a = clamp(t.a * (1.0 + mip * 0.5), 0.0, 1.0);
+  let tint = i.lp.z;
+  let leafy = clamp((col.g - max(col.r, col.b) * 0.95) * 10.0, 0.0, 1.0);
+  col = mix(col, col * (0.9 + 0.2 * (tint * 0.5 + 0.5)), leafy);
+  col = mix(col, col * vec3<f32>(1.12, 1.05, 0.8), max(tint, 0.0) * 0.4 * leafy);
+  return vec4<f32>(col, a);
+}
+
+@vertex
+fn vs(v: VIn) -> VOut {
+  if (mmode() > 3.5 && mmode() < 4.5) { return imp_vs(v); }
+  let m = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+  let w = m * vec4<f32>(v.pos, 1.0);
+  var o: VOut;
+  o.clip = fr.view_proj * w;
+  // priority: with infinite reverse-Z, depth = near plane / distance, so multiplying clip.z by (1 + p) equals dividing distance by (1 + p) (screen position unchanged)
+  o.clip.z = o.clip.z * (1.0 + mat.extra.x);
+  o.wpos = w.xyz;
+  o.nrm = (m * vec4<f32>(v.nrm, 0.0)).xyz; // no object scale (objects are assumed to have rotation and translation only)
+  o.uv = v.uv;
+  o.col = v.col * vec4<f32>(v.icol.rgb, 1.0);
+  if (mmode() > 2.5 && mmode() < 3.5) {
+    // heightmap terrain: vertex color = (color outside grass, grass fraction), uv.x = large mountain shadow (blended in at 140-200 m outside the shadow map). Grass pattern tile is 10 m
+    let f = 1.0 - 0.5 * v.uv.x * smoothstep(140.0, 200.0, distance(w.xyz, fr.cam.xyz));
+    o.col = v.col * f;
+    o.uv = w.xy / 10.0;
+  } else if (mmode() > 0.5 && mmode() < 2.5) { o.col = tree_col(v); o.vo = vec3<f32>(tree_mix(v), 0.0, 0.0); }
+  o.lp = vec3<f32>(v.pos.x, v.pos.z, -v.pos.y);
+  o.ln = vec3<f32>(v.nrm.x, v.nrm.z, -v.nrm.y);
+  if (mmode() < 0.5 || mmode() > 2.5) { o.vo = vary(v.m3); }
+  ext_vs(v, &o);
+  return o;
+}
+
+// One detail map: illuminance only when the normal matches the map direction and the cell depth matches; otherwise −1
+// Map header: m0 = (u0, v0, 1/cell, layer count), m1 = (nu, nv, reference plane, direction), m2 = (atlas x, atlas y, depth tolerance, 0)
+fn det_map(idf: f32, uv: vec2<f32>, dc: f32) -> f32 {
+  if (idf < 0.0) { return -1.0; }
+  let row = i32(idf);
+  let m0 = textureLoad(t_meta, vec2<i32>(0, row), 0);
+  let m1 = textureLoad(t_meta, vec2<i32>(1, row), 0);
+  let m2 = textureLoad(t_meta, vec2<i32>(2, row), 0);
+  let f = (uv - m0.xy) * m0.z;
+  if (f.x < 0.0 || f.y < 0.0 || f.x >= m1.x || f.y >= m1.y) { return -1.0; }
+  let t = (dc - m1.z) * m1.w;
+  let tol2 = m2.z * m2.z;
+  let fl = floor(f);
+  let fc = clamp(f, vec2<f32>(0.5), m1.xy - vec2<f32>(0.5));
+  for (var l = 0; l < 6; l++) {
+    if (f32(l) >= m0.w) { break; }
+    let y0 = m2.y + f32(l) * m1.y;
+    let td = textureLoad(t_det, vec2<i32>(vec2<f32>(m2.x, y0) + fl), 0).g;
+    let e = t - td;
+    if (td >= 0.0 && e * e < tol2) { return textureSampleLevel(t_det, s_lin, (vec2<f32>(m2.x, y0) + fc) * fr.dets.xy, 0.0).r; }
+  }
+  return -1.0;
+}
+fn indoor_det(ep: vec3<f32>, en: vec3<f32>) -> f32 {
+  if (fr.dets.z < 0.5) { return -1.0; }
+  var c = 0.0; var dc = 0.0; var sel = 0.0; var uv = vec2<f32>(0.0);
+  if (en.z > 0.8) { c = 4.0; uv = ep.xy; dc = ep.z; sel = (ep.y - fr.detr.y) * fr.detr.w; }
+  else if (abs(en.x) > 0.8) { c = step(en.x, 0.0); uv = ep.yz; dc = ep.x; sel = (ep.x - fr.detr.x) * fr.detr.z; }
+  else if (abs(en.y) > 0.8) { c = 2.0 + step(en.y, 0.0); uv = ep.xz; dc = ep.y; sel = (ep.y - fr.detr.y) * fr.detr.w; }
+  else { return -1.0; }
+  if (sel < 0.0 || sel >= 1.0) { return -1.0; }
+  let ids = textureLoad(t_idx, vec2<i32>(i32(floor(sel * 1024.0)), i32(c)), 0);
+  var r = det_map(ids.x, uv, dc);
+  if (r < 0.0) { r = det_map(ids.y, uv, dc); }
+  if (r < 0.0) { r = det_map(ids.z, uv, dc); }
+  if (r < 0.0) { r = det_map(ids.w, uv, dc); }
+  return r;
+}
+
+fn indoor_irr(p: vec3<f32>, n: vec3<f32>) -> f32 {
+  let fuv = (p.xy - fr.floor0.xy) * fr.floor0.zw;
+  if (p.z < 0.08 && n.z > 0.8 && all(fuv > vec2<f32>(0.0)) && all(fuv < vec2<f32>(1.0))) {
+    return textureSampleLevel(t_floor, s_lin, fuv, 0.0).r;
+  }
+  let dt = indoor_det(p, n);
+  if (dt >= 0.0) { return dt; }
+  let q = (p + n * 0.5 - fr.vol0.xyz) * fr.vols.xyz;
+  let a = textureSampleLevel(t_vola, s_lin, q, 0.0);
+  let b = textureSampleLevel(t_volb, s_lin, q, 0.0);
+  let n2 = n * n;
+  return n2.x * select(a.g, a.r, n.x > 0.0) + n2.y * select(a.a, a.b, n.y > 0.0) + n2.z * select(b.g, b.r, n.z > 0.0);
+}
+
+// 3×3 comparison average for cascade c. The cascade maps are side by side (nc cascades), so x is scaled into its cell
+fn shadow_pcf(uv: vec2<f32>, d: f32, c: f32, nc: f32) -> f32 {
+  let t = fr.shadow_px.x;
+  var s = 0.0;
+  for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
+    let u = uv + vec2<f32>(f32(x), f32(y)) * t;
+    s += textureSampleCompareLevel(t_shadow, s_cmp, vec2<f32>((c + u.x) / nc, u.y), d);
+  } }
+  return s / 9.0;
+}
+fn shadow_at(p: vec3<f32>, n: vec3<f32>) -> f32 {
+  if (fr.sun_col.w < 0.5) { return 1.0; }
+  let nc = max(fr.shadow_px2.z, 1.0);
+  let q = fr.shadow_vp * vec4<f32>(p + n * fr.shadow_px.z, 1.0);
+  let uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
+  // with two cascades, exclude one and a half texels at the cell edge so the neighbor cell is not read (with one, use the map up to its edge as before)
+  let m = select(0.0, 1.5 * fr.shadow_px.x, nc > 1.5);
+  let in0 = all(uv > vec2<f32>(m)) && all(uv < vec2<f32>(1.0 - m)) && q.z <= 1.0;
+  var s0 = 1.0;
+  if (in0) { s0 = shadow_pcf(uv, q.z + fr.shadow_px.y, 0.0, nc); }
+  if (nc < 1.5) { return s0; }
+  // blend into the far cascade over the outer 15 % of the near cascade
+  let e = max(abs(q.x), abs(q.y));
+  let w = select(1.0, smoothstep(0.85, 1.0 - 2.0 * m, e), in0);
+  if (w <= 0.0) { return s0; }
+  let q2 = fr.shadow_vp2 * vec4<f32>(p + n * fr.shadow_px2.x, 1.0);
+  let uv2 = vec2<f32>(q2.x * 0.5 + 0.5, 0.5 - q2.y * 0.5);
+  var s1 = 1.0;
+  if (all(uv2 > vec2<f32>(m)) && all(uv2 < vec2<f32>(1.0 - m)) && q2.z <= 1.0) {
+    s1 = shadow_pcf(uv2, q2.z + fr.shadow_px2.y, 1.0, nc);
+    // fade shadows out at the far cascade edge (avoid a hard cutoff line)
+    s1 = mix(s1, 1.0, smoothstep(0.85, 1.0, max(abs(q2.x), abs(q2.y))));
+  }
+  return mix(s0, s1, w);
+}
+
+fn sky_color(d: vec3<f32>) -> vec3<f32> {
+  let sd = fr.sun_dir.xyz;
+  let s = max(dot(d, sd), 0.0);
+  var col = mix(fr.horizon.rgb, fr.zenith.rgb, pow(max(d.z, 0.0), 0.55));
+  col += fr.sun_disc.rgb * (pow(s, 48.0) * 0.32 + pow(s, 6.0) * 0.07) * fr.sun_disc.w;
+  col = mix(col, fr.cloud.rgb * mix(0.85, 1.0, max(d.z, 0.0)), fr.cloud.w * 0.6 * smoothstep(0.0, 0.2, d.z));
+  let disc = smoothstep(0.99935, 0.9997, s);
+  col = mix(col, fr.sun_disc.rgb, disc * sqrt(fr.sun_disc.w) * (1.0 - 0.6 * fr.cloud.w));
+  return col;
+}
+
+fn fog_mix(c: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
+  let v = p - fr.cam.xyz;
+  var f = 0.0;
+  if (fr.fog.x > 1.5) { f = 1.0 - exp(-fr.fog.y * length(v)); }
+  else if (fr.fog.x > 0.5) { f = smoothstep(fr.fog.y, fr.fog.z, dot(v, fr.cam_fwd.xyz)); }
+  return mix(c, fr.fog_col.rgb, f);
+}
+
+// Opaque faces use the entry point without discard (fs): any discard in a shader prevents Apple GPU hidden surface removal (HSR),
+// which makes triangle-heavy indoor scenes more than 2x slower. Only alpha-cut materials use fs_cut.
+@fragment
+fn fs(i: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> { return shade(i, ff); }
+
+// Tree leaves: scale alpha by mip level so leaves do not vanish as alpha blurs in far mips (a *= 1 + mip x 0.35)
+fn leaf_alpha(i: VOut, a: f32) -> f32 {
+  if (mmode() < 0.5 || mmode() > 1.5) { return a; }
+  let sz = vec2<f32>(textureDimensions(t_base));
+  let dx = dpdx(i.uv * sz); let dy = dpdy(i.uv * sz);
+  let mip = max(0.0, 0.5 * log2(max(dot(dx, dx), dot(dy, dy))));
+  return a * (1.0 + mip * 0.35);
+}
+// Alpha-cut materials (leaves, impostors, bark switch band) draw twice: depth only first (discarding by alpha cut and switch pattern), then color only for pixels at the same depth (Equal), with no discard.
+// Apple GPUs cannot do hidden surface removal with discarding shaders and would light every overlapping leaf, so the expensive shading runs only once on visible pixels
+@fragment
+fn fs_cut_pre(i: VOut) -> @location(0) vec4<f32> {
+  if (mmode() > 3.5) {
+    if (imp_frag(i).a < mat.flags.w || swap_noise(i.clip.xy) < i.ln.z) { discard; }
+    return vec4<f32>(0.0);
+  }
+  let a = surface(mat.base * i.col, i.uv, i.lp, i.ln, i.vo).a;
+  if (leaf_alpha(i, a) < mat.flags.w) { discard; }
+  if (mmode() > 0.5 && mmode() < 2.5 && swap_noise(i.clip.xy) >= i.vo.x) { discard; }
+  return vec4<f32>(0.0);
+}
+@fragment
+fn fs_cut_eq(i: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
+  if (mmode() > 3.5) { let t = imp_frag(i); return vec4<f32>(fog_mix(sunlit(t.rgb, normalize(i.nrm), i.wpos), i.wpos), 1.0); }
+  return vec4<f32>(shade(i, ff).rgb, 1.0);
+}
+
+@fragment
+fn fs_cut(i: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
+  if (mmode() > 3.5) {
+    let t = imp_frag(i);
+    if (t.a < mat.flags.w || swap_noise(i.clip.xy) < i.ln.z) { discard; }
+    return vec4<f32>(fog_mix(sunlit(t.rgb, normalize(i.nrm), i.wpos), i.wpos), 1.0);
+  }
+  let c = shade(i, ff);
+  if (leaf_alpha(i, c.a) < mat.flags.w) { discard; }
+  if (mmode() > 0.5 && mmode() < 2.5 && swap_noise(i.clip.xy) >= i.vo.x) { discard; }
+  return c;
+}
+
+// Under MSAA instead of alpha cut: sharpen alpha to a one-pixel-wide ramp around the threshold for sample coverage (same form as alpha-to-coverage).
+// No discard, so Apple GPU hidden surface removal is less disrupted
+fn a2c(a: f32) -> f32 { return clamp((a - mat.flags.w) / max(fwidth(a), 1e-4) + 0.5, 0.0, 1.0); }
+@fragment
+fn fs_a2c(i: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
+  let c = shade(i, ff);
+  return vec4<f32>(c.rgb, a2c(leaf_alpha(i, c.a)));
+}
+
+@fragment
+fn fs_in(i: VOutI, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> { return shade_in(i, ff); }
+
+@fragment
+fn fs_in_cut(i: VOutI, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
+  let c = shade_in(i, ff);
+  if (c.a < mat.flags.w) { discard; }
+  return c;
+}
+@fragment
+fn fs_in_a2c(i: VOutI, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
+  let c = shade_in(i, ff);
+  return vec4<f32>(c.rgb, a2c(c.a));
+}
+
+fn shade_in(i: VOutI, ff: bool) -> vec4<f32> {
+  var n = normalize(i.nrm);
+  if (!ff) { n = -n; }
+  let base = surface(mat.base, i.uv, i.lp, i.ln, i.vo);
+  let irr = indoor_irr(i.wpos, n);
+  return vec4<f32>(base.rgb * (1.0 - mat.emissive.w) * irr * fr.lamp.rgb * 0.31830988618 + mat.emissive.rgb, base.a);
+}
+
+/// Material color x texture. Texture coordinates: UV for UV textures; for image surfaces, three-direction projection in part coordinates (top and bottom faces = (x, −z), vertical faces = (horizontal, height))
+fn surface(b: vec4<f32>, uv0: vec2<f32>, lp: vec3<f32>, ln: vec3<f32>, vo: vec3<f32>) -> vec4<f32> {
+  var base = b;
+  var uv = uv0;
+  if (mat.flags.x > 1.5) {
+    let ia = abs(ln);
+    if (ia.y >= ia.x && ia.y >= ia.z) { uv = vec2<f32>(lp.x, -lp.z); } else if (ia.x > ia.z) { uv = vec2<f32>(-lp.z, lp.y); } else { uv = vec2<f32>(lp.x, lp.y); }
+    if (mat.photo.x > 0.5) { uv = uv.yx; }
+    uv = uv / mat.flags.y;
+    if (mat.photo.y > 0.5) { if (vo.z > 0.5) { uv.x = -uv.x; } uv = uv + vo.xy; }
+  }
+  let tex = textureSample(t_base, s_rep, uv);
+  if (mat.flags.x > 1.5) { base = vec4<f32>(base.rgb * tex.rgb * mat.flags.z, base.a); }
+  else if (mat.flags.x > 0.5) { base = base * tex; }
+  return base;
+}
+
+// Sun (shadow map) + hemisphere light, Lambert
+fn sunlit(d: vec3<f32>, n: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
+  let ndl = max(dot(n, fr.sun_dir.xyz), 0.0);
+  let sh = select(1.0, shadow_at(p, n), ndl > 0.0);
+  let hemi = mix(fr.hemi_gnd.rgb, fr.hemi_sky.rgb, n.z * 0.5 + 0.5);
+  return d * (fr.sun_col.rgb * ndl * sh + hemi) * 0.31830988618;
+}
+
+fn shade(i: VOut, ff: bool) -> vec4<f32> {
+  { var eo = vec4<f32>(0.0); if (ext_shade(i, ff, &eo)) { return eo; } }
+  if (mmode() > 4.5 && mmode() < 5.5) { return water(i, ff); }
+  var n = normalize(i.nrm);
+  if (!ff) { n = -n; }
+  var base: vec4<f32>;
+  if (mmode() > 2.5 && mmode() < 3.5) { base = vec4<f32>(i.col.rgb + i.col.a * textureSample(t_base, s_rep, i.uv).rgb, 1.0); }
+  else { base = surface(mat.base * i.col, i.uv, i.lp, i.ln, i.vo); }
+  let diffuse = base.rgb * (1.0 - mat.emissive.w);
+  var d = diffuse;
+  // ground macro variation: a prebuilt 256² texture read at two scales (173 m, 1130 m), strength 0.6. Layer count depends on quality tier (macro_hi.w)
+  if (mground() > 0.5 && fr.macro_hi.w > 0.5) {
+    let tp = vec2<f32>(i.wpos.x, -i.wpos.y);
+    var mc = textureSample(t_macro, s_rep, tp / 173.0).r;
+    if (fr.macro_hi.w > 1.5) { mc = mc * 0.6 + textureSample(t_macro, s_rep, tp / 1130.0 + vec2<f32>(0.37, 0.61)).r * 0.4; }
+    d = d * mix(vec3<f32>(1.0), mix(fr.macro_lo.rgb, fr.macro_hi.rgb, smoothstep(0.2, 0.8, mc)), 0.6);
+  }
+  // extension: paint the ground (outdoor ground material only), change the surface (false = this pixel transparent; alpha 0 instead of discard preserves hidden surface removal for opaque faces)
+  if (mground() > 0.5) { d = ext_ground(i.wpos.xy, d); }
+  var alpha = base.a;
+  if (!ext_surface(i, &d, &alpha)) { return vec4<f32>(0.0); }
+
+  var c: vec3<f32>;
+  if (mat.photo.z > 0.5) { c = base.rgb; }
+  else { c = sunlit(d, n, i.wpos) + mat.emissive.rgb; }
+  return vec4<f32>(fog_mix(c, i.wpos), alpha);
+}
+
+// Sky: full-screen triangle at the far plane (reverse-Z depth 0). View direction from the inverse camera matrix
+struct SkyOut { @builtin(position) clip: vec4<f32>, @location(0) ndc: vec2<f32> };
+@vertex
+fn vs_sky(@builtin(vertex_index) k: u32) -> SkyOut {
+  let p = vec2<f32>(f32((k << 1u) & 2u) * 2.0 - 1.0, f32(k & 2u) * 2.0 - 1.0);
+  var o: SkyOut; o.clip = vec4<f32>(p, 0.0, 1.0); o.ndc = p; return o;
+}
+@fragment
+fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
+  // inv_vp = inverse of view-projection without camera position (camera = origin): a point on the near plane is the direction
+  let a = fr.inv_vp * vec4<f32>(i.ndc, 1.0, 1.0);
+  let d = normalize(a.xyz / a.w);
+  var c = sky_color(d);
+  // exponential fog (light haze) turns the background into the horizon color (the sky layer has no fog)
+  return vec4<f32>(c, 1.0);
+}
+
+// Shadow map: depth only, from the sun direction
+struct ShOut { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex
+fn vs_shadow(v: VIn) -> ShOut {
+  let m = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+  var o: ShOut; o.clip = fr.shadow_vp * (m * vec4<f32>(v.pos, 1.0)); o.uv = v.uv; return o;
+}
+@fragment
+fn fs_shadow(i: ShOut) {
+  if (mat.flags.w > 0.0 && mat.flags.x > 0.5 && mat.flags.x < 1.5) {
+    if (mat.base.a * textureSample(t_base, s_rep, i.uv).a < mat.flags.w) { discard; }
+  }
+}
+
+// ---------- Water. Vertex color = (depth m, flow x, flow y [m/s, ENU], foam) ----------
+// Lake: four wave layers at the wind direction and +35°, −25°, +70° (wavelengths 1.7, 0.9, 0.37, 0.13 m, deep-water phase speed); layers finer than one screen cell are removed and their variance goes into roughness (Toksvig).
+// River: flow map (two samples half a period out of phase, period 1.6 s), foam and current streaks. Sea: lake model (large wave sum and shore foam not yet implemented).
+// Common: sun glint GGX (roughness 0.07), sky reflection x Fresnel (F0 0.02), shallower water is more transparent and brighter. The underside seen from below water shows only the underwater color (no Snell's window).
+var<private> w_lost: f32;
+fn lake_g(p: vec2<f32>) -> vec2<f32> {
+  w_lost = 0.0;
+  var d0 = vec2<f32>(1.0, 0.0);
+  if (length(fr.water.yz) > 1e-3) { d0 = normalize(fr.water.yz); }
+  var L = array<vec4<f32>, 4>(vec4<f32>(1.7, 0.0, 0.4, 0.0), vec4<f32>(0.9, 0.610865, 0.28, 1.7), vec4<f32>(0.37, -0.436332, 0.2, 3.4), vec4<f32>(0.13, 1.221730, 0.12, 5.1));
+  let s = fr.water.w;
+  var g = vec2<f32>(0.0);
+  for (var k = 0; k < 4; k++) {
+    let l = L[k];
+    let d = vec2<f32>(d0.x * cos(l.y) - d0.y * sin(l.y), d0.x * sin(l.y) + d0.y * cos(l.y));
+    let kw = 6.2831853 / l.x;
+    let ph = kw * dot(d, p);
+    let aa = clamp(1.0 - fwidth(ph) / 1.2, 0.0, 1.0);
+    g += aa * l.z * s * cos(ph - sqrt(9.81 * kw) * fr.water.x + l.w) * d;
+    w_lost += l.z * l.z * 0.5 * s * s * (1.0 - aa * aa);
+  }
+  return g;
+}
+fn rip(p: vec2<f32>) -> vec2<f32> {
+  var W = array<vec3<f32>, 4>(vec3<f32>(1.0, 0.25, 3.1), vec3<f32>(0.4, 1.0, 4.7), vec3<f32>(-0.7, 0.8, 8.3), vec3<f32>(0.9, -0.5, 13.0));
+  var g = vec2<f32>(0.0);
+  for (var k = 0; k < 4; k++) {
+    let d = normalize(W[k].xy);
+    let ph = W[k].z * dot(d, p) + f32(k) * 1.7;
+    let aa = clamp(1.0 - fwidth(ph) / 1.5, 0.0, 1.0);
+    g += aa * cos(ph) * d * (0.55 / (1.0 + f32(k)));
+  }
+  return g;
+}
+fn fnoise(p: vec2<f32>) -> f32 { return 0.5 + 0.5 * sin(p.x * 2.3 + sin(p.y * 1.7)) * sin(p.y * 2.9 + sin(p.x * 1.3)); }
+fn rh(c: vec2<f32>) -> f32 { return fract(sin(dot(c, vec2<f32>(127.1, 311.7))) * 43758.5453); }
+fn vnoise(p: vec2<f32>) -> f32 {
+  let i = floor(p); var f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(rh(i), rh(i + vec2<f32>(1.0, 0.0)), f.x), mix(rh(i + vec2<f32>(0.0, 1.0)), rh(i + vec2<f32>(1.0, 1.0)), f.x), f.y);
+}
+fn water(i: VOut, ff: bool) -> vec4<f32> {
+  let kind = mat.extra.z;
+  let p = i.wpos.xy;
+  let depth = i.col.x;
+  let flow = i.col.yz;
+  let sp = length(flow);
+  var nW: vec3<f32>;
+  var cap = 0.0;
+  let dist = distance(fr.cam.xyz, i.wpos);
+  if (kind > 1.5 && kind < 2.5) {
+    let T = 1.6; let t = fr.water2.y;
+    let p0 = fract(t / T); let p1 = fract(t / T + 0.5);
+    let g = mix(rip(p - flow * p0 * T), rip(p - flow * p1 * T + 0.37), abs(1.0 - 2.0 * p0));
+    let slope = 0.04 + 0.06 * min(sp, 3.0) + 0.08 * (1.0 - smoothstep(0.1, 0.8, depth));
+    nW = normalize(vec3<f32>(-g.x * slope, -g.y * slope, 1.0));
+    w_lost = 0.0;
+  } else {
+    let g = lake_g(p);
+    nW = normalize(vec3<f32>(-g.x, -g.y, 1.0));
+    cap = fr.water2.x * smoothstep(100.0, 600.0, dist);
+  }
+  let V = normalize(fr.cam.xyz - i.wpos);
+  let fres = 0.02 + 0.98 * pow(1.0 - max(dot(nW, V), 0.0), 5.0);
+  // base: shallow water color where shallow (light from underwater soil and sand)
+  let base = mix(mat.imp.rgb, mat.base.rgb, smoothstep(0.0, 2.0, depth));
+  var c = sunlit(base, nW, i.wpos);
+  // sun glint GGX (same formula as standard PBR: α² = 0.07⁴ + removed wave variance + far capillary ripple variance)
+  let Ls = fr.sun_dir.xyz;
+  let H = normalize(Ls + V);
+  let ndl = max(dot(nW, Ls), 0.0); let ndv = max(dot(nW, V), 1e-4); let ndh = max(dot(nW, H), 0.0);
+  let a2 = 0.07 * 0.07 * 0.07 * 0.07 + w_lost + cap;
+  let dd = ndh * ndh * (a2 - 1.0) + 1.0;
+  let D = a2 / (3.14159265 * dd * dd);
+  let F = 0.02 + 0.98 * pow(1.0 - max(dot(V, H), 0.0), 5.0);
+  let vis = 0.5 / max(ndl * sqrt(ndv * ndv * (1.0 - a2) + a2) + ndv * sqrt(ndl * ndl * (1.0 - a2) + a2), 1e-5);
+  if (ndl > 0.0 && ff) { c += fr.sun_col.rgb * ndl * shadow_at(i.wpos, vec3<f32>(0.0, 0.0, 1.0)) * D * F * vis; }
+  // sky reflection
+  let rW = reflect(-V, nW);
+  c = mix(c, mix(fr.horizon.rgb, fr.zenith.rgb, pow(clamp(rW.z, 0.0, 1.0), 0.5)), fres);
+  var a: f32;
+  if (kind > 1.5 && kind < 2.5) {
+    let t = fr.water2.y;
+    var f = i.col.w * smoothstep(0.2, 0.6, fnoise((p - flow * t) * 1.6) * 0.6 + fnoise((p - flow * t * 1.3) * 3.7) * 0.5);
+    f = max(f, i.col.w * i.col.w * 0.75);
+    var fd = vec2<f32>(1.0, 0.0);
+    if (sp > 1e-3) { fd = flow / sp; }
+    let fp = vec2<f32>(dot(p, fd), dot(p, vec2<f32>(-fd.y, fd.x)));
+    let streak = smoothstep(0.6, 0.92, vnoise(vec2<f32>(fp.y * 1.8, (fp.x - sp * t) * 0.07)) * 0.75 + vnoise(vec2<f32>(fp.y * 5.0, (fp.x - sp * t) * 0.2)) * 0.25) * smoothstep(0.4, 1.5, sp) * (0.3 + 0.7 * i.col.w);
+    f = clamp(max(f, streak * 0.45), 0.0, 1.0);
+    c = mix(c, vec3<f32>(0.93) * (fr.sun_col.rgb * max(Ls.z, 0.0) + fr.hemi_sky.rgb) * 0.31830988618 * 1.4, f);
+    let body = 1.0 - exp(-max(depth, 0.0) * (0.4 + 2.5 * mat.imp.w));
+    a = smoothstep(0.0, 0.08, depth) * max(max(body, fres), f);
+  } else {
+    // capillary ripple sparkle on near water (points flickering per screen cell, within the sun glint distribution)
+    let fade = smoothstep(120.0, 400.0, dist) * (1.0 - smoothstep(5000.0, 10000.0, dist));
+    let sv = w_lost + fr.water2.x;
+    if (fade > 0.0 && Ls.z > 0.0 && sv > 1e-6 && ff) {
+      let sh = H.xy / max(H.z, 0.05);
+      let pf = exp(-0.5 * dot(sh, sh) / sv);
+      let cs = exp2(ceil(log2(max(length(fwidth(p)) * 0.75, 0.25))));
+      let cid = floor(p / cs);
+      let h0 = fract(sin(dot(cid, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+      let tk = floor(fr.water.x * 6.0 + h0 * 17.0);
+      let h1 = fract(sin(dot(cid + tk * vec2<f32>(3.17, 1.93), vec2<f32>(39.346, 11.135))) * 43758.5453);
+      c += fr.sun_col.rgb * 2.5 * step(1.0 - 0.25 * pf, h1) * fade;
+    }
+    let body = 1.0 - exp(-max(depth, 0.0) * (0.5 + 2.5 * mat.imp.w));
+    a = smoothstep(0.0, 0.15, depth) * max(body, fres);
+  }
+  if (!ff) { c = vec3<f32>(0.05, 0.12, 0.10) * 0.55; a = smoothstep(0.0, 0.15, depth); }
+  return vec4<f32>(fog_mix(c, i.wpos), a);
+}

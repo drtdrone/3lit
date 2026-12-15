@@ -1,0 +1,19 @@
+//! 3lit (crate trilit): real-time 3D renderer on wgpu. It only loads and draws a scene bundle (scene); it knows nothing about physics, controllers, sound or menus.
+//! The caller (app) creates the window and passes it to `render::Renderer::new`, then each frame passes a `View` (view and projection) and the 2D overlay triangles (`overlay`).
+/// Re-exported so callers use the same wgpu version for its types (texture formats etc.)
+pub use wgpu;
+pub mod quality;
+pub mod options;
+pub mod ext;
+pub mod lod;
+pub mod merge;
+pub mod render;
+pub mod overlay;
+pub mod scene;
+pub mod world;
+pub mod backend;
+pub mod passes;
+mod cull;
+mod latency;
+mod clouds;
+mod grass;

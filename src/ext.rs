@@ -1,0 +1,43 @@
+//! Shader extension: the caller adds its own materials in WGSL. The extension is appended after the renderer shader and compiled as one module; it must define the five functions below (if there is no extension, DEFAULT_HOOKS is used).
+//!
+//! ```wgsl
+//! fn ext_vs(v: VIn, o: ptr<function, VOut>)                                        // change vertex outputs (material mode 6 and up)
+//! fn ext_shade(i: VOut, ff: bool, out: ptr<function, vec4<f32>>) -> bool            // shade the whole material (true = out is used)
+//! fn ext_ground(p: vec2<f32>, d: vec3<f32>) -> vec3<f32>                            // paint onto the diffuse color of the outdoor ground material (p = world x, y)
+//! fn ext_surface(i: VOut, d: ptr<function, vec3<f32>>, a: ptr<function, f32>) -> bool // change diffuse color and alpha before lighting (false = transparent)
+//! fn ext_bare(p: vec2<f32>, fw: f32) -> f32                                         // 1 where grass does not grow (fw = pixel footprint in m)
+//! ```
+//!
+//! - Material modes 0-5 belong to the renderer (default, tree leaves, tree bark, heightmap terrain, tree impostor, water). Extensions use 6 and up and branch with `mmode()`.
+//! - Available: material values `mat.ext[0..22]` (`Material::ext`), vertex values `v.ext` (`Vertex::ext`), frame values and the sun/fog functions (`fr`, `sunlit`, `fog_mix`).
+//! - Declare extension resources as `@group(0) @binding(EXT_BINDING0 + k)` (11, 12, ...) and list them in the same order in `ShaderExt::bindings`. They are visible only in the fragment shader. Per-scene values come from `Scene::ext` (zero-filled if absent).
+//! - Do not use `discard` in opaque materials (return false from ext_surface and draw as a blended material).
+
+/// Layout of one extension resource (group 2, order = binding number). Textures are 2D
+#[derive(Clone, Debug)]
+pub enum ExtBinding { Uniform { size: u64 }, Texture { filterable: bool } }
+
+/// Extension resource value supplied per scene
+#[derive(Clone, Debug)]
+pub enum ExtData { Uniform(Vec<u8>), Texture { w: u32, h: u32, format: wgpu::TextureFormat, data: Vec<u8> } }
+
+/// Extension: name, WGSL source (the five functions plus any other functions and resource declarations), resource layout, blend modes
+#[derive(Clone, Debug)]
+pub struct ShaderExt { pub name: String, pub wgsl: String, pub bindings: Vec<ExtBinding>, /** Material modes drawn in the blend pass (same as Material::blend; they still cast shadows) */ pub blend_modes: Vec<u8> }
+
+/// First binding number of extension resources (group 0; lower numbers belong to the renderer)
+pub const EXT_BINDING0: u32 = 11;
+
+/// The five functions used when there is no extension
+pub const DEFAULT_HOOKS: &str = r#"
+fn ext_vs(v: VIn, o: ptr<function, VOut>) {}
+fn ext_shade(i: VOut, ff: bool, out: ptr<function, vec4<f32>>) -> bool { return false; }
+fn ext_ground(p: vec2<f32>, d: vec3<f32>) -> vec3<f32> { return d; }
+fn ext_surface(i: VOut, d: ptr<function, vec3<f32>>, a: ptr<function, f32>) -> bool { return true; }
+fn ext_bare(p: vec2<f32>, fw: f32) -> f32 { return 0.0; }
+"#;
+
+/// Renderer shader + extension (DEFAULT_HOOKS if none)
+pub(crate) fn source(ext: Option<&ShaderExt>) -> String {
+    format!("{}\n{}", include_str!("shader.wgsl"), ext.map(|e| e.wgsl.as_str()).unwrap_or(DEFAULT_HOOKS))
+}

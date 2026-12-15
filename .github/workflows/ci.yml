@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Metal: golden images are compared against tests/golden.
+          - os: macos-14
+          # Vulkan on the software rasteriser (lavapipe): frames are checked for being drawn.
+          - os: ubuntu-24.04
+          # DX12 on WARP (software): frames are checked for being drawn.
+          - os: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install lavapipe
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1
+      - name: Build
+        run: cargo build --release --all-targets
+      - name: Golden-image tests
+        run: cargo test --release
+      - name: Examples render headless
+        shell: bash
+        run: |
+          set -e
+          for e in hello_cube sky_fog shadows instancing streaming lod_impostor water_grass glass_heat shader_ext overlay_ui; do
+            cargo run --release --example $e -- --shot target/$e.png --frames 30 --size 640x360
+          done
+          cargo run --release --example headless_shot -- target/headless_shot.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots-${{ matrix.os }}
+          path: |
+            target/*.png
+            ${{ runner.temp }}/trilit_golden_*.png

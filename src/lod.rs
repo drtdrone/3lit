@@ -1,0 +1,79 @@
+//! LOD meshes (meshopt). Built when the renderer uploads a part, or prebuilt by the caller with build on a loader thread (cell groups: so the upload frame does no simplification).
+use crate::scene::{Part, Vertex};
+
+/// Parts that get LOD levels: when the piece triangle total exceeds this and instance count x triangles exceeds this
+const LOD_MIN_TRIS: u64 = 1500;
+const LOD_MIN_TOTAL: u64 = 300_000;
+
+/// Simplification result: merged vertices and indices per piece (used for drawing when LOD levels exist), the LOD levels produced (error, indices per piece)
+pub(crate) struct Auto { pub welded: Vec<Option<(Vec<Vertex>, Vec<u32>)>>, pub levels: Vec<(f32, Vec<Vec<u32>>)> }
+
+/// Prebuild: if LOD levels are produced, replace pieces with merged vertices and indices and fill lods. In every case lod_auto = false (the renderer does not redo it)
+pub fn build(part: &mut Part, tune: &crate::options::Tune) {
+    if !part.lods.is_empty() || !part.lod_auto { return; }
+    part.lod_auto = false;
+    if !tune.lod { return; }
+    let Some(a) = auto(part, tune, false) else { return };
+    for (p, w) in part.prims.iter_mut().zip(a.welded) { if let Some((v, i)) = w { p.verts = v; p.idx = i; } }
+    part.lods = a.levels;
+}
+
+/// Simplify if the part qualifies for LOD levels. Levels that do not shrink more than 15 % below the previous level are skipped. None if no levels are produced
+pub(crate) fn auto(part: &Part, tune: &crate::options::Tune, stats: bool) -> Option<Auto> {
+    let tris: u64 = part.prims.iter().map(|p| p.idx.len() as u64 / 3).sum();
+    if tris < LOD_MIN_TRIS || tris * (part.instances.len() as u64) < LOD_MIN_TOTAL { return None; }
+    let errs = [0.0005f32, 0.0015, 0.004, 0.01, 0.025];
+    let mut welded: Vec<Option<(Vec<Vertex>, Vec<u32>)>> = part.prims.iter().map(|_| None).collect();
+    let mut all: Vec<Vec<(Vec<u32>, f32)>> = Vec::new();
+    for (k, p) in part.prims.iter().enumerate() {
+        if p.idx.is_empty() { all.push(vec![]); continue; }
+        let (v, i, l) = make_lods(p, &errs, tune.lod_normal_weight);
+        welded[k] = Some((v, i)); all.push(l);
+    }
+    let (mut last_t, mut last_e) = (tris, 0.0f32);
+    let mut levels = vec![];
+    for l in 0..errs.len() {
+        let t: u64 = part.prims.iter().enumerate().map(|(k, p)| all[k].get(l).map(|x| x.0.len()).unwrap_or(p.idx.len()) as u64 / 3).sum();
+        if stats { println!("  try {} lod {l}: {t} triangles, {} pieces, error {:?}", part.name, part.prims.len(), all.iter().filter_map(|a| a.get(l).map(|x| x.1)).collect::<Vec<_>>()); }
+        if t as f32 > last_t as f32 * 0.85 { continue; }
+        let e = all.iter().filter_map(|a| a.get(l).map(|x| x.1)).fold(0.0f32, f32::max).max(last_e);
+        levels.push((e, all.iter().enumerate().map(|(k, a)| a.get(l).map(|x| x.0.clone()).unwrap_or_else(|| welded[k].as_ref().map(|w| w.1.clone()).unwrap_or_default())).collect()));
+        last_t = t; last_e = e;
+    }
+    if levels.is_empty() { return None; }
+    Some(Auto { welded, levels })
+}
+
+/// LOD levels for one piece (meshopt, also preserving normals). First weld vertices that match including attributes (if a GLB keeps separate vertices per triangle, every edge is a border and nothing simplifies).
+/// Returns: (merged vertices, merged source indices, per level (indices, error in part coordinates m))
+fn make_lods(p: &crate::scene::Prim, errs: &[f32], nw: f32) -> (Vec<Vertex>, Vec<u32>, Vec<(Vec<u32>, f32)>) {
+    let (nv, remap) = meshopt::generate_vertex_remap(&p.verts, Some(&p.idx));
+    let mut verts = vec![p.verts[0]; nv];
+    for (i, &r) in remap.iter().enumerate() { if r != u32::MAX { verts[r as usize] = p.verts[i]; } }
+    let idx: Vec<u32> = p.idx.iter().map(|&i| remap[i as usize]).collect();
+    let bytes: &[u8] = bytemuck::cast_slice(&verts);
+    let stride = std::mem::size_of::<Vertex>();
+    let Ok(ad) = meshopt::VertexDataAdapter::new(bytes, stride, 0) else { return (verts, idx, vec![]) };
+    let fl: &[f32] = bytemuck::cast_slice(&verts);
+    let lock = vec![false; verts.len()];
+    // Attribute weights (convert attribute differences to length [m]): a normal deviation of 1 counts as 30 cm (large, since shading changes show early),
+    // UV weight is piece size / UV range (a UV shift of that much moves the texture that much in the world; prevents stripes from jumping)
+    let ext = |f: &dyn Fn(&Vertex) -> Vec<f32>| { let mut lo = vec![f32::MAX; 3]; let mut hi = vec![f32::MIN; 3];
+        for v in &verts { for (k, x) in f(v).into_iter().enumerate() { lo[k] = lo[k].min(x); hi[k] = hi[k].max(x); } }
+        lo.iter().zip(&hi).map(|(a, b)| (b - a).max(0.0).powi(2)).sum::<f32>().sqrt() };
+    // Surface texturing (triplanar in part coordinates) picks the projection by the normal's dominant axis, so a small normal change swaps the whole pattern: normal weight x10
+    let nw = if p.mat.photo.is_some() { nw * 10.0 } else { nw };
+    let size = ext(&|v| v.pos.to_vec());
+    let uvr = ext(&|v| v.uv.to_vec());
+    let uw = if uvr > 1e-6 { size / uvr } else { 0.0 };
+    // Give only an error limit per level and simplify as far as possible within it (pieces shrink by different amounts, but the part's level error stays under the same limit)
+    let lv = errs.iter().map(|&lim| {
+        let target = 3;
+        let mut err = 0.0f32;
+        // Normal weight 0.02: a normal deviation of 1 counts as 2 cm error (shading changes count as error so the switch does not happen too early)
+        let out = meshopt::simplify_with_attributes_and_locks(&idx, &ad, &fl[3..], &[nw, nw, nw, uw, uw], stride, &lock, target, lim,
+            meshopt::SimplifyOptions::ErrorAbsolute | meshopt::SimplifyOptions::LockBorder, Some(&mut err)); // Lock borders: keeps seams with pieces of other materials from opening
+        (out, err)
+    }).collect();
+    (verts, idx, lv)
+}

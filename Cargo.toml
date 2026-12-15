@@ -1,0 +1,20 @@
+[package]
+name = "trilit"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "3lit: real-time 3D renderer on wgpu. Scenes in, frames out; no file loading, physics or input."
+readme = "README.md"
+keywords = ["renderer", "wgpu", "3d", "graphics", "gamedev"]
+categories = ["rendering", "graphics"]
+publish = false
+
+[dependencies]
+wgpu = "31"
+winit = "0.30"
+pollster = "0.4"
+glam = { version = "0.29", features = ["bytemuck"] }
+bytemuck = { version = "1", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+half = "2"
+meshopt = "0.7.0"

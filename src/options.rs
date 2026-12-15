@@ -1,0 +1,63 @@
+//! Settings passed when creating the renderer. The renderer does not read environment variables (the caller fills in diagnostic switches here too).
+use std::path::PathBuf;
+
+/// vsync = sync to the display refresh (off = no rate limit), max_latency = frame latency, detail = detail materials, quality = quality tier name (quality.rs), scale = resolution scale
+/// auto_latency = in a window locked to the display refresh, switch frame latency between 1 and 2 automatically (latency.rs; max_latency is the initial value)
+/// exit_on_gpu_error = exit the process on an uncaught wgpu error (exit code 3, for apps). Off = panic (same as wgpu default)
+/// ext = shader extension (ext.rs; none = renderer materials only)
+/// backends = GPU backends to use (e.g. wgpu::Backends::VULKAN, DX12, METAL). None = environment variable WGPU_BACKEND, or the platform default if that is unset
+#[derive(Clone, Debug)]
+pub struct Options { pub vsync: bool, pub max_latency: u32, pub auto_latency: bool, pub detail: bool, pub quality: String, pub scale: f32, pub tune: Tune, pub diag: Diag, pub exit_on_gpu_error: bool, pub ext: Option<crate::ext::ShaderExt>, pub backends: Option<wgpu::Backends> }
+
+impl Default for Options {
+    fn default() -> Self { Options { vsync: false, max_latency: 1, auto_latency: false, detail: true, quality: "high".into(), scale: 1.0, tune: Tune::default(), diag: Diag::default(), exit_on_gpu_error: false, ext: None, backends: None } }
+}
+
+/// Feature switches and tuning values. Defaults are the normal behavior; off values are for comparison and measurement
+#[derive(Clone, Debug)]
+pub struct Tune {
+    /// Frustum and shadow culling
+    pub cull: bool,
+    /// Depth pre-pass for alpha-cut materials
+    pub cut_pre: bool,
+    /// Cull instances that appear very small
+    pub px_cull: bool,
+    /// Build far LOD levels, switch screen error \[pixels\], normal weight when building LOD levels (1 unit of normal deviation = this length in m)
+    pub lod: bool, pub lod_px: f32, pub lod_normal_weight: f32,
+    /// Pipeline per material kind (off = shared pipeline)
+    pub material_pipelines: bool,
+    /// Draw blended (transparent) materials with blending (off = draw as opaque)
+    pub blend: bool,
+    /// Sun shadows
+    pub shadows: bool,
+    /// Override quality values: MSAA, shadow map size, ground macro variation layer count
+    pub msaa: Option<bool>, pub shadow_size: Option<u32>, pub macro_layers: Option<u32>,
+    /// When drawing without a refresh rate limit, acquire the surface only just before the display is free (only when vsync is off); acquire the surface late (submit the scene first, then acquire)
+    pub uncapped: bool, pub late_acquire: bool,
+    /// Scene copy after opaque (also changed by set_scene_copy)
+    pub scene_copy: bool,
+    /// Temporal accumulation of clouds (off = use only the values ray-marched this frame)
+    pub cloud_taa: bool,
+    /// Draw opaque and shadow passes with render bundles + indirect arguments (passes/bundle.rs). Disabled if the device does not support INDIRECT_FIRST_INSTANCE.
+    /// Off by default: on wgpu 24 Metal the bundles are re-encoded every frame and invisible draws are also run, so CPU cost is higher (see the measurement at the top of bundle.rs)
+    pub bundles: bool,
+}
+
+impl Default for Tune {
+    fn default() -> Self {
+        Tune { cull: true, cut_pre: true, px_cull: true, lod: true, lod_px: 0.5, lod_normal_weight: 0.3, material_pipelines: true, blend: true, shadows: true,
+            msaa: None, shadow_size: None, macro_layers: None, uncapped: true, late_acquire: false, scene_copy: false, cloud_taa: true, bundles: false }
+    }
+}
+
+/// Diagnostics (all off by default): shader source replace (find text, replace text), exclude parts / keep one part only, print part statistics,
+/// wait for the GPU every frame to measure latency, draw the scene pass repeatedly (keep the GPU busy), alpha-to-coverage, folder to save impostor images
+#[derive(Clone, Debug, Default)]
+pub struct Diag {
+    /// Print status lines (grass and clouds on, impostor bake time), print slow cell uploads
+    pub verbose: bool, pub upload_log: bool,
+    pub wgsl_patches: Vec<(String, String)>,
+    pub skip_parts: Vec<String>, pub only_part: Option<String>, pub part_stats: bool,
+    pub gpu_sync: bool, pub bench_reps: u32, pub alpha_to_coverage: bool,
+    pub impostor_dump: Option<PathBuf>,
+}

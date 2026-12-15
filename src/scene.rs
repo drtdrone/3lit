@@ -1,0 +1,108 @@
+//! Scene data that the renderer receives. All coordinates are ENU (x east, y north, z up). Reading files is outside the renderer (the caller's loader).
+use glam::Mat4;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Vertex { pub pos: [f32; 3], pub nrm: [f32; 3], pub uv: [f32; 2], pub col: [f32; 4], pub ext: [f32; 4] }
+
+pub struct Image { pub w: u32, pub h: u32, pub rgba: Vec<u8> }
+
+/// Image surface (part material image): projected from three directions in part coordinates. size = length covered by one tile \[m\], gain = brightness scale,
+/// turn = rotate 90°, vary = offset the image per placed object and flip half of them
+#[derive(Clone, Copy)]
+pub struct Photo { pub image: usize, pub size: f32, pub gain: f32, pub turn: bool, pub vary: bool }
+
+/// image = base color texture (UV), photo = image surface of the part material, decal = sheet applied on a face (depth bias), cut = alpha-cut threshold (0 = off),
+/// double = double-sided, unlit = color as-is without lighting, add = additive blending, ground = outdoor ground (macro variation)
+#[derive(Default, Clone)]
+pub struct Material { pub base: [f32; 4], pub emissive: [f32; 3], pub metal: f32, pub blend: bool, pub image: Option<usize>, pub photo: Option<Photo>, pub decal: bool,
+    pub cut: f32, pub double: bool, pub unlit: bool, pub add: bool, pub ground: bool,
+    /// Priority among coplanar overlaps (0 = base). Higher values win the depth test by being pulled forward in proportion to distance (render.rs LAYER_PULL)
+    pub layer: u8,
+    /// Shadow pass only (shadow-only group: all vertices are discarded in the view pass), does not cast shadows (view-only group)
+    pub shadow_only: bool, pub no_cast: bool,
+    /// Draw mode: 0 default, 1 tree leaves, 2 tree bark, 3 heightmap terrain, 4 tree impostor, 5 water. 6 and up = shader extension (ext.rs).
+    /// swap = switch between tree mesh and impostor (switch screen size \[part m/pixel\], cross-fade band width ratio), imp = impostor (half extent, center height, 0, variant)
+    pub mode: u8, pub swap: [f32; 2], pub imp: [f32; 4],
+    /// Extension material values (mat.ext in the shader; meaning is defined by the extension)
+    pub ext: [[f32; 4]; 22] }
+
+
+/// Tree impostor bake request (baked by passes/impostor.rs when the scene is uploaded). bark, leaf, out = indices into images (out is a slot with no image; the baked image goes there)
+pub struct ImpBake { pub name: String, pub vars: Vec<ImpVar>, pub bark: usize, pub leaf: usize, pub out: usize }
+/// One variant: bark and leaf meshes (body coordinates ENU), impostor frame half extent and center height \[m\]
+pub struct ImpVar { pub wood: (Vec<Vertex>, Vec<u32>), pub leaf: (Vec<Vertex>, Vec<u32>), pub half: f32, pub cy: f32 }
+
+pub struct Prim { pub verts: Vec<Vertex>, pub idx: Vec<u32>, pub mat: Material }
+
+/// One part: pieces (one per material) and the instances where the part is placed (icol = per-instance color, white if absent).
+/// lods = prebuilt far LOD levels (LOD error \[part m\], indices per piece). lod_auto = when lods is empty, the renderer builds reduced versions during upload
+/// (when upload time matters, as for cell groups, build them beforehand with lod::build on the loader thread; this then becomes false)
+pub struct Part { pub name: String, pub prims: Vec<Prim>, pub instances: Vec<Mat4>, pub icol: Option<Vec<[f32; 3]>>, pub lods: Vec<(f32, Vec<Vec<u32>>)>, pub lod_auto: bool }
+
+/// Outdoor light, sky, fog. Colors are linear; light colors include intensity. Directions are ENU
+#[derive(Clone)]
+pub struct Env {
+    pub sun_dir: [f32; 3], pub sun: [f32; 3], pub hemi_sky: [f32; 3], pub hemi_ground: [f32; 3], pub shadow: bool, pub shadow_half: f32, pub shadow_far: f32, pub shadow_size: u32,
+    /// Far shadow cascade half width \[m\] (0 = none): placed next to the near map at the same size, draws coarse shadows over a wide area (buildings and terrain of a large region)
+    pub shadow_half2: f32,
+    /// Fog: 0 none, 1 linear (near, far), 2 exponential (σ)
+    pub fog_mode: u32, pub fog: [f32; 3], pub fog_a: f32, pub fog_b: f32,
+    pub zenith: [f32; 3], pub horizon: [f32; 3], pub sun_disc: [f32; 3], pub sun_visible: f32, pub cloud: [f32; 3], pub veil: f32,
+    /// Volumetric cloud coverage (0-1)
+    pub cover: f32,
+    /// Ground macro variation (prefabs.json groundMacro): dark-side and bright-side colors (normalized to mean 1)
+    pub macro_lo: [f32; 3], pub macro_hi: [f32; 3],
+}
+
+
+
+
+/// Prebaked indoor lighting. Values are illuminance in display units (exposure and brightness scale already applied)
+pub struct Bake {
+    pub floor: Vec<f32>, pub fnx: u32, pub fny: u32, pub f0: [f32; 4],
+    pub vol_a: Vec<f32>, pub vol_b: Vec<f32>, pub vnx: u32, pub vny: u32, pub vnz: u32, pub v0: [f32; 3], pub vs: [f32; 3],
+    pub lamp_rgb: [f32; 3],
+    /// Detail light maps (front and top faces of walls, shelves, cargo; 0.05 m): atlas texture RG half precision (R illuminance, G depth m, none −1), map headers (three RGBA per map), per-face-kind lookup table (1024 x 5 RGBA)
+    pub det: Vec<u16>, pub det_w: u32, pub det_h: u32, pub meta: Vec<f32>, pub n_maps: u32, pub idx: Vec<f32>, pub det_r: [f32; 4],
+}
+
+pub struct Scene { pub parts: Vec<Part>, pub images: Vec<Image>, pub bake: Option<Bake>, pub env: Option<Env>, pub tris: usize, pub draws: usize, pub objects: usize, /** Tree impostors the renderer bakes on the GPU when the scene is uploaded */ pub imp_bakes: Vec<ImpBake>, /** Shader extension resource values (in ShaderExt::bindings order; None or missing slots are zero) */ pub ext: Vec<Option<crate::ext::ExtData>> }
+
+
+/// Volumetric cloud noise: weather map 512² and shape 64³ (R8), threshold derived from coverage (0-1)
+pub struct CloudNoise { pub weather: Vec<u8>, pub shape: Vec<u8>, pub threshold: f32 }
+
+/// Grass field: clump mesh (f32 vertex data, indices), base height \[m\], cover mask (R8 where present, origin and size in m), strip (center line p, half width), heightmap (root height, grass fraction)
+pub struct GrassField {
+    pub clump_verts: Vec<f32>, pub clump_idx: Vec<u32>, pub ground: f32,
+    pub mask: Option<GrassMask>,
+    pub strip: Option<([f32; 4], f32)>,
+    pub height: Option<GrassHeight>,
+}
+pub struct GrassMask { pub data: Vec<u8>, pub w: u32, pub h: u32, pub origin: [f32; 2], pub size: [f32; 2] }
+/// Heights (w x rows f32), origin and size \[m\], cell count, grass fraction (0-1, own size)
+pub struct GrassHeight { pub h: Vec<f32>, pub w: u32, pub rows: u32, pub origin: [f32; 2], pub size: [f32; 2], pub n: [f32; 2], pub share: Option<(Vec<f32>, u32, u32)> }
+
+impl Default for Env {
+    /// Clear day (sun elevation about 58°, southeast), no fog or volumetric clouds. Typical clear-sky brightness
+    fn default() -> Self {
+        let d = glam::Vec3::new(0.4, -0.3, 0.85).normalize();
+        Env { sun_dir: d.into(), sun: [3.0, 2.9, 2.7], hemi_sky: [0.55, 0.65, 0.85], hemi_ground: [0.3, 0.27, 0.22], shadow: true, shadow_half: 60.0, shadow_far: 400.0, shadow_size: 2048, shadow_half2: 0.0,
+            fog_mode: 0, fog: [0.7, 0.8, 0.9], fog_a: 0.0, fog_b: 0.0,
+            zenith: [0.12, 0.3, 0.7], horizon: [0.55, 0.7, 0.88], sun_disc: [12.0, 11.0, 10.0], sun_visible: 1.0, cloud: [1.0; 3], veil: 0.0,
+            cover: 0.0, macro_lo: [1.0; 3], macro_hi: [1.0; 3] }
+    }
+}
+
+impl Default for Scene {
+    /// Empty outdoor scene (Env::default). Indoor scenes need prebaked lighting (bake)
+    fn default() -> Self { Scene { parts: vec![], images: vec![], bake: None, env: Some(Env::default()), tris: 0, draws: 0, objects: 0, imp_bakes: vec![], ext: vec![] } }
+}
+
+impl Part {
+    /// Part with a single piece
+    pub fn new(name: &str, verts: Vec<Vertex>, idx: Vec<u32>, mat: Material, instances: Vec<Mat4>) -> Self {
+        Part { name: name.into(), prims: vec![Prim { verts, idx, mat }], instances, icol: None, lods: vec![], lod_auto: true }
+    }
+}

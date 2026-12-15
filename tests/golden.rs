@@ -1,0 +1,96 @@
+//! Golden-image tests: small scenes built in code are rendered off screen and compared with
+//! reference images in tests/golden/. References are made on Metal (Apple GPU); on other
+//! backends the images are only checked for being drawn (GPU rasterisation differs slightly).
+//!   cargo test --release --test golden
+//!   TRILIT_GOLDEN_UPDATE=1 cargo test --release --test golden   # rewrite the references
+use glam::{Mat4, Quat, Vec3};
+use std::path::PathBuf;
+use trilit::render::{Options, Renderer, View};
+use trilit::scene::{Env, Material, Part, Scene, Vertex};
+
+const W: u32 = 640;
+const H: u32 = 360;
+
+fn cube() -> (Vec<Vertex>, Vec<u32>) {
+    let (mut v, mut i) = (vec![], vec![]);
+    for (n, a, b) in [(Vec3::X, Vec3::Y, Vec3::Z), (-Vec3::X, Vec3::Z, Vec3::Y), (Vec3::Y, Vec3::Z, Vec3::X), (-Vec3::Y, Vec3::X, Vec3::Z), (Vec3::Z, Vec3::X, Vec3::Y), (-Vec3::Z, Vec3::Y, Vec3::X)] {
+        let k = v.len() as u32;
+        for (s, t) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            v.push(Vertex { pos: ((n + a * s + b * t) * 0.5).into(), nrm: n.into(), uv: [(s + 1.0) * 0.5, (t + 1.0) * 0.5], col: [1.0; 4], ext: [0.0; 4] });
+        }
+        i.extend([k, k + 1, k + 2, k, k + 2, k + 3]);
+    }
+    (v, i)
+}
+
+fn view(eye: Vec3, at: Vec3) -> View {
+    let fov_y = 50f32.to_radians();
+    let proj = Mat4::perspective_infinite_reverse_rh(fov_y, W as f32 / H as f32, 0.05);
+    View { view_proj: proj * Mat4::look_at_rh(eye, at, Vec3::Z), eye, fwd: (at - eye).normalize(), focus: at, fov_y }
+}
+
+/// Boxes with per-instance colour, sun shadows, default sky.
+fn boxes() -> (Scene, View) {
+    let mut sc = Scene::default();
+    let (cv, ci) = cube();
+    sc.parts.push(Part::new("ground", cv.clone(), ci.clone(), Material { base: [0.32, 0.36, 0.3, 1.0], ..Default::default() }, vec![Mat4::from_scale_rotation_translation(Vec3::new(120.0, 120.0, 0.2), Quat::IDENTITY, Vec3::new(0.0, 0.0, -0.1))]));
+    let (mut m, mut c) = (vec![], vec![]);
+    for y in 0..10 { for x in 0..10 {
+        let h = 0.5 + ((x * 7 + y * 13) % 11) as f32 * 0.35;
+        m.push(Mat4::from_scale_rotation_translation(Vec3::new(1.6, 1.6, h), Quat::from_rotation_z((x * y) as f32 * 0.1), Vec3::new(x as f32 * 3.0 - 14.0, y as f32 * 3.0 - 4.0, h * 0.5)));
+        let k = (x + y) as f32 / 18.0;
+        c.push([0.9 - 0.5 * k, 0.35 + 0.3 * k, 0.2 + 0.6 * k]);
+    } }
+    let mut p = Part::new("boxes", cv, ci, Material { base: [1.0; 4], ..Default::default() }, m);
+    p.icol = Some(c);
+    sc.parts.push(p);
+    (sc, view(Vec3::new(-22.0, -20.0, 13.0), Vec3::new(0.0, 10.0, 0.0)))
+}
+
+/// Low warm sun, exponential fog, a blended (transparent) box and an unlit box.
+fn fog_blend() -> (Scene, View) {
+    let mut sc = Scene::default();
+    let (cv, ci) = cube();
+    sc.parts.push(Part::new("ground", cv.clone(), ci.clone(), Material { base: [0.45, 0.42, 0.36, 1.0], ..Default::default() }, vec![Mat4::from_scale_rotation_translation(Vec3::new(2000.0, 2000.0, 0.2), Quat::IDENTITY, Vec3::new(0.0, 0.0, -0.1))]));
+    let towers: Vec<Mat4> = (0..40).map(|k| { let (x, y) = ((k % 8) as f32 * 30.0 - 105.0, (k / 8) as f32 * 60.0 + 40.0); Mat4::from_scale_rotation_translation(Vec3::new(10.0, 10.0, 20.0 + (k % 5) as f32 * 12.0), Quat::IDENTITY, Vec3::new(x, y, 15.0)) }).collect();
+    sc.parts.push(Part::new("towers", cv.clone(), ci.clone(), Material { base: [0.8, 0.78, 0.74, 1.0], ..Default::default() }, towers));
+    sc.parts.push(Part::new("glass", cv.clone(), ci.clone(), Material { base: [0.3, 0.6, 0.9, 0.4], blend: true, ..Default::default() }, vec![Mat4::from_scale_rotation_translation(Vec3::splat(4.0), Quat::IDENTITY, Vec3::new(-3.0, 14.0, 2.0))]));
+    sc.parts.push(Part::new("lamp", cv, ci, Material { base: [1.0, 0.5, 0.1, 1.0], unlit: true, ..Default::default() }, vec![Mat4::from_scale_rotation_translation(Vec3::splat(2.0), Quat::IDENTITY, Vec3::new(4.0, 12.0, 1.0))]));
+    let d = Vec3::new(-0.5, 0.8, 0.25).normalize();
+    sc.env = Some(Env { sun_dir: d.into(), sun: [3.0, 2.2, 1.5], fog_mode: 2, fog: [0.75, 0.7, 0.65], fog_a: 0.006, ..Env::default() });
+    (sc, view(Vec3::new(0.0, -6.0, 5.0), Vec3::new(0.0, 40.0, 4.0)))
+}
+
+fn check(name: &str, (sc, v): (Scene, View)) {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
+    let out = std::env::temp_dir().join(format!("trilit_golden_{name}.png"));
+    let mut r = Renderer::new_headless((W, H), &Options::default()).expect("renderer");
+    r.set_scene(&sc);
+    for k in 0..8 { r.frame(Some(&v), None, (k == 7).then_some(out.as_path())).expect("frame"); }
+    let got = image::open(&out).expect("read shot").to_rgba8();
+    let reference = dir.join(format!("{name}.png"));
+    if std::env::var_os("TRILIT_GOLDEN_UPDATE").is_some() { std::fs::copy(&out, &reference).expect("write reference"); return; }
+    // Always: the frame must be drawn (not one flat colour).
+    let lum: Vec<f32> = got.pixels().map(|p| (p[0] as f32 + p[1] as f32 + p[2] as f32) / 3.0).collect();
+    let mean = lum.iter().sum::<f32>() / lum.len() as f32;
+    let var = lum.iter().map(|l| (l - mean) * (l - mean)).sum::<f32>() / lum.len() as f32;
+    assert!(var > 50.0, "{name}: image looks empty (variance {var:.1})");
+    if !r.info.contains("Metal") { eprintln!("{name}: drawn ({}); reference compare runs on Metal only", r.info); return; }
+    let want = image::open(&reference).expect("reference image").to_rgba8();
+    assert_eq!(want.dimensions(), got.dimensions());
+    let (mut sum, mut big) = (0u64, 0usize);
+    for (a, b) in want.pixels().zip(got.pixels()) {
+        let d = (0..3).map(|c| (a[c] as i32 - b[c] as i32).unsigned_abs()).max().unwrap();
+        sum += d as u64; if d > 24 { big += 1; }
+    }
+    let n = (W * H) as f64;
+    let (mean_d, big_pct) = (sum as f64 / n, big as f64 / n * 100.0);
+    eprintln!("{name}: mean diff {mean_d:.3}/255, {big_pct:.3} % pixels over 24");
+    assert!(mean_d < 1.5 && big_pct < 0.5, "{name}: differs from {} (mean {mean_d:.3}, {big_pct:.3} % big); see {}", reference.display(), out.display());
+}
+
+#[test]
+fn golden_boxes() { check("boxes", boxes()); }
+
+#[test]
+fn golden_fog_blend() { check("fog_blend", fog_blend()); }

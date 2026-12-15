@@ -1,0 +1,1199 @@
+// wgpu drawing layer. Device, surface and pipelines are created once; scene data (scene.rs) is uploaded to the GPU when the scene changes (set_scene).
+// Draw calls = one instanced draw per part piece (part x material). No memory allocation inside a frame (except the command encoder).
+// Outdoor scene: sun shadow map (follows the camera) → sky → scene, in that order. Overlay (2D UI) is the last pass of the same frame.
+// Other files do not use wgpu types, so a later comparison with a direct Metal backend only needs this file replaced (overlay.rs is the exception).
+use crate::scene::{Env, Scene, Vertex};
+use crate::world::{PartDesc, PartId};
+#[path = "groups.rs"]
+mod groups;
+pub use crate::passes::graph::{Pass, NPASS, PASSES};
+use crate::passes::graph::GpuTimer;
+use crate::backend::target::{HeadlessTarget, Out, Target, WindowTarget};
+use glam::{Mat4, Vec3};
+use std::sync::Arc;
+use wgpu::util::DeviceExt;
+use winit::window::Window;
+
+const MSAA: u32 = 4;
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct FrameU {
+    view_proj: [[f32; 4]; 4], floor0: [f32; 4], vol0: [f32; 4], vols: [f32; 4], lamp: [f32; 4], detr: [f32; 4], dets: [f32; 4],
+    sun_dir: [f32; 4], sun_col: [f32; 4], hemi_sky: [f32; 4], hemi_gnd: [f32; 4], fog: [f32; 4], fog_col: [f32; 4], cam: [f32; 4], cam_fwd: [f32; 4],
+    zenith: [f32; 4], horizon: [f32; 4], sun_disc: [f32; 4], cloud: [f32; 4], macro_lo: [f32; 4], macro_hi: [f32; 4],
+    shadow_vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4], shadow_px: [f32; 4], water: [f32; 4], water2: [f32; 4],
+    shadow_vp2: [[f32; 4]; 4], shadow_px2: [f32; 4],
+}
+/// Per-scene (shader) extension resources
+enum ExtRes { Buf(wgpu::Buffer), Tex(wgpu::TextureView) }
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MatU { base: [f32; 4], emissive: [f32; 4], flags: [f32; 4], photo: [f32; 4], extra: [f32; 4], imp: [f32; 4], ext: [[f32; 4]; 22] }
+
+/// Depth-test pull-forward per priority layer (fraction of distance). Visible position is unchanged; only depth moves.
+/// A fixed bias (polygonOffset, lifting off the ground) becomes smaller than depth error and terrain LOD error with distance and z-fights again, so it is proportional to distance.
+/// Layer 1 = 0.1 % (1 cm at 10 m, 10 cm at 100 m), plus 0.05 % per extra layer. Objects touching the surface from inside by that much (under a wheel on a road, base of a post in soil)
+/// get hidden, so keep it small (at 0.2 % the bases of solar panel posts looked cut off by the soil)
+fn layer_pull(layer: u8) -> f32 { if layer == 0 { 0.0 } else { 0.001 + 0.0005 * (layer - 1) as f32 } }
+
+/// Pipeline kinds: opaque (back-face cull / double-sided and alpha-cut), decal, blended film (alpha / additive)
+const P_OPAQUE: usize = 0; const P_DOUBLE: usize = 1; pub(crate) const P_CUT: usize = 2; const P_DECAL: usize = 3; pub(crate) const P_BLEND: usize = 4; const P_ADD: usize = 5;
+/// Instances and culling data of one part. Each frame only visible instances are gathered into the vis buffer and drawn (if all are visible, the original buffer is used as is)
+pub(crate) struct PartGpu {
+    /// Handle generation (new on each upload, 0 when removed): rejects stale PartIds
+    pub(crate) gen: u32,
+    pub(crate) name: String,
+    /// Bounding sphere in part space (recomputed when instances change)
+    pub(crate) lsph: [f32; 4],
+    pub(crate) buf: wgpu::Buffer,
+    pub(crate) data: Vec<[f32; 20]>,
+    /// Per-instance world bounding sphere (center, radius)
+    pub(crate) sph: Vec<[f32; 4]>,
+    /// Per-instance scale (converts LOD error to world length)
+    pub(crate) scl: Vec<f32>,
+    /// Instance matrices at scene upload (the app uses them as rail car / vehicle reference matrices)
+    pub(crate) base: Vec<Mat4>,
+    /// LOD meshes: per LOD level, geometric error in part space \[m\] (level 0 = original, 0) and triangle count
+    pub(crate) lod_err: Vec<f32>,
+    pub(crate) lod_tris: Vec<u64>,
+    /// LOD level chosen per instance this frame, and front-to-back sort slots (preallocated)
+    pub(crate) lv: Vec<u8>,
+    pub(crate) keys: Vec<(f32, u32)>,
+    /// If there are blended/additive materials, instances go back-to-front (usual transparency sort); far = largest distance² among visible instances
+    pub(crate) blend: bool,
+    /// Instances have been changed: the part buffer (buf) is not updated; always draw from the visible-instance buffer (vis_buf).
+    /// Calling write_buffer per moving part makes wgpu create an upload buffer per call, costing 1~2 ms per frame on DX12 (traffic, aircraft)
+    pub(crate) moving: bool,
+    pub(crate) far: f32,
+    /// Has pieces drawn on screen (shadow-only parts are not counted as drawn)
+    pub(crate) show: bool,
+    /// This frame, per LOD level (main view, shadow, far shadow): (start in vis buffer, count, original buffer as is)
+    pub(crate) vis: Vec<[(u32, u32, bool); 3]>,
+}
+
+/// Parts that get LOD meshes: high triangle count per part and high in total across the scene (e.g. many repeated loads, barrels, boxes).
+/// Including small parts makes stacked layered surfaces (a guard's black band is a tube 2 mm thicker than the yellow tube) thinner than the LOD error, so the pattern changes
+
+
+pub(crate) struct Draw { pub(crate) vb: wgpu::Buffer, pub(crate) lods: Vec<(wgpu::Buffer, u32)>, pub(crate) inst: usize, pub(crate) mat: wgpu::BindGroup, pub(crate) pipe: usize, pub(crate) cast: bool, pub(crate) show: bool, /** Per-material-kind pipeline (index in spec); if None, the shared one in pipes */ pub(crate) pso: Option<usize> }
+
+pub use crate::options::{Diag, Options, Tune};
+
+/// Camera passed each frame (ENU). focus = shadow box center (usually the followed target)
+pub struct View { pub view_proj: Mat4, pub eye: Vec3, pub fwd: Vec3, pub focus: Vec3, pub fov_y: f32 }
+
+/// What to overlay in one frame (2D such as menus and OSD). Contract is at the top of the overlay module
+pub use crate::overlay::Frame as Ui;
+
+pub(crate) struct SceneGpu {
+    pub(crate) frame_u: FrameU,
+    pub(crate) frame_buf: wgpu::Buffer,
+    pub(crate) frame_bg: wgpu::BindGroup,
+    pub(crate) shadow_bg: wgpu::BindGroup,
+    pub(crate) parts: Vec<PartGpu>,
+    pub(crate) vis_buf: wgpu::Buffer,
+    pub(crate) scratch: Vec<[f32; 20]>,
+    pub(crate) draws: Vec<Draw>,
+    /// Blended/additive draw order (re-sorted far-to-near every frame)
+    pub(crate) blend_order: Vec<usize>,
+    pub(crate) outdoor: bool,
+    pub(crate) shadow: Option<(wgpu::TextureView, u32, f32, f32, f32)>, // (depth, size of one cascade, half-width, far, far cascade half-width (0 = none))
+    /// Scene values for the far shadow cascade pass (copy with only shadow_vp switched to the far cascade)
+    pub(crate) frame_buf2: wgpu::Buffer,
+    pub(crate) shadow_bg2: wgpu::BindGroup,
+    /// Opaque and shadow render bundles (None when parts, draws or the screen target change → rebuilt next frame)
+    pub(crate) bundles: Option<crate::passes::bundle::Bundles>,
+}
+
+pub struct Renderer {
+    /// Draw target: window surface (including display-sync and late acquire) or windowless image
+    target: Target,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    frame_bgl: wgpu::BindGroupLayout,
+    /// Cell group streaming (groups.rs), white texture for materials without a texture
+    groups: groups::Groups, white: wgpu::TextureView,
+    mipgen: crate::passes::mip::MipGen,
+    /// Shader extension: resource layout, how blend passes draw, renderer + extension WGSL (grass shader is appended too)
+    ext_bind: Vec<crate::ext::ExtBinding>, ext_blend: Vec<u8>, shader_src: String,
+    mat_bgl: wgpu::BindGroupLayout,
+    pipes: Vec<wgpu::RenderPipeline>,
+    /// Per-material-kind pipelines (MODE and GROUND fixed): (pipe index, kind, ground) → index in spec
+    kit: PipeKit,
+    spec: Vec<wgpu::RenderPipeline>,
+    spec_of: std::collections::HashMap<(usize, i32, i32), usize>,
+    sky_pipe: wgpu::RenderPipeline,
+    shadow_pipe: wgpu::RenderPipeline,
+    s_lin: wgpu::Sampler,
+    s_rep: wgpu::Sampler,
+    s_cmp: wgpu::Sampler,
+    tg: Targets,
+    blit_pipe: wgpu::RenderPipeline,
+    blit_bgl: wgpu::BindGroupLayout,
+    /// Scene copy bind group layout (group 2 of the scene pipeline), copy enabled (set_scene_copy, NATIVE_GRAB)
+    grab_bgl: wgpu::BindGroupLayout,
+    grab: bool,
+    scene: Option<SceneGpu>,
+    ov: crate::overlay::Painter,
+    detail: bool,
+    pub info: String,
+    clear: [f64; 3],
+    cull: bool,
+    lod_px: f32,
+    tune: Tune,
+    diag: Diag,
+    /// Alpha-cut material depth pre-pass
+    cut_pre: bool,
+    px_cull: bool,
+    /// (instance count, triangle count) drawn in the main view last frame
+    pub drawn: (u32, u64),
+    pub quality: crate::quality::Quality,
+    /// Flight view GPU time \[ms\] (shadow pass start ~ end of last scene pass, arrives a few frames late). NaN if not measurable
+    pub gpu_ms: f32,
+    /// Per-pass GPU time \[ms\] (PASSES order, NaN for passes not drawn)
+    pub gpu_pass: [f32; NPASS],
+    /// Diagnostics: accumulated CPU time per frame stage \[ms\] (surface acquire, select/sort/upload, draw commands, submit, present)
+    pub prof: [f64; 5],
+    frame_n: u32,
+    /// Automatic frame latency (Options::auto_latency, runs only on windows tied to display sync)
+    auto_lat: Option<crate::latency::AutoLatency>,
+    /// Ground height for the far shadow cascade (provided by the app; focus height if absent)
+    shadow_ground: Option<f32>,
+    /// Frames queued on the GPU: the surface is not waited on, so cap at 2 to keep the CPU from running ahead and growing the queue
+    inflight: Arc<std::sync::atomic::AtomicU32>,
+    /// Volumetric cloud layer (src/clouds.rs). Outdoor scenes with clouds only
+    clouds: Option<crate::clouds::Clouds>,
+    /// Tree impostor baking (created on first use)
+    imp: Option<crate::passes::impostor::ImpostorBaker>,
+    /// Grass near layer (src/grass.rs). Scenes with grass fields, quality tier medium or higher
+    grass: Option<crate::grass::Grass>,
+    /// Water shader values: (time s, wind x, wind y \[m/s, ENU\]) — set by the caller every frame
+    pub water: [f32; 3],
+    /// Cloud drift \[m\]: mean wind x 2 accumulated over frame time. (accumulated drift, smoothed wind, previous time)
+    cloud_flow: ([f32; 2], [f32; 2], f32),
+    /// Part handle generation counter (incremented on each part upload)
+    gen_n: u32,
+    /// Latency measurement (NATIVE_LAT): time input was read, and every 8 frames the time to that frame's GPU end \[ms\]
+    pub lat_in: Option<std::time::Instant>,
+    pub lat: Vec<f32>,
+    lat_n: u32,
+    timer: Option<GpuTimer>,
+    /// Resolution scale (0.5~1), device scale (Retina 2), scene draw size
+    scale: f32,
+    dpr: f32,
+    rsize: (u32, u32),
+}
+
+/// Scene draw target: with MSAA, multisample color + depth. If the scene size differs from the surface, draw to a single-sample image (off) then stretch to the surface
+struct Targets { ms: Option<wgpu::TextureView>, depth: wgpu::TextureView, off: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    /// When scene copy is on: drawn targets (color off, depth) and copies (color, depth)
+    grab: Option<GrabTex>,
+    /// group(2) scene copy (when off, a 1-pixel empty texture)
+    scene_bg: wgpu::BindGroup }
+struct GrabTex { color: wgpu::Texture, depth: wgpu::Texture, color_copy: wgpu::Texture, depth_copy: wgpu::Texture }
+
+/// What is needed to build scene pipelines (per-material pipelines are added at scene upload)
+#[derive(Clone)]
+struct PipeKit { shader: wgpu::ShaderModule, layout: wgpu::PipelineLayout, format: wgpu::TextureFormat, msaa: u32, a2c: bool }
+
+/// k: 0..6 outdoor variants, 6..12 indoor variants (same order), 12 = alpha-cut material depth pre-pass (no color), 13 = color only for pixels equal to that depth (outdoor).
+/// consts: shader pipeline constants (MODE and GROUND = fixed material kind; empty reads material values at runtime)
+fn spec_consts(key: (usize, i32, i32)) -> [(&'static str, f64); 2] {
+    [("MODE", key.1 as f64), ("GROUND", key.2 as f64)]
+}
+fn make_pipe(device: &wgpu::Device, kit: &PipeKit, k: usize, consts: &[(&str, f64)]) -> wgpu::RenderPipeline {
+    let vbl = [
+            Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 7 => Float32x4, 9 => Float32x4] }),
+            Some(wgpu::VertexBufferLayout { array_stride: 80, step_mode: wgpu::VertexStepMode::Instance, attributes: &wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 8 => Float32x4] }),
+        ];
+            // 12 = alpha-cut material depth pre-pass (no color), 13 = color only for pixels equal to that depth (outdoor)
+            if k >= 12 {
+                let pre = k == 12;
+                return device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(if pre { "cut-pre" } else { "cut-eq" }), layout: Some(&kit.layout),
+                    vertex: wgpu::VertexState { module: &kit.shader, entry_point: Some("vs"), compilation_options: wgpu::PipelineCompilationOptions { constants: consts, zero_initialize_workgroup_memory: true }, buffers: &vbl },
+                    fragment: Some(wgpu::FragmentState { module: &kit.shader, entry_point: Some(if pre { "fs_cut_pre" } else { "fs_cut_eq" }), compilation_options: wgpu::PipelineCompilationOptions { constants: consts, zero_initialize_workgroup_memory: true },
+                        targets: &[Some(wgpu::ColorTargetState { format: kit.format, blend: None, write_mask: if pre { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL } })] }),
+                    primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+                    depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(pre), depth_compare: Some(if pre { wgpu::CompareFunction::GreaterEqual } else { wgpu::CompareFunction::Equal }), stencil: Default::default(), bias: Default::default() }),
+                    multisample: wgpu::MultisampleState { count: kit.msaa, mask: !0, alpha_to_coverage_enabled: false }, multiview_mask: None, cache: None,
+                });
+            }
+            let (kind, indoor) = (k % 6, k >= 6);
+            let a2c = kind == P_CUT && kit.msaa > 1 && kit.a2c;
+            let blend = match kind { P_BLEND => Some(wgpu::BlendState::ALPHA_BLENDING), P_ADD => Some(wgpu::BlendState { color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add }, alpha: wgpu::BlendComponent::OVER }), _ => None };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(["opaque", "double", "cut", "decal", "blend", "add"][kind]), layout: Some(&kit.layout),
+                vertex: wgpu::VertexState { module: &kit.shader, entry_point: Some(if indoor { "vs_in" } else { "vs" }), compilation_options: wgpu::PipelineCompilationOptions { constants: consts, zero_initialize_workgroup_memory: true }, buffers: &vbl },
+                fragment: Some(wgpu::FragmentState { module: &kit.shader, entry_point: Some(match (indoor, kind == P_CUT, a2c) { (false, false, _) => "fs", (false, true, false) => "fs_cut", (false, true, true) => "fs_a2c", (true, false, _) => "fs_in", (true, true, false) => "fs_in_cut", (true, true, true) => "fs_in_a2c" }), compilation_options: wgpu::PipelineCompilationOptions { constants: consts, zero_initialize_workgroup_memory: true },
+                    targets: &[Some(wgpu::ColorTargetState { format: kit.format, blend, write_mask: wgpu::ColorWrites::ALL })] }),
+                primitive: wgpu::PrimitiveState { cull_mode: if kind == P_OPAQUE || kind == P_DECAL { Some(wgpu::Face::Back) } else { None }, ..Default::default() },
+                // Reverse-Z (near 1, infinity 0). Decal: biased forward like polygon offset (+ direction because of reverse-Z)
+                depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(blend.is_none()), depth_compare: Some(wgpu::CompareFunction::GreaterEqual), stencil: Default::default(),
+                    bias: if kind == P_DECAL { wgpu::DepthBiasState { constant: 4, slope_scale: 2.0, clamp: 0.0 } } else { Default::default() } }),
+                multisample: wgpu::MultisampleState { count: kit.msaa, mask: !0, alpha_to_coverage_enabled: a2c }, multiview_mask: None, cache: None,
+            })
+        }
+
+#[allow(clippy::too_many_arguments)]
+/// grab = scene copy (only without MSAA): draw the scene to a single-sample image (off) so it can be copied, and output depth too
+fn make_targets(device: &wgpu::Device, format: wgpu::TextureFormat, out_size: (u32, u32), rs: (u32, u32), msaa: u32, bgl: &wgpu::BindGroupLayout, smp: &wgpu::Sampler, late: bool, grab_bgl: &wgpu::BindGroupLayout, grab: bool) -> Targets {
+    let grab = grab && msaa == 1;
+    let size = wgpu::Extent3d { width: rs.0, height: rs.1, depth_or_array_layers: 1 };
+    let tex = |format, label, n, usage, size| device.create_texture(&wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some(label), size, mip_level_count: 1, sample_count: n, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] });
+    let mk = |format, label, n, usage| tex(format, label, n, usage, size).create_view(&Default::default());
+    let ra = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    let (cs, tb) = (wgpu::TextureUsages::COPY_SRC, wgpu::TextureUsages::TEXTURE_BINDING);
+    let ms = (msaa > 1).then(|| mk(format, "msaa", msaa, ra));
+    let depth_tex = tex(DEPTH, "depth", msaa, if grab { ra | cs } else { ra }, size);
+    let depth = depth_tex.create_view(&Default::default());
+    let mut off_tex = None;
+    let off = (late || rs != out_size || grab).then(|| {
+        let t = tex(format, "scene", 1, if grab { ra | tb | cs } else { ra | tb }, size);
+        let v = t.create_view(&Default::default());
+        off_tex = Some(t);
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: bgl, entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&v) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(smp) }] });
+        (v, bg)
+    });
+    let csize = if grab { size } else { wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 } };
+    let cd = wgpu::TextureUsages::COPY_DST;
+    let (color_copy, depth_copy) = (tex(format, "scene-copy", 1, tb | cd, csize), tex(DEPTH, "scene-depth-copy", 1, tb | cd, csize));
+    let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("scene-copy"), layout: grab_bgl, entries: &[
+        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&color_copy.create_view(&Default::default())) },
+        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&depth_copy.create_view(&Default::default())) }] });
+    let grab = grab.then(|| GrabTex { color: off_tex.expect("scene copy texture"), depth: depth_tex, color_copy, depth_copy });
+    Targets { ms, depth, off, grab, scene_bg }
+}
+
+/// Ground macro variation texture: 256², value noise octaves at 4, 8, 16, 32 cells, stretched to 0~1, sRGB texture.
+/// Uses the same seed sequence (s = 7, x 16807 mod 2^31−1), starting after skipping the first values (4000 x 5 + 128) (matches the old pattern)
+const MACRO_N: u32 = 256;
+fn macro_rgba() -> Vec<u8> {
+    let mut s: u64 = 7;
+    let mut rnd = || { s = s * 16807 % 2147483647; s as f64 / 2147483647.0 };
+    for _ in 0..20000 + 128 { rnd(); }
+    let n = MACRO_N as usize;
+    let mut val = vec![0f64; n * n];
+    for (cells, amp) in [(4usize, 0.55), (8, 0.27), (16, 0.13), (32, 0.05)] {
+        let grid: Vec<f64> = (0..cells * cells).map(|_| rnd()).collect();
+        let at = |i: usize, j: usize| grid[(j % cells) * cells + i % cells];
+        for y in 0..n { for x in 0..n {
+            let (fx, fy) = (x as f64 / n as f64 * cells as f64, y as f64 / n as f64 * cells as f64);
+            let (i, j) = (fx.floor() as usize, fy.floor() as usize);
+            let (tx, ty) = (fx - i as f64, fy - j as f64);
+            let (sx, sy) = (tx * tx * (3.0 - 2.0 * tx), ty * ty * (3.0 - 2.0 * ty));
+            val[y * n + x] += amp * ((at(i, j) * (1.0 - sx) + at(i + 1, j) * sx) * (1.0 - sy) + (at(i, j + 1) * (1.0 - sx) + at(i + 1, j + 1) * sx) * sy);
+        } }
+    }
+    let (lo, hi) = val.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)));
+    let mut out = vec![255u8; n * n * 4];
+    // Canvas images are uploaded flipped vertically (flipY): the canvas bottom row is v = 0
+    for y in 0..n { for x in 0..n {
+        let c = ((val[y * n + x] - lo) / (hi - lo).max(1e-12) * 255.0).round() as u8;
+        let k = ((n - 1 - y) * n + x) * 4;
+        out[k] = c; out[k + 1] = c; out[k + 2] = c;
+    } }
+    out
+}
+
+/// Stretch the scene image to surface size (linear filtering; sRGB texture, so blending happens in linear space)
+const BLIT_WGSL: &str = "
+@group(0) @binding(0) var t: texture_2d<f32>;
+@group(0) @binding(1) var s: sampler;
+struct O { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) k: u32) -> O {
+  let q = vec2<f32>(f32((k << 1u) & 2u), f32(k & 2u));
+  var o: O; o.p = vec4<f32>(q * 2.0 - 1.0, 0.0, 1.0); o.uv = vec2<f32>(q.x, 1.0 - q.y); return o;
+}
+@fragment fn fs(i: O) -> @location(0) vec4<f32> { return textureSampleLevel(t, s, i.uv, 0.0); }
+";
+
+/// Renderer being created on another thread (Renderer::start_window)
+/// Renderer creation stage (the caller shows it on the loading screen)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage { Device, Shaders, Ready }
+
+/// Renderer creation progress: stage and done / total (pipelines). Updated by the creating thread
+#[derive(Default)]
+pub struct Progress { stage: std::sync::atomic::AtomicU8, done: std::sync::atomic::AtomicU32, total: std::sync::atomic::AtomicU32 }
+impl Progress {
+    pub fn get(&self) -> (Stage, u32, u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let st = match self.stage.load(Relaxed) { 0 => Stage::Device, 1 => Stage::Shaders, _ => Stage::Ready };
+        (st, self.done.load(Relaxed), self.total.load(Relaxed))
+    }
+    fn set(&self, st: Stage, total: u32) { use std::sync::atomic::Ordering::Relaxed; self.done.store(0, Relaxed); self.total.store(total, Relaxed); self.stage.store(st as u8, Relaxed); }
+    fn step(&self) { self.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+}
+
+struct Opened { adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue, wt: WindowTarget, tinfo: String, ov: crate::overlay::Painter }
+/// While heavy pipelines are built, only overlay is drawn to the window surface (that one pipeline is prebuilt by the thread that opened the device; the renderer reuses it)
+struct Splash { device: wgpu::Device, queue: wgpu::Queue, wt: WindowTarget, ov: crate::overlay::Painter }
+enum StartState { Opening(std::sync::mpsc::Receiver<Result<Opened, String>>), Building(Splash, std::sync::mpsc::Receiver<Result<Renderer, String>>), Done }
+
+/// Window renderer under construction. Meanwhile draw renders the loading screen (overlay), and poll returns the finished renderer
+pub struct Starting { state: StartState, opt: Options, progress: Arc<Progress> }
+impl Starting {
+    /// Result when done, None if not yet (does not wait). Once the device is open, heavy pipeline creation is handed to another thread
+    pub fn poll(&mut self) -> Option<Result<Renderer, String>> {
+        use std::sync::mpsc::TryRecvError;
+        match std::mem::replace(&mut self.state, StartState::Done) {
+            StartState::Opening(rx) => match rx.try_recv() {
+                Ok(Ok(o)) => {
+                    let (tx, brx) = std::sync::mpsc::channel();
+                    let desc = Desc { format: o.wt.format(), size: o.wt.size(), dpr: o.wt.dpr(), late: o.wt.late() };
+                    let (adapter, device, queue, tinfo, opt, pr) = (o.adapter, o.device.clone(), o.queue.clone(), o.tinfo, self.opt.clone(), self.progress.clone());
+                    if let Err(e) = std::thread::Builder::new().name("renderer-build".into()).spawn(move || {
+                        let ph = Target::Headless(HeadlessTarget::new(&device, (1, 1)));
+                        let _ = tx.send(Renderer::build(adapter, device, queue, ph, tinfo, &opt, Some(desc), Some(&pr)));
+                    }) { return Some(Err(e.to_string())); }
+                    self.state = StartState::Building(Splash { device: o.device, queue: o.queue, wt: o.wt, ov: o.ov }, brx);
+                    None
+                }
+                Ok(Err(e)) => Some(Err(e)),
+                Err(TryRecvError::Empty) => { self.state = StartState::Opening(rx); None }
+                Err(_) => Some(Err("device thread ended".into())),
+            },
+            StartState::Building(sp, rx) => match rx.try_recv() {
+                Ok(Ok(mut r)) => { self.progress.set(Stage::Ready, 0); r.attach_window(sp.wt, sp.ov); Some(Ok(r)) }
+                Ok(Err(e)) => Some(Err(e)),
+                Err(TryRecvError::Empty) => { self.state = StartState::Building(sp, rx); None }
+                Err(_) => Some(Err("renderer build thread ended".into())),
+            },
+            StartState::Done => Some(Err("already finished".into())),
+        }
+    }
+    pub fn progress(&self) -> (Stage, u32, u32) { self.progress.get() }
+    /// Can the loading screen be drawn (is the device open)? If not, do not build a UI frame (texture updates would be lost)
+    pub fn can_draw(&self) -> bool { matches!(self.state, StartState::Building(..)) }
+    /// Draw the loading screen (background = clear (linear), overlay on top). Returns false if the device is not open yet (nothing drawn)
+    pub fn draw(&mut self, ui: Ui, clear: [f32; 3]) -> Result<bool, String> {
+        let StartState::Building(sp, _) = &mut self.state else { return Ok(false) };
+        // Upload textures even if the surface cannot be acquired (the producer sends only changed parts, so they must not be dropped)
+        let Some(t) = sp.wt.get(&sp.device)? else { sp.ov.write_textures(&sp.device, &sp.queue, &ui); sp.ov.free(&ui); return Ok(true) };
+        let view = t.texture.create_view(&Default::default());
+        let mut enc = sp.device.create_command_encoder(&Default::default());
+        let size = sp.wt.size();
+        sp.ov.pass(&sp.device, &sp.queue, &mut enc, &view, size, &ui, Some(clear));
+        sp.queue.submit(Some(enc.finish()));
+        sp.queue.present(t);
+        Ok(true)
+    }
+    /// Window size changed (while loading)
+    pub fn resize(&mut self, w: u32, h: u32) { if let StartState::Building(sp, _) = &mut self.state { sp.wt.resize(&sp.device, w, h); } }
+}
+
+/// GPU work prebuilt on another thread before scene upload (material pipelines, volumetric clouds, grass). With DX12 FXC this alone takes seconds, so
+/// doing it on the draw thread freezes the window. Create with Renderer::warm, call run on another thread, then pass the result to set_scene_warmed
+pub struct Warm {
+    device: wgpu::Device, queue: wgpu::Queue, kit: PipeKit, keys: Vec<(usize, i32, i32)>, outdoor: bool,
+    frame_bgl: wgpu::BindGroupLayout, quality: &'static str, shader_src: String, cloud_taa: bool,
+}
+/// Result of Warm::run
+pub struct Warmed { spec: Vec<((usize, i32, i32), wgpu::RenderPipeline)>, clouds: Option<crate::clouds::Clouds>, grass: Option<crate::grass::Grass>, outdoor: bool }
+impl Warm {
+    /// Number of pipelines to build (for progress display: materials + clouds/grass)
+    pub fn count(&self) -> u32 { self.keys.len() as u32 + if self.outdoor { 2 } else { 0 } }
+    /// Build the pipelines (slow). step is called after each one finishes (may be from another thread)
+    pub fn run(self, clouds: Option<&crate::scene::CloudNoise>, grass: Option<&crate::scene::GrassField>, step: &(dyn Fn() + Sync)) -> Warmed {
+        let msaa = self.kit.msaa;
+        let (device, kit) = (&self.device, &self.kit);
+        let spec = std::thread::scope(|sc| {
+            let hs: Vec<_> = self.keys.iter().map(|&k| sc.spawn(move || { let p = make_pipe(device, kit, k.0, &spec_consts(k)); step(); (k, p) })).collect();
+            hs.into_iter().map(|h| h.join().expect("pipeline build")).collect()
+        });
+        let (clouds, grass) = if self.outdoor {
+            let c = clouds.and_then(|n| crate::clouds::Clouds::new(&self.device, &self.queue, n, self.quality, self.kit.format, msaa, DEPTH, self.cloud_taa)); step();
+            let g = grass.and_then(|f| crate::grass::Grass::new(&self.device, &self.queue, f, self.quality, &self.frame_bgl, self.kit.format, msaa, DEPTH, &self.shader_src)); step();
+            (c, g)
+        } else { (None, None) };
+        Warmed { spec, clouds, grass, outdoor: self.outdoor }
+    }
+}
+
+/// Target values when created without a window target (format, size, device scale, late acquire)
+#[derive(Clone, Copy)]
+struct Desc { format: wgpu::TextureFormat, size: (u32, u32), dpr: f32, late: bool }
+
+impl Renderer {
+    /// Renderer that draws to a window (same as new_window)
+    pub fn new(window: Arc<Window>, opt: &Options) -> Result<Self, String> { Self::new_window(window, opt) }
+    /// Renderer that draws to a window: the target decides whether the surface is decoupled from display sync (default unless vsync) and late acquire
+    pub fn new_window(window: Arc<Window>, opt: &Options) -> Result<Self, String> {
+        let instance = crate::backend::gpu::instance(opt.backends);
+        let surface = instance.create_surface(window.clone()).map_err(|e| match opt.backends { Some(b) => format!("GPU backend {b:?} is not available here ({e})"), None => e.to_string() })?;
+        let (adapter, device, queue) = crate::backend::gpu::open(&instance, Some(&surface), opt.exit_on_gpu_error)?;
+        let (wt, tinfo) = WindowTarget::new(surface, window, &adapter, &device, opt.vsync, opt.max_latency, opt.tune.uncapped, opt.tune.late_acquire);
+        Self::build(adapter, device, queue, Target::Window(wt), tinfo, opt, None, None)
+    }
+    /// Start creating a window renderer on another thread (only the surface is created on this thread). During device open and pipeline compile (DX12 FXC: tens of seconds)
+    /// the caller can keep handling window events (so Windows does not mark the window "Not Responding"). Starting::poll returns it when done
+    pub fn start_window(window: Arc<Window>, opt: &Options) -> Result<Starting, String> {
+        let instance = crate::backend::gpu::instance(opt.backends);
+        let surface = instance.create_surface(window.clone()).map_err(|e| match opt.backends { Some(b) => format!("GPU backend {b:?} is not available here ({e})"), None => e.to_string() })?;
+        let opt = opt.clone();
+        let progress = Arc::new(Progress::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let o2 = opt.clone();
+        std::thread::Builder::new().name("renderer-open".into()).spawn(move || {
+            let r = (|| {
+                let (adapter, device, queue) = crate::backend::gpu::open(&instance, Some(&surface), opt.exit_on_gpu_error)?;
+                let (wt, tinfo) = WindowTarget::new(surface, window, &adapter, &device, o2.vsync, o2.max_latency, o2.tune.uncapped, o2.tune.late_acquire);
+                let ov = crate::overlay::Painter::new(&device, wt.format());
+                Ok(Opened { adapter, device, queue, wt, tinfo, ov })
+            })();
+            let _ = tx.send(r);
+        }).map_err(|e| e.to_string())?;
+        Ok(Starting { state: StartState::Opening(rx), opt, progress })
+    }
+    /// Windowless renderer (regression tests, sensor images). Size = pixels, device scale 1. Capture via frame's shot
+    pub fn new_headless(size: (u32, u32), opt: &Options) -> Result<Self, String> {
+        let instance = crate::backend::gpu::instance(opt.backends);
+        let (adapter, device, queue) = crate::backend::gpu::open(&instance, None, opt.exit_on_gpu_error)?;
+        let ht = HeadlessTarget::new(&device, size);
+        Self::build(adapter, device, queue, Target::Headless(ht), "headless".into(), opt, None, None)
+    }
+    /// If desc is given, target values come from desc (window surface is added later with attach_window). Pipeline count is reported to progress
+    #[allow(clippy::too_many_arguments)]
+    fn build(adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue, target: Target, tinfo: String, opt: &Options, desc: Option<Desc>, progress: Option<&Progress>) -> Result<Self, String> {
+        let desc = desc.unwrap_or(Desc { format: target.format(), size: target.size(), dpr: target.dpr(), late: target.late() });
+        let format = desc.format;
+        if let Some(p) = progress { p.set(Stage::Shaders, 14 + 3); }
+        let ai = adapter.get_info();
+        let mut quality = crate::quality::pick(&opt.quality, &ai.name);
+        // On Apple GPUs (Metal), drawing triangles with 4x MSAA makes the scene pass several times slower (city 12~18 ms vs 3~6 ms at full resolution without MSAA).
+        // Retina displays have dense pixels, so full resolution without MSAA is faster and shows less aliasing
+        if ai.backend == wgpu::Backend::Metal { quality.msaa = false; }
+        // Diagnostics: toggle stage values one at a time
+        if let Some(v) = opt.tune.msaa { quality.msaa = v; }
+        if let Some(v) = opt.tune.shadow_size { quality.shadow = v; }
+        if let Some(v) = opt.tune.macro_layers { quality.macro_layers = v; }
+        let msaa = if quality.msaa { MSAA } else { 1 };
+        let info = format!("{} ({:?}), {tinfo}, quality {} (MSAA {msaa}, shadow {})", ai.name, ai.backend, quality.name, quality.shadow);
+
+        let shader_src = crate::ext::source(opt.ext.as_ref());
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("shader"), source: wgpu::ShaderSource::Wgsl({ let mut w = shader_src.clone(); for (a, b) in &opt.diag.wgsl_patches { assert!(w.contains(a.as_str()), "wgsl patch target not found: {a}"); w = w.replacen(a.as_str(), b, 1); } w.into() }) });
+        let fv = wgpu::ShaderStages::FRAGMENT;
+        let tex_entry = |b, dim| wgpu::BindGroupLayoutEntry { binding: b, visibility: fv, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: dim, multisampled: false }, count: None };
+        let raw_entry = |b| wgpu::BindGroupLayoutEntry { binding: b, visibility: fv, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None };
+        let ubo_entry = |b, vis| wgpu::BindGroupLayoutEntry { binding: b, visibility: vis, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None };
+        let smp_entry = |b| wgpu::BindGroupLayoutEntry { binding: b, visibility: fv, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None };
+        let ext_bind: Vec<crate::ext::ExtBinding> = opt.ext.as_ref().map(|e| e.bindings.clone()).unwrap_or_default();
+        let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("frame"), entries: &[
+            ubo_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT), tex_entry(1, wgpu::TextureViewDimension::D2), tex_entry(2, wgpu::TextureViewDimension::D3), tex_entry(3, wgpu::TextureViewDimension::D3), smp_entry(4),
+            tex_entry(5, wgpu::TextureViewDimension::D2), raw_entry(6), raw_entry(7),
+            wgpu::BindGroupLayoutEntry { binding: 8, visibility: fv, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+            wgpu::BindGroupLayoutEntry { binding: 9, visibility: fv, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison), count: None },
+            tex_entry(10, wgpu::TextureViewDimension::D2),
+            ].into_iter().chain(ext_bind.iter().enumerate().map(|(k, b)| { let n = crate::ext::EXT_BINDING0 + k as u32; match b {
+                crate::ext::ExtBinding::Uniform { .. } => ubo_entry(n, fv), crate::ext::ExtBinding::Texture { filterable: true } => tex_entry(n, wgpu::TextureViewDimension::D2),
+                crate::ext::ExtBinding::Texture { filterable: false } => raw_entry(n) } })).collect::<Vec<_>>() });
+        let mat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("mat"), entries: &[ubo_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT), tex_entry(1, wgpu::TextureViewDimension::D2), smp_entry(2)] });
+        let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("shadow"), entries: &[ubo_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)] });
+        // group(2) scene copy: 0 = color (scene drawn through opaque and clouds), 1 = depth (reverse-Z)
+        let grab_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("scene-copy"), entries: &[tex_entry(0, wgpu::TextureViewDimension::D2),
+            wgpu::BindGroupLayoutEntry { binding: 1, visibility: fv, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None }] });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&frame_bgl), Some(&mat_bgl), Some(&grab_bgl)], immediate_size: 0 });
+        let sh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&shadow_bgl), Some(&mat_bgl)], immediate_size: 0 });
+
+        // 0..6 outdoor variants, 6..12 indoor variants (same order)
+        let vbl = [
+                Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 7 => Float32x4, 9 => Float32x4] }),
+                Some(wgpu::VertexBufferLayout { array_stride: 80, step_mode: wgpu::VertexStepMode::Instance, attributes: &wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 8 => Float32x4] }),
+            ];
+        let sky_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky"), layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_sky"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_sky"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
+            multisample: wgpu::MultisampleState { count: msaa, ..Default::default() }, multiview_mask: None, cache: None,
+        });
+        if let Some(p) = progress { p.step(); }
+        // Shadow: normal Z (near 0), orthographic from the sun. bias −0.0004 is added to the compare depth in the shader
+        let shadow_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow"), layout: Some(&sh_layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_shadow"), compilation_options: Default::default(), buffers: &vbl },
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_shadow"), compilation_options: Default::default(), targets: &[] }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::LessEqual), stencil: Default::default(), bias: wgpu::DepthBiasState { constant: 2, slope_scale: 1.5, clamp: 0.0 } }),
+            multisample: Default::default(), multiview_mask: None, cache: None,
+        });
+        if let Some(p) = progress { p.step(); }
+        let kit = PipeKit { shader, layout, format, msaa, a2c: opt.diag.alpha_to_coverage };
+        let none: [(&str, f64); 0] = [];
+        // Build the 14 base pipelines concurrently: DX12 FXC takes 4~5 s each, so building them in sequence takes over 1 minute to first frame (measured on Windows)
+        let pipes = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..14).map(|k| { let (device, kit, none) = (&device, &kit, &none); sc.spawn(move || { let pp = make_pipe(device, kit, k, none); if let Some(p) = progress { p.step(); } pp }) }).collect();
+            hs.into_iter().map(|h| h.join().expect("pipeline build")).collect()
+        });
+        let s_lin = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
+        let s_rep = device.create_sampler(&wgpu::SamplerDescriptor { address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat, mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::MipmapFilterMode::Linear, anisotropy_clamp: 8, ..Default::default() });
+        let s_cmp = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, compare: Some(wgpu::CompareFunction::LessEqual), ..Default::default() });
+        let ov = crate::overlay::Painter::new(&device, format);
+        let blit_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("blit"), source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()) });
+        let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("blit"), entries: &[tex_entry(0, wgpu::TextureViewDimension::D2), smp_entry(1)] });
+        let blit_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&blit_bgl)], immediate_size: 0 });
+        let blit_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor { label: Some("blit"), layout: Some(&blit_layout),
+            vertex: wgpu::VertexState { module: &blit_mod, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState { module: &blit_mod, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview_mask: None, cache: None });
+        if let Some(p) = progress { p.step(); }
+        let timer = GpuTimer::new(&device, &queue);
+        let dpr = desc.dpr;
+        let scale = opt.scale;
+        let (tw, th) = desc.size;
+        let rsize = crate::quality::render_size(tw, th, dpr, &quality, scale);
+        let grab = opt.tune.scene_copy;
+        let tg = make_targets(&device, format, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab);
+        Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white: { let t = device.create_texture_with_data(&queue, &wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some("white"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }, wgpu::util::TextureDataOrder::LayerMajor, &[255, 255, 255, 255]); t.create_view(&Default::default()) }, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), sky_pipe, shadow_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, scale, dpr, rsize })
+    }
+
+    /// Upload an sRGB texture; mipmaps are generated on the GPU (mipmaps, anisotropy 8). Does not copy rgba
+    fn mipped(&self, w: u32, h: u32, rgba: &[u8]) -> wgpu::TextureView {
+        let t = self.mip_tex(w, h);
+        self.write_rows(&t, w, rgba, 0, h);
+        let levels = t.mip_level_count();
+        if levels > 1 {
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            self.mipgen.record(&self.device, &mut enc, &t, levels);
+            self.queue.submit([enc.finish()]);
+        }
+        t.create_view(&Default::default())
+    }
+    /// sRGB texture with a full mip chain (levels generated on the GPU: MipGen draws through an Rgba8Unorm view)
+    pub(crate) fn mip_tex(&self, w: u32, h: u32) -> wgpu::Texture {
+        let levels = 32 - w.max(h).leading_zeros();
+        self.device.create_texture(&wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: None, size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 }, mip_level_count: levels, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[wgpu::TextureFormat::Rgba8Unorm] })
+    }
+    /// Write only rows y0..y1 of the texture's first level (for uploading a large texture over several frames)
+    pub(crate) fn write_rows(&self, t: &wgpu::Texture, w: u32, rgba: &[u8], y0: u32, y1: u32) {
+        let row = (w * 4) as usize;
+        self.queue.write_texture(wgpu::TexelCopyTextureInfo { texture: t, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: y0, z: 0 }, aspect: wgpu::TextureAspect::All }, &rgba[y0 as usize * row..y1 as usize * row],
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(y1 - y0) }, wgpu::Extent3d { width: w, height: y1 - y0, depth_or_array_layers: 1 });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mk_tex(&self, w: u32, h: u32, d: u32, dim: wgpu::TextureDimension, fmt: wgpu::TextureFormat, bpp: u32, data: &[u8]) -> wgpu::TextureView {
+        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: d };
+        let t = self.device.create_texture(&wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: None, size, mip_level_count: 1, sample_count: 1, dimension: dim, format: fmt, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+        self.queue.write_texture(wgpu::TexelCopyTextureInfo { texture: &t, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All }, data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * bpp), rows_per_image: Some(h) }, size);
+        t.create_view(&Default::default())
+    }
+
+    pub fn clear_scene(&mut self) { self.scene = None; self.clouds = None; self.grass = None; self.groups.reset(); }
+    /// Enable grass (after scene upload). Disabled if there is no data (None), quality tier low, or indoor
+    pub fn set_grass(&mut self, field: Option<&crate::scene::GrassField>) {
+        let outdoor = self.scene.as_ref().is_some_and(|s| s.outdoor);
+        let msaa = if self.quality.msaa { MSAA } else { 1 };
+        self.grass = match (outdoor, field) { (true, Some(f)) => crate::grass::Grass::new(&self.device, &self.queue, f, self.quality.name, &self.frame_bgl, self.target.format(), msaa, DEPTH, &self.shader_src), _ => None };
+        if self.diag.verbose { println!("grass: {}", if self.grass.is_some() { "on" } else { "off" }); }
+    }
+    /// Enable volumetric clouds (after scene upload). Disabled if there is no noise (None, coverage 0), quality tier low, or indoor
+    pub fn set_clouds(&mut self, noise: Option<&crate::scene::CloudNoise>) {
+        let outdoor = self.scene.as_ref().is_some_and(|s| s.outdoor);
+        let msaa = if self.quality.msaa { MSAA } else { 1 };
+        self.clouds = match (outdoor, noise) { (true, Some(n)) => crate::clouds::Clouds::new(&self.device, &self.queue, n, self.quality.name, self.target.format(), msaa, DEPTH, self.tune.cloud_taa), _ => None };
+        if self.diag.verbose { println!("volumetric clouds: {}", if self.clouds.is_some() { "on" } else { "off" }); }
+    }
+
+    /// Upload the scene to the GPU. Returns elapsed time \[ms\]
+    pub fn set_scene(&mut self, scene: &Scene) -> f64 {
+        let t0 = std::time::Instant::now();
+        self.scene = None; self.clouds = None; self.grass = None; self.groups.reset();
+        let d2 = wgpu::TextureDimension::D2; let d3 = wgpu::TextureDimension::D3;
+        let h16 = |v: &[f32]| v.iter().map(|x| half::f16::from_f32(*x).to_bits()).collect::<Vec<u16>>();
+        let mut fu: FrameU = bytemuck::Zeroable::zeroed();
+        fu.view_proj = Mat4::IDENTITY.to_cols_array_2d();
+        // Indoor baked lighting (outdoor scenes get a 1-cell empty texture)
+        let (floor_v, vola_v, volb_v, det_v, meta_v, idx_v) = if let Some(b) = &scene.bake {
+            fu.floor0 = b.f0; fu.vol0 = [b.v0[0], b.v0[1], b.v0[2], 0.0]; fu.vols = [b.vs[0], b.vs[1], b.vs[2], 0.0]; fu.lamp = [b.lamp_rgb[0], b.lamp_rgb[1], b.lamp_rgb[2], 0.0];
+            fu.detr = b.det_r; fu.dets = [1.0 / b.det_w as f32, 1.0 / b.det_h as f32, if b.n_maps > 0 && self.detail { 1.0 } else { 0.0 }, 0.0];
+            (self.mk_tex(b.fnx, b.fny, 1, d2, wgpu::TextureFormat::R16Float, 2, bytemuck::cast_slice(&h16(&b.floor))),
+             self.mk_tex(b.vnx, b.vny, b.vnz, d3, wgpu::TextureFormat::Rgba16Float, 8, bytemuck::cast_slice(&h16(&b.vol_a))),
+             self.mk_tex(b.vnx, b.vny, b.vnz, d3, wgpu::TextureFormat::Rgba16Float, 8, bytemuck::cast_slice(&h16(&b.vol_b))),
+             self.mk_tex(b.det_w, b.det_h, 1, d2, wgpu::TextureFormat::Rg16Float, 4, bytemuck::cast_slice(&b.det)),
+             self.mk_tex(3, b.n_maps.max(1), 1, d2, wgpu::TextureFormat::Rgba32Float, 16, bytemuck::cast_slice(&b.meta)),
+             self.mk_tex(1024, 5, 1, d2, wgpu::TextureFormat::Rgba32Float, 16, bytemuck::cast_slice(&b.idx)))
+        } else {
+            let z16 = [0u16; 4]; let z32 = [0f32; 12];
+            (self.mk_tex(1, 1, 1, d2, wgpu::TextureFormat::R16Float, 2, bytemuck::cast_slice(&z16[..1])),
+             self.mk_tex(1, 1, 1, d3, wgpu::TextureFormat::Rgba16Float, 8, bytemuck::cast_slice(&z16)),
+             self.mk_tex(1, 1, 1, d3, wgpu::TextureFormat::Rgba16Float, 8, bytemuck::cast_slice(&z16)),
+             self.mk_tex(1, 1, 1, d2, wgpu::TextureFormat::Rg16Float, 4, bytemuck::cast_slice(&z16[..2])),
+             self.mk_tex(3, 1, 1, d2, wgpu::TextureFormat::Rgba32Float, 16, bytemuck::cast_slice(&z32)),
+             self.mk_tex(1, 1, 1, d2, wgpu::TextureFormat::Rgba32Float, 16, bytemuck::cast_slice(&z32[..4])))
+        };
+        // Outdoor light, sky, fog, shadow map
+        let v4 = |c: [f32; 3], w: f32| [c[0], c[1], c[2], w];
+        let sh_size = scene.env.as_ref().filter(|e| e.shadow).map(|e| e.shadow_size.min(self.quality.shadow)).unwrap_or(1);
+        // Cascade count: with a far cascade, two maps are placed side by side
+        let sh_n = if scene.env.as_ref().is_some_and(|e| e.shadow && e.shadow_half2 > 0.0) && self.tune.shadows { 2 } else { 1 };
+        let sh_tex = self.device.create_texture(&wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some("shadow"), size: wgpu::Extent3d { width: sh_size * sh_n, height: sh_size, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: d2, format: DEPTH,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] });
+        let sh_view = sh_tex.create_view(&Default::default());
+        let mut shadow = None;
+        if let Some(e) = &scene.env {
+            light_u(&mut fu, e, e.shadow);
+            fu.macro_lo = v4(e.macro_lo, 0.0); fu.macro_hi = v4(e.macro_hi, self.quality.macro_layers as f32);
+            fu.shadow_px = [1.0 / sh_size as f32, -0.0004, 0.03, 0.0];
+            // Far cascade: normal bias = one shadow texel, depth bias 1 m (far = 3x half-width)
+            let (h2, t2) = (e.shadow_half2, 2.0 * e.shadow_half2 / sh_size as f32);
+            fu.shadow_px2 = [t2, if h2 > 0.0 { -1.0 / (3.0 * h2) } else { 0.0 }, sh_n as f32, 0.0];
+            if e.shadow && self.tune.shadows { shadow = Some((sh_tex.create_view(&Default::default()), sh_size, e.shadow_half, e.shadow_far, if sh_n == 2 { h2 } else { 0.0 })); }
+        }
+        let macro_v = self.mipped(MACRO_N, MACRO_N, &macro_rgba());
+        // Extension resources (frame binding EXT_BINDING0 + k): zero-filled if there are no scene values
+        let ext_res: Vec<ExtRes> = self.ext_bind.iter().enumerate().map(|(k, b)| {
+            let d = scene.ext.get(k).and_then(|d| d.as_ref());
+            match (b, d) {
+                (crate::ext::ExtBinding::Uniform { size }, d) => {
+                    let mut v = match d { Some(crate::ext::ExtData::Uniform(v)) => v.clone(), _ => vec![] }; v.resize(*size as usize, 0);
+                    ExtRes::Buf(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("ext"), contents: &v, usage: wgpu::BufferUsages::UNIFORM }))
+                }
+                (_, Some(crate::ext::ExtData::Texture { w, h, format, data })) => ExtRes::Tex(self.mk_tex(*w, *h, 1, d2, *format, format.block_copy_size(None).unwrap_or(4), data)),
+                (crate::ext::ExtBinding::Texture { filterable: true }, _) => ExtRes::Tex(self.mk_tex(1, 1, 1, d2, wgpu::TextureFormat::Rgba8Unorm, 4, &[0u8; 4])),
+                (crate::ext::ExtBinding::Texture { filterable: false }, _) => ExtRes::Tex(self.mk_tex(1, 1, 1, d2, wgpu::TextureFormat::Rgba32Float, 16, &[0u8; 16])),
+            }
+        }).collect();
+        let frame_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("frame"), contents: bytemuck::bytes_of(&fu), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST });
+        let tv = wgpu::BindingResource::TextureView;
+        let frame_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.frame_bgl, entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: frame_buf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: tv(&floor_v) },
+            wgpu::BindGroupEntry { binding: 2, resource: tv(&vola_v) }, wgpu::BindGroupEntry { binding: 3, resource: tv(&volb_v) },
+            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.s_lin) }, wgpu::BindGroupEntry { binding: 5, resource: tv(&det_v) },
+            wgpu::BindGroupEntry { binding: 6, resource: tv(&meta_v) }, wgpu::BindGroupEntry { binding: 7, resource: tv(&idx_v) },
+            wgpu::BindGroupEntry { binding: 8, resource: tv(&sh_view) }, wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Sampler(&self.s_cmp) },
+            wgpu::BindGroupEntry { binding: 10, resource: tv(&macro_v) }].into_iter().chain(ext_res.iter().enumerate().map(|(k, r)| wgpu::BindGroupEntry { binding: crate::ext::EXT_BINDING0 + k as u32, resource: match r { ExtRes::Buf(b) => b.as_entire_binding(), ExtRes::Tex(t) => tv(t) } })).collect::<Vec<_>>() });
+        let shadow_bgl = self.shadow_pipe.get_bind_group_layout(0);
+        let frame_buf2 = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("frame2"), size: std::mem::size_of::<FrameU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let shadow_bg2 = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &shadow_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buf2.as_entire_binding() }] });
+        let shadow_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &shadow_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buf.as_entire_binding() }] });
+
+        // Material textures: mipmaps built on the CPU and uploaded (mipmaps, anisotropy 8)
+        let white = self.mk_tex(1, 1, 1, d2, wgpu::TextureFormat::Rgba8UnormSrgb, 4, &[255, 255, 255, 255]);
+        let mut img_views: Vec<wgpu::TextureView> = scene.images.iter().map(|im| if im.rgba.is_empty() { white.clone() } else { self.mipped(im.w, im.h, &im.rgba) }).collect();
+        // Tree impostors: baked on the same device after bark and leaf textures are uploaded
+        if !scene.imp_bakes.is_empty() {
+            let tb = std::time::Instant::now();
+            let baker = self.imp.get_or_insert_with(|| crate::passes::impostor::ImpostorBaker::new(&self.device));
+            for b in &scene.imp_bakes { let v = baker.bake(&self.device, &self.queue, b, &img_views[b.bark], &img_views[b.leaf], self.diag.impostor_dump.as_deref()); img_views[b.out] = v; }
+            if self.diag.verbose { eprintln!("impostor bake: {} species ({} ms)", scene.imp_bakes.len(), tb.elapsed().as_millis()); }
+        }
+
+
+        let mut parts: Vec<PartGpu> = Vec::new();
+        let mut draws = Vec::new();
+        let skip = self.diag.skip_parts.clone();
+        let mut gpu_of = vec![usize::MAX; scene.parts.len()];
+        self.warm_spec(&scene.parts, scene.env.is_some());
+        for (si, part) in scene.parts.iter().enumerate() {
+            if self.diag.only_part.as_ref().is_some_and(|k| !part.name.contains(k.as_str())) { continue; }
+            if part.instances.is_empty() || skip.iter().any(|k| !k.is_empty() && part.name.contains(k.as_str())) { continue; }
+            let Some((pg, mut pd)) = self.upload_part(part, &img_views, &white, scene.env.is_some()) else { continue };
+            parts.push(pg);
+            let inst = parts.len() - 1;
+            gpu_of[si] = inst;
+            for d in &mut pd { d.inst = inst; }
+            draws.extend(pd);
+        }
+        draws.sort_by_key(|d| (d.pipe, d.pso)); // opaque → double-sided → decal → blended film → additive
+        for d in &draws { if d.pipe >= P_BLEND { parts[d.inst].blend = true; } if d.show { parts[d.inst].show = true; } }
+        let blend_order: Vec<usize> = (0..draws.len()).filter(|&i| draws[i].pipe >= P_BLEND).collect();
+        self.clear = if scene.env.is_some() { [0.5, 0.6, 0.7] } else { [0.01, 0.01, 0.012] };
+        let total: usize = parts.iter().map(|p| p.data.len()).sum();
+        if self.diag.part_stats { // Diagnostics: parts using many triangles
+            let mut v: Vec<(u64, &str, usize, u64)> = parts.iter().zip(scene.parts.iter().filter(|p| !p.instances.is_empty())).map(|(g, p)| (g.lod_tris[0] * g.data.len() as u64, p.name.as_str(), g.data.len(), g.lod_tris[0])).collect();
+            v.sort_by(|a, b| b.0.cmp(&a.0));
+            for (t, n, k, pt) in v.iter().take(12) { println!("part {n}: {k} instances x {pt} = {:.2} M", *t as f64 / 1e6); }
+            for (g, p) in parts.iter().zip(scene.parts.iter().filter(|p| !p.instances.is_empty())) {
+                if g.lod_err.len() > 1 { println!("lod {}: triangles {:?}, error mm {:?}", p.name, g.lod_tris, g.lod_err.iter().map(|e| (e * 1000.0 * 10.0).round() / 10.0).collect::<Vec<_>>()); }
+            }
+        }
+        let vis_buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("vis"), size: (total.max(1) * 3 * 80) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let scratch = Vec::with_capacity(total * 3);
+        self.scene = Some(SceneGpu { frame_u: fu, frame_buf, frame_bg, shadow_bg, frame_buf2, shadow_bg2, parts, vis_buf, scratch, draws, blend_order, outdoor: scene.env.is_some(), shadow, bundles: None });
+        t0.elapsed().as_secs_f64() * 1e3
+    }
+
+    /// Upload one part to the GPU: instance buffer, bounding sphere, LOD meshes, a draw per piece (the draw's inst is filled by the caller).
+    /// img_views = textures referenced by this part's materials (missing indices are white)
+    fn pipe_of(&self, m: &crate::scene::Material) -> usize {
+        if m.add { P_ADD } else if (m.blend || self.ext_blend.contains(&m.mode)) && self.tune.blend { P_BLEND } else if m.decal { P_DECAL } else if m.cut > 0.0 { P_CUT } else if m.double { P_DOUBLE } else { P_OPAQUE }
+    }
+    /// Key of a pipeline compiled separately per material kind (pipeline order, MODE, GROUND). None (shared) for alpha-cut materials and NATIVE_NOSPEC
+    fn spec_key(&self, m: &crate::scene::Material, outdoor: bool) -> Option<(usize, i32, i32)> {
+        let pipe = self.pipe_of(m);
+        (pipe != P_CUT && self.tune.material_pipelines).then(|| (pipe + if outdoor { 0 } else { 6 }, m.mode as i32, m.ground as i32))
+    }
+    /// Build all material pipelines the scene needs concurrently before upload (DX12 FXC takes seconds each, so building one at a time while uploading parts makes scene upload long)
+    /// Prebuild work this scene needs (material pipelines not yet built + clouds/grass if outdoor)
+    pub fn warm(&self, scene: &Scene) -> Warm {
+        let outdoor = scene.env.is_some();
+        let mut keys: Vec<(usize, i32, i32)> = scene.parts.iter().flat_map(|p| p.prims.iter()).filter_map(|q| self.spec_key(&q.mat, outdoor)).filter(|k| !self.spec_of.contains_key(k)).collect();
+        keys.sort_unstable(); keys.dedup();
+        Warm { device: self.device.clone(), queue: self.queue.clone(), kit: self.kit.clone(), keys, outdoor, frame_bgl: self.frame_bgl.clone(), quality: self.quality.name, shader_src: self.shader_src.clone(), cloud_taa: self.tune.cloud_taa }
+    }
+    /// Upload the scene with prebuilt results (set_scene + clouds/grass). Elapsed time \[ms\]
+    pub fn set_scene_warmed(&mut self, scene: &Scene, w: Warmed) -> f64 {
+        for (k, p) in w.spec { if !self.spec_of.contains_key(&k) { self.spec.push(p); self.spec_of.insert(k, self.spec.len() - 1); } }
+        let ms = self.set_scene(scene);
+        self.clouds = w.clouds.filter(|_| w.outdoor);
+        self.grass = w.grass.filter(|_| w.outdoor);
+        if self.diag.verbose { println!("volumetric clouds: {}, grass: {}", if self.clouds.is_some() { "on" } else { "off" }, if self.grass.is_some() { "on" } else { "off" }); }
+        ms
+    }
+    fn warm_spec(&mut self, parts: &[crate::scene::Part], outdoor: bool) {
+        let mut keys: Vec<(usize, i32, i32)> = parts.iter().flat_map(|p| p.prims.iter()).filter_map(|q| self.spec_key(&q.mat, outdoor)).filter(|k| !self.spec_of.contains_key(k)).collect();
+        keys.sort_unstable(); keys.dedup();
+        if keys.is_empty() { return; }
+        let (device, kit) = (&self.device, &self.kit);
+        let made: Vec<wgpu::RenderPipeline> = std::thread::scope(|sc| {
+            let hs: Vec<_> = keys.iter().map(|&k| sc.spawn(move || make_pipe(device, kit, k.0, &spec_consts(k)))).collect();
+            hs.into_iter().map(|h| h.join().expect("pipeline build")).collect()
+        });
+        for (k, p) in keys.into_iter().zip(made) { self.spec.push(p); self.spec_of.insert(k, self.spec.len() - 1); }
+    }
+    fn upload_part(&mut self, part: &crate::scene::Part, img_views: &[wgpu::TextureView], white: &wgpu::TextureView, outdoor: bool) -> Option<(PartGpu, Vec<Draw>)> {
+        if part.instances.is_empty() { return None; }
+        let lod_on = self.tune.lod;
+        let tv = wgpu::BindingResource::TextureView;
+        let data: Vec<[f32; 20]> = part.instances.iter().enumerate().map(|(i, m)| {
+            let mut a = [0f32; 20]; a[..16].copy_from_slice(&m.to_cols_array());
+            let c = part.icol.as_ref().map(|c| c[i]).unwrap_or([1.0; 3]); a[16] = c[0]; a[17] = c[1]; a[18] = c[2]; a[19] = 1.0; a
+        }).collect();
+        // Bounding sphere in part space (center of the vertex box of all pieces, out to the farthest vertex)
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for p in &part.prims { for v in &p.verts { let q = Vec3::from(v.pos); lo = lo.min(q); hi = hi.max(q); } }
+        let c = (lo + hi) * 0.5;
+        let r = part.prims.iter().flat_map(|p| p.verts.iter()).map(|v| Vec3::from(v.pos).distance(c)).fold(0.0f32, f32::max);
+        let scl: Vec<f32> = part.instances.iter().map(|m| m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length())).collect();
+        let sph = part.instances.iter().zip(&scl).map(|(m, s)| { let w = m.transform_point3(c); [w.x, w.y, w.z, r * s] }).collect();
+        let tris: u64 = part.prims.iter().map(|p| p.idx.len() as u64 / 3).sum();
+        // LOD levels: versions simplified directly from the original with increasing error limits. Skipped unless reduced by more than 15 % from the previous level
+        let mut prim_lods: Vec<Vec<Vec<u32>>> = part.prims.iter().map(|_| vec![]).collect();
+        let mut welded: Vec<Option<(Vec<Vertex>, Vec<u32>)>> = part.prims.iter().map(|_| None).collect();
+        let (mut lod_err, mut lod_tris) = (vec![0.0f32], vec![tris]);
+        // Prebuilt LOD levels (terrain grid LOD, tree leaf thinning, lod::build); built here if absent
+        let auto = if part.lods.is_empty() && part.lod_auto && lod_on { crate::lod::auto(part, &self.tune, self.diag.part_stats) } else { None };
+        let levels = match &auto { Some(a) => { for (k, w) in a.welded.iter().enumerate() { welded[k] = w.clone(); } &a.levels } None => &part.lods };
+        for (e, ix) in levels {
+            lod_err.push(e.max(*lod_err.last().unwrap())); lod_tris.push(ix.iter().map(|i| i.len() as u64 / 3).sum());
+            for (k, i) in ix.iter().enumerate() { prim_lods[k].push(i.clone()); }
+        }
+        let nlev = lod_err.len();
+        let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(&part.name), contents: bytemuck::cast_slice(&data), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST });
+        let n = data.len() as u32;
+        let pg = PartGpu { moving: false, gen: self.next_gen(), name: part.name.clone(), lsph: [c.x, c.y, c.z, r], buf, data, sph, scl, base: part.instances.clone(), lod_err, lod_tris, lv: vec![0; n as usize], keys: Vec::with_capacity(n as usize), blend: false, far: 0.0, show: false, vis: vec![[(0, n, true); 3]; nlev] };
+        let mut draws = Vec::new();
+        for p in &part.prims {
+            let pk = part.prims.iter().position(|q| std::ptr::eq(q, p)).unwrap();
+            if p.idx.is_empty() && prim_lods[pk].iter().all(|i| i.is_empty()) { continue; }
+            // With LOD levels, merged vertices and indices (same shape as the original)
+            let (vs, i0): (&[Vertex], &[u32]) = match (&welded[pk], nlev > 1) { (Some((v, i)), true) => (v, i), _ => (&p.verts, &p.idx) };
+            let vb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(vs), usage: wgpu::BufferUsages::VERTEX });
+            let mk_ib = |idx: &[u32]| (self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(idx), usage: wgpu::BufferUsages::INDEX }), idx.len() as u32);
+            let mut lods = vec![mk_ib(i0)];
+            for ix in &prim_lods[pk] { lods.push(mk_ib(ix)); }
+            let m = &p.mat;
+            let (mode, size, gain, turn, vary) = match (&m.image, &m.photo) {
+                (Some(_), _) => (1.0, 1.0, 1.0, 0.0, 0.0),
+                (None, Some(p)) => (2.0, p.size, p.gain, p.turn as u8 as f32, p.vary as u8 as f32),
+                _ => (0.0, 1.0, 1.0, 0.0, 0.0),
+            };
+            let mu = MatU { base: m.base, emissive: [m.emissive[0], m.emissive[1], m.emissive[2], m.metal], flags: [mode, size, gain, m.cut], photo: [turn, vary, m.unlit as u8 as f32, m.ground as u8 as f32], extra: [layer_pull(m.layer), m.mode as f32, m.swap[0], m.swap[1]], imp: m.imp, ext: m.ext };
+            let mb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&mu), usage: wgpu::BufferUsages::UNIFORM });
+            let tvw = m.image.or(m.photo.as_ref().map(|p| p.image)).and_then(|i| img_views.get(i)).unwrap_or(white);
+            let mat = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.mat_bgl, entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: mb.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: tv(tvw) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.s_rep) }] });
+            let pipe = self.pipe_of(m);
+            let cast = !m.blend && !m.add && !m.ground && !m.unlit && !m.no_cast;
+            // Alpha-cut materials share the two depth pre-pass pipelines. Others use pipelines compiled per material kind (disabled with NATIVE_NOSPEC)
+            let pso = self.spec_key(m, outdoor).map(|key| {
+                if let Some(&i) = self.spec_of.get(&key) { return i; }
+                self.spec.push(make_pipe(&self.device, &self.kit, key.0, &spec_consts(key)));
+                self.spec_of.insert(key, self.spec.len() - 1); self.spec.len() - 1
+            });
+            draws.push(Draw { vb, lods, inst: usize::MAX, mat, pipe, cast, show: !m.shadow_only, pso });
+        }
+        Some((pg, draws))
+    }
+    fn next_gen(&mut self) -> u32 { self.gen_n = self.gen_n.wrapping_add(1).max(1); self.gen_n }
+
+    /// Add parts after scene upload (models that appear later, cells of a wide area). Reuses slots of removed parts. None if there is no scene or no free slot.
+    /// Re-sorts the draw order, and grows the visible-instance buffer if too small (allocation only outside a frame)
+    pub fn add_part(&mut self, d: PartDesc) -> Option<PartId> {
+        self.scene.as_ref()?;
+        let img_views: Vec<wgpu::TextureView> = d.images.iter().map(|im| self.mipped(im.w, im.h, &im.rgba)).collect();
+        let white = self.white.clone();
+        let outdoor = self.scene.as_ref().is_some_and(|s| s.outdoor);
+        let x = self.upload_part(&d.part, &img_views, &white, outdoor)?;
+        self.insert_parts(vec![x]).pop()
+    }
+    /// Put uploaded parts into free slots (generation 0) or at the end and re-sort the draw order once. Grows the visible-instance buffer if too small (allocation only outside a frame)
+    fn insert_parts(&mut self, items: Vec<(PartGpu, Vec<Draw>)>) -> Vec<PartId> {
+        let Some(sc) = self.scene.as_mut() else { return vec![] };
+        let mut ids = Vec::with_capacity(items.len());
+        for (pg, mut pd) in items {
+            let gen = pg.gen;
+            let idx = match sc.parts.iter().position(|p| p.gen == 0) { Some(i) => { sc.parts[i] = pg; i } None => { sc.parts.push(pg); sc.parts.len() - 1 } };
+            for dr in &mut pd { dr.inst = idx; }
+            sc.draws.extend(pd);
+            ids.push(PartId { idx: idx as u32, gen });
+        }
+        Self::reorder(sc);
+        let total: usize = sc.parts.iter().map(|p| p.data.len()).sum();
+        if (total * 3 * 80) as u64 > sc.vis_buf.size() {
+            sc.vis_buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("vis"), size: (total * 3 * 80) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        }
+        if sc.scratch.capacity() < total * 3 { sc.scratch.reserve(total * 3 - sc.scratch.len()); }
+        ids
+    }
+    /// Remove a part: drop its draws and free the slot (generation 0). Stale handles change nothing
+    pub fn remove_part(&mut self, id: PartId) {
+        let Some(sc) = self.scene.as_mut() else { return };
+        if Self::drop_part(sc, id) { Self::reorder(sc); }
+    }
+    fn drop_part(sc: &mut SceneGpu, id: PartId) -> bool {
+        let i = id.idx as usize;
+        if sc.parts.get(i).is_none_or(|p| p.gen != id.gen || id.gen == 0) { return false; }
+        sc.draws.retain(|d| d.inst != i);
+        let p = &mut sc.parts[i];
+        p.gen = 0; p.data.clear(); p.sph.clear(); p.scl.clear(); p.base.clear(); p.lv.clear(); p.keys.clear(); p.show = false; p.blend = false;
+        for v in &mut p.vis { *v = [(0, 0, false); 3]; }
+        true
+    }
+    /// Re-sync the draw order (opaque → double-sided → decal → blended film → additive, grouped by pipeline) and parts' transparency/visibility flags
+    fn reorder(sc: &mut SceneGpu) {
+        sc.bundles = None;
+        sc.draws.sort_by_key(|d| (d.pipe, d.pso));
+        for p in &mut sc.parts { p.blend = false; p.show = false; }
+        for d in &sc.draws { if d.pipe >= P_BLEND { sc.parts[d.inst].blend = true; } if d.show { sc.parts[d.inst].show = true; } }
+        sc.blend_order = (0..sc.draws.len()).filter(|&i| sc.draws[i].pipe >= P_BLEND).collect();
+    }
+
+    /// Diagnostics: draw call count last frame (main view, shadow) and the scene's part and draw counts. Counted when called (not counted inside a frame)
+    pub fn draw_stats(&self) -> (u32, u32, usize, usize) {
+        let Some(sc) = &self.scene else { return (0, 0, 0, 0) };
+        let calls = |k: usize, f: &dyn Fn(&Draw) -> bool| sc.draws.iter().filter(|d| f(d)).map(|d| d.lods.iter().enumerate().filter(|(l, x)| x.1 > 0 && sc.parts[d.inst].vis[*l][k].1 > 0).count() as u32).sum::<u32>();
+        (calls(0, &|d| d.show), calls(1, &|d| d.cast), sc.parts.iter().filter(|p| p.gen != 0).count(), sc.draws.len())
+    }
+    /// Find a part handle by name (once, after scene upload)
+    pub fn part(&self, name: &str) -> Option<PartId> { let ps = &self.scene.as_ref()?.parts; let i = ps.iter().position(|p| p.gen != 0 && p.name == name)?; Some(PartId { idx: i as u32, gen: ps[i].gen }) }
+    fn part_gpu(&self, id: PartId) -> Option<&PartGpu> { self.scene.as_ref()?.parts.get(id.idx as usize).filter(|p| p.gen == id.gen && id.gen != 0) }
+    /// Instance count (0 for stale handles)
+    pub fn slots(&self, id: PartId) -> u32 { self.part_gpu(id).map(|p| p.data.len() as u32).unwrap_or(0) }
+    /// Instance matrices at scene upload (empty for stale handles)
+    pub fn base(&self, id: PartId) -> &[Mat4] { self.part_gpu(id).map(|p| p.base.as_slice()).unwrap_or(&[]) }
+    /// Change only instances offset..: recompute bounding spheres and scales, upload only that range to the GPU. Zero-scale matrices (HIDDEN) are always culled
+    pub fn update_instances(&mut self, id: PartId, offset: u32, mats: &[Mat4]) {
+        let Some(sc) = &mut self.scene else { return };
+        let Some(p) = sc.parts.get_mut(id.idx as usize).filter(|p| p.gen == id.gen && id.gen != 0) else { return };
+        let o = offset as usize;
+        if o >= p.data.len() { return; }
+        let n = mats.len().min(p.data.len() - o);
+        if n == 0 { return; }
+        for (k, m) in mats[..n].iter().enumerate() {
+            let j = o + k;
+            p.data[j][..16].copy_from_slice(&m.to_cols_array());
+            let s = m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length());
+            if s == 0.0 { p.sph[j] = [0.0, 0.0, 0.0, f32::NEG_INFINITY]; p.scl[j] = 1e-6; continue; }
+            let w = m.transform_point3(Vec3::new(p.lsph[0], p.lsph[1], p.lsph[2]));
+            p.sph[j] = [w.x, w.y, w.z, p.lsph[3] * s]; p.scl[j] = s;
+        }
+        // Not uploaded to the GPU separately: next frame's selection packs instances into the visible-instance buffer and uploads once
+        p.moving = true;
+    }
+    /// Ground height for the far shadow cascade (so that when flying high, the ground below the focus stays within the cascade depth). None = focus height
+    pub fn set_shadow_ground(&mut self, z: Option<f32>) { self.shadow_ground = z; }
+    /// Change only instance colors (icol) offset.. (instance matrices unchanged)
+    pub fn update_instance_colors(&mut self, id: PartId, offset: u32, cols: &[[f32; 3]]) {
+        let Some(sc) = &mut self.scene else { return };
+        let Some(p) = sc.parts.get_mut(id.idx as usize).filter(|p| p.gen == id.gen && id.gen != 0) else { return };
+        let o = offset as usize;
+        for (k, c) in cols.iter().enumerate() { if let Some(d) = p.data.get_mut(o + k) { d[16] = c[0]; d[17] = c[1]; d[18] = c[2]; } }
+        p.moving = true;
+    }
+    /// Change the instance count (parts that borrow instances per cell on a shared mesh: cell forests). Added instances are hidden (zero-scale matrix). Mesh and material are unchanged;
+    /// only the instance array and visible-instance buffer are reallocated, so call it rarely and outside a frame (allocates)
+    pub fn set_instance_count(&mut self, id: PartId, n: u32) {
+        let Some(sc) = &mut self.scene else { return };
+        let Some(p) = sc.parts.get_mut(id.idx as usize).filter(|p| p.gen == id.gen && id.gen != 0) else { return };
+        let n = n as usize;
+        p.data.resize(n, [0.0; 20]); p.sph.resize(n, [0.0, 0.0, 0.0, f32::NEG_INFINITY]); p.scl.resize(n, 1e-6); p.base.resize(n, Mat4::ZERO); p.lv.resize(n, 0);
+        if p.keys.capacity() < n { p.keys.reserve(n - p.keys.len()); }
+        p.buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(&p.name), size: (n.max(1) * 80) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        p.moving = true;
+        sc.bundles = None;
+        let total: usize = sc.parts.iter().map(|p| p.data.len()).sum();
+        if (total * 3 * 80) as u64 > sc.vis_buf.size() {
+            sc.vis_buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("vis"), size: (total * 3 * 80) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        }
+        if sc.scratch.capacity() < total * 3 { sc.scratch.reserve(total * 3 - sc.scratch.len()); }
+    }
+    /// Acquire the next frame's surface ahead (waits for the display to free one). Read input after acquiring. Surface acquire time is added to prof\[0\]
+    pub fn acquire(&mut self) {
+        if (self.target.late() || self.target.uncap()) && self.scene.is_some() { return; }
+        let t0 = std::time::Instant::now();
+        self.target.acquire_ahead(&self.device);
+        self.prof[0] += t0.elapsed().as_secs_f64() * 1e3;
+    }
+    /// Attach the window surface (after windowless creation on another thread). Overlay also reuses the one used by the loading screen (uploaded textures kept)
+    fn attach_window(&mut self, wt: WindowTarget, ov: crate::overlay::Painter) {
+        self.dpr = wt.dpr();
+        self.target = Target::Window(wt);
+        self.ov = ov;
+        self.retarget();
+    }
+    pub fn resize(&mut self, w: u32, h: u32) {
+        if w == 0 || h == 0 { return; }
+        self.target.resize(&self.device, w, h);
+        self.retarget();
+    }
+    /// Change resolution scale (auto scale), device scale changed (moved to another display)
+    pub fn set_scale(&mut self, scale: f32, dpr: f32) { self.scale = scale; self.dpr = dpr; self.retarget(); }
+    fn retarget(&mut self) {
+        let (w, h) = self.target.size();
+        self.rsize = crate::quality::render_size(w, h, self.dpr, &self.quality, self.scale);
+        self.tg = make_targets(&self.device, self.target.format(), (w, h), self.rsize, if self.quality.msaa { MSAA } else { 1 }, &self.blit_bgl, &self.s_lin, self.target.late(), &self.grab_bgl, self.grab);
+        if let Some(sc) = &mut self.scene { sc.bundles = None; } // scene copy bind group (group 2) changes
+    }
+    /// Change sun, sky and fog values (time of day, weather). Does not re-upload the scene; shadow on/off, size and cascades keep their set_scene values
+    pub fn set_lighting(&mut self, e: &Env) {
+        if let Some(sc) = &mut self.scene { let on = sc.frame_u.sun_col[3] > 0.5; light_u(&mut sc.frame_u, e, on); }
+    }
+    /// Toggle scene copy after opaque: when on, blended materials can read group(2) color and depth copies (water refraction and thickness, heat haze).
+    /// Not enabled at quality tiers that use MSAA. When off, the pass is not split, so it costs nothing
+    pub fn set_scene_copy(&mut self, on: bool) { if self.grab != on { self.grab = on; self.retarget(); } }
+    /// Scene copy is actually enabled
+    pub fn scene_copy(&self) -> bool { self.tg.grab.is_some() }
+    /// Scene draw size (resolution scale and quality tier cap applied)
+    pub fn render_size(&self) -> (u32, u32) { self.rsize }
+    pub fn size(&self) -> (u32, u32) { self.target.size() }
+    /// Current frame latency and number of automatic changes (None if not automatic)
+    pub fn latency_auto(&self) -> Option<(u32, u32)> { self.auto_lat.as_ref().map(|a| (a.cur, a.switches)) }
+    pub fn aspect(&self) -> f32 { let (w, h) = self.target.size(); w as f32 / h as f32 }
+
+    /// Draw and present one frame. Without view, draws without a scene (start screen). With shot, saves that frame as PNG (only when surface copy is possible)
+    pub fn frame(&mut self, view: Option<&View>, ui: Option<Ui>, shot: Option<&std::path::Path>) -> Result<(), String> {
+        self.pump_uploads();
+        let t0 = std::time::Instant::now();
+        let uncap = self.target.uncap();
+        if uncap {
+            use std::sync::atomic::Ordering;
+            while self.inflight.load(Ordering::Acquire) >= 2 { let _ = self.device.poll(wgpu::PollType::Poll); std::thread::yield_now(); }
+            if self.frame_n % 120 == 0 { self.target.refresh_period(); }
+        }
+        self.frame_n = self.frame_n.wrapping_add(1);
+        // Late acquire: the scene is drawn to a separate image (off) and submitted first; the screen surface is acquired just before the copy.
+        // Mac waits 2~5 ms for the surface to be handed over, and the GPU draws the scene during that time
+        let late = self.target.late() && view.is_some() && self.scene.is_some() && self.tg.off.is_some();
+        let mut tex: Option<Out> = if late { self.target.take_pending() } else { match self.target.get(&self.device)? { Some(o) => Some(o), None => return Ok(()) } };
+        // Whether to present this frame (decoupled window: only after 0.9 of a display period has passed; capture frames always)
+        let present = self.target.want_present(late, shot.is_some());
+        let t1 = std::time::Instant::now();
+        let mut t2 = t1;
+        let t_sync = self.diag.gpu_sync.then(std::time::Instant::now); // Diagnostics: draw recording start → GPU end (independent of present wait)
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        // Read back GPU times of past frames and pick this frame's slot
+        let mut ts_slot = None;
+        if let (Some(t), true) = (&self.timer, view.is_some()) { ts_slot = t.begin(&self.device, &mut self.gpu_pass, &mut self.gpu_ms); }
+        // Begin/end timestamps of passes (pass count x 2 slots per slot)
+        let tw = |p: Pass| match (&self.timer, ts_slot) {
+            (Some(t), Some(k)) => Some(t.writes(k, p)),
+            _ => None,
+        };
+        let clear = self.clear;
+        match (view, self.scene.as_mut()) {
+            (Some(v), Some(sc)) => {
+                sc.frame_u.view_proj = v.view_proj.to_cols_array_2d();
+                // The inverse matrix for sky directions excludes the camera position (f64): an inverse containing the absolute position loses precision in f32, making sky and clouds jitter with the camera
+                sc.frame_u.inv_vp = (v.view_proj.as_dmat4() * glam::DMat4::from_translation(v.eye.as_dvec3())).inverse().as_mat4().to_cols_array_2d();
+                sc.frame_u.cam = [v.eye.x, v.eye.y, v.eye.z, 1.0];
+                sc.frame_u.cam_fwd = [v.fwd.x, v.fwd.y, v.fwd.z, 0.0];
+                if let Some((_, size, half, far, half2)) = &sc.shadow {
+                    // Shadow box follows the camera, snapped to shadow texels (prevents shimmering)
+                    let l = Vec3::from_slice(&sc.frame_u.sun_dir[..3]).normalize();
+                    let up = if l.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z };
+                    let lv0 = Mat4::look_to_rh(Vec3::ZERO, -l, up);
+                    let texel = 2.0 * half / *size as f32;
+                    let fc = lv0.transform_point3(v.focus);
+                    let snap = Vec3::new((fc.x / texel).round() * texel, (fc.y / texel).round() * texel, fc.z);
+                    let center = lv0.inverse().transform_point3(snap);
+                    let lv = Mat4::look_to_rh(center + l * (far * 0.5), -l, up);
+                    let pr = Mat4::orthographic_rh(-half, *half, -half, *half, 0.0, *far);
+                    sc.frame_u.shadow_vp = (pr * lv).to_cols_array_2d();
+                    // Far cascade: placed 0.6x half-width ahead in the view direction (behind is less visible)
+                    if *half2 > 0.0 {
+                        let h2 = *half2;
+                        let f = Vec3::new(v.fwd.x, v.fwd.y, 0.0).normalize_or_zero();
+                        let texel = 2.0 * h2 / *size as f32;
+                        let mut c0 = v.focus + f * (h2 * 0.6);
+                        if let Some(g) = self.shadow_ground { c0.z = g; }
+                        let fc = lv0.transform_point3(c0);
+                        let snap = Vec3::new((fc.x / texel).round() * texel, (fc.y / texel).round() * texel, fc.z);
+                        let center = lv0.inverse().transform_point3(snap);
+                        let far2 = 3.0 * h2;
+                        let lv = Mat4::look_to_rh(center + l * (far2 * 0.5), -l, up);
+                        sc.frame_u.shadow_vp2 = (Mat4::orthographic_rh(-h2, h2, -h2, h2, 0.0, far2) * lv).to_cols_array_2d();
+                    }
+                }
+                // Screen height in pixels / (2 tan(fov/2)): same value for tree leaf thinning (shader) and LOD selection
+                sc.frame_u.shadow_px[3] = self.rsize.1 as f32 / (2.0 * (v.fov_y * 0.5).tan());
+                // Water: wave slope and ripple variance from wind (baked four-octave variance 0.1464)
+                let ws = self.water[1].hypot(self.water[2]);
+                let slope = (0.025 + 0.015 * ws).min(0.18);
+                let (wx, wy) = if ws > 0.05 { (self.water[1] / ws, self.water[2] / ws) } else { (1.0, 0.0) };
+                sc.frame_u.water = [self.water[0] % 3600.0, wx, wy, slope];
+                sc.frame_u.water2 = [(0.003 + 0.00512 * ws - 0.1464 * slope * slope).max(0.0), self.water[0] % 1600.0, 0.0, 0.0];
+                self.queue.write_buffer(&sc.frame_buf, 0, bytemuck::bytes_of(&sc.frame_u));
+                // Frustum culling: main view uses the view frustum (four sides + near plane), shadow uses a sun-aligned box
+                let shadow_vp = sc.shadow.as_ref().map(|_| Mat4::from_cols_array_2d(&sc.frame_u.shadow_vp));
+                let shadow_vp2 = sc.shadow.as_ref().filter(|s| s.4 > 0.0).map(|_| Mat4::from_cols_array_2d(&sc.frame_u.shadow_vp2));
+                if let Some(m) = shadow_vp2 { let mut f2 = sc.frame_u; f2.shadow_vp = m.to_cols_array_2d(); self.queue.write_buffer(&sc.frame_buf2, 0, bytemuck::bytes_of(&f2)); }
+                let planes = [crate::cull::visibility::frustum(&v.view_proj, false), shadow_vp.map(|m| crate::cull::visibility::frustum(&m, true)).unwrap_or_default(), shadow_vp2.map(|m| crate::cull::visibility::frustum(&m, true)).unwrap_or_default()];
+                // LOD selection, culling, front-to-back sort (cull/visibility.rs)
+                let kpx = self.rsize.1 as f32 / (2.0 * (v.fov_y * 0.5).tan());
+                let cpx = if self.px_cull { self.quality.px_cull } else { 0.0 };
+                let drawn = crate::cull::visibility::select(&mut sc.parts, &mut sc.scratch, &crate::cull::visibility::Params { eye: v.eye, planes, shadow: [shadow_vp.is_some(), shadow_vp2.is_some()], cull: self.cull, kpx, lod_px: self.lod_px, px_cull: cpx });
+                self.drawn = drawn;
+                if self.diag.part_stats && { static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 120 == 0 } { // Diagnostics: parts with many visible instances
+                    let mut v: Vec<(u32, u64, &str)> = sc.parts.iter().filter(|p| p.show).map(|p| { let n: u32 = (0..p.lod_err.len()).map(|l| p.vis[l][0].1).sum(); let t: u64 = (0..p.lod_err.len()).map(|l| p.lod_tris[l] * p.vis[l][0].1 as u64).sum(); (n, t, p.name.as_str()) }).collect();
+                    v.sort_unstable_by(|a, b| b.1.cmp(&a.1)); eprintln!("parts: {:?}", &v[..v.len().min(12)]);
+                }
+                t2 = std::time::Instant::now();
+                if !sc.scratch.is_empty() { self.queue.write_buffer(&sc.vis_buf, 0, bytemuck::cast_slice(&sc.scratch)); }
+                if self.tune.bundles && self.device.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE) {
+                    if sc.bundles.is_none() {
+                        let s = crate::passes::bundle::Spec { pipes: &self.pipes, spec: &self.spec, sky: &self.sky_pipe, cut_pre: self.cut_pre, scene_bg: &self.tg.scene_bg,
+                            color: self.target.format(), depth: DEPTH, msaa: if self.quality.msaa { MSAA } else { 1 }, shadow_pipe: &self.shadow_pipe };
+                        sc.bundles = Some(crate::passes::bundle::Bundles::build(&self.device, sc, &s));
+                    }
+                    if let Some(mut b) = sc.bundles.take() { b.fill(&self.queue, sc); sc.bundles = Some(b); }
+                }
+                // Pass order is PASSES (render graph): each pass has a name and GPU time slot. For a new pass, add a name to Pass and a branch here
+                for pass in PASSES { match pass {
+                    Pass::Shadow => { if let Some((sv, size, _, _, h2)) = &sc.shadow { crate::passes::shadow::record(&mut enc, sc, sv, *size, *h2 > 0.0, &self.shadow_pipe, tw(Pass::Shadow)); } }
+                    Pass::GrassBake => {
+                        if let Some(g) = &mut self.grass { g.prepare(&self.queue, v.view_proj, v.eye, self.water[0], [self.water[1], self.water[2]]); let ts = if g.needs_bake() { tw(Pass::GrassBake) } else { None }; g.bake(&self.queue, &mut enc, &sc.frame_bg, ts); }
+                    }
+                    Pass::CloudMarch => {
+                        // Volumetric cloud march (before scene passes): drift [m] (x −= east wind x 2 x time, z += north wind x 2 x time)
+                        if let Some(cl) = &mut self.clouds {
+                            let f = &sc.frame_u;
+                            let fog_sigma = if f.fog[0] > 1.5 { f.fog[1] } else { 0.0 };
+                            // Core wind is an instantaneous value with gusts, so smooth it (time constant 5 s) then accumulate over frame time (instant wind x total time makes clouds jump on every gust)
+                            let (fl, wm, t0) = &mut self.cloud_flow;
+                            let dt = (self.water[0] - *t0).clamp(0.0, 0.1); *t0 = self.water[0];
+                            let k = 1.0 - (-dt / 5.0).exp();
+                            wm[0] += (self.water[1] - wm[0]) * k; wm[1] += (self.water[2] - wm[1]) * k;
+                            fl[0] -= wm[0] * 2.0 * dt; fl[1] += wm[1] * 2.0 * dt;
+                            let wind = *fl;
+                            // Cloud buffer size does not follow dynamic resolution: when the scene shrinks, cloud cells grow and jitter/reprojection look unstable
+                            let (sw, sh) = self.target.size();
+                            let crs = crate::quality::render_size(sw, sh, self.dpr, &self.quality, 1.0);
+                            cl.march(&self.device, &self.queue, &mut enc, tw(Pass::CloudMarch), crs, f.view_proj, f.inv_vp, f.cam, f.sun_dir, f.sun_col, f.hemi_sky, fog_sigma, wind);
+                        }
+                    }
+                    Pass::Scene => {
+                        // Scene target: (with MSAA, multisample → resolve) scene image (off when drawn smaller, otherwise the surface)
+                        // Diagnostics (NATIVE_BENCH=n): draw the scene pass n times to keep the GPU busy and time only the last (background windows lower clocks and make values unstable)
+                        let reps = self.diag.bench_reps.max(1);
+                        for rep in 0..reps {
+                        let single = self.tg.off.as_ref().map(|o| &o.0).unwrap_or_else(|| &tex.as_ref().expect("surface").view);
+                        let (cv, rv, st) = match &self.tg.ms { Some(m) => (m, Some(single), wgpu::StoreOp::Discard), None => (single, None, wgpu::StoreOp::Store) };
+                        let res = crate::passes::scene::Res { pipes: &self.pipes, spec: &self.spec, sky: &self.sky_pipe, grass: self.grass.as_ref(), clouds: self.clouds.as_ref(), cut_pre: self.cut_pre, scene_bg: &self.tg.scene_bg };
+                        let grab = self.tg.grab.as_ref().map(|g| crate::passes::scene::Grab { color: &g.color, depth: &g.depth, color_copy: &g.color_copy, depth_copy: &g.depth_copy });
+                        crate::passes::scene::record(&mut enc, sc, &res, (cv, rv, st), &self.tg.depth, clear, if rep + 1 == reps { tw(Pass::Scene) } else { None }, grab);
+                        }
+                    }
+                    Pass::Blit => {
+                        if let (Some((_, bg)), true) = (&self.tg.off, present) {
+                            if tex.is_none() {
+                                let done = std::mem::replace(&mut enc, self.device.create_command_encoder(&Default::default()));
+                                self.queue.submit(Some(done.finish()));
+                                let ta = std::time::Instant::now();
+                                let Some(t) = self.target.get(&self.device)? else { return Ok(()) };
+                                self.prof[0] += ta.elapsed().as_secs_f64() * 1e3;
+                                tex = Some(t);
+                            }
+                            let out = &tex.as_ref().expect("surface").view;
+                            let mut bp = enc.begin_render_pass(&wgpu::RenderPassDescriptor { multiview_mask: None, label: Some("blit"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None, view: out, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                                depth_stencil_attachment: None, timestamp_writes: tw(Pass::Blit), occlusion_query_set: None });
+                            bp.set_pipeline(&self.blit_pipe); bp.set_bind_group(0, bg, &[]); bp.draw(0..3, 0..1);
+                        }
+                    }
+                } }
+            }
+            _ => {
+                let _rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor { multiview_mask: None, label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None, view: &tex.as_ref().expect("surface").view, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }), store: wgpu::StoreOp::Store } })],
+                    depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None });
+            }
+        }
+        match (&ui, &tex) {
+            (Some(ui), None) => { self.ov.write_textures(&self.device, &self.queue, ui); self.ov.free(ui); } // frame not presented: only sync textures
+            (Some(ui), Some(o)) => { let size = self.target.size(); self.ov.pass(&self.device, &self.queue, &mut enc, &o.view, size, ui, None); }
+            _ => {}
+        }
+        let readback = match (shot, &tex) { (Some(_), Some(o)) if self.target.can_copy() => {
+            let (w, h) = self.target.size();
+            let bpr = (w * 4).div_ceil(256) * 256;
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (bpr * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+            enc.copy_texture_to_buffer(self.target.texture(o).as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) } }, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
+            Some((buf, bpr, w, h))
+        } _ => None };
+        if let (Some(t), Some(k), true) = (&self.timer, ts_slot, view.is_some() && self.scene.is_some()) { t.resolve(&mut enc, k); }
+        let t3 = std::time::Instant::now();
+        self.queue.submit(Some(enc.finish()));
+        if uncap {
+            let n = self.inflight.clone(); n.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.queue.on_submitted_work_done(move || { n.fetch_sub(1, std::sync::atomic::Ordering::AcqRel); });
+        }
+        if let Some(t) = t_sync { let _ = self.device.poll(wgpu::PollType::wait_indefinitely()); if self.lat.len() < self.lat.capacity() { self.lat.push(t.elapsed().as_secs_f32() * 1e3); } }
+        let t4 = std::time::Instant::now();
+        if let (Some(t), Some(k), true) = (&self.timer, ts_slot, view.is_some() && self.scene.is_some()) { t.map(k); }
+        let presented = tex.is_some();
+        if let Some(t) = tex { self.target.present(&self.queue, t); }
+        let t5 = std::time::Instant::now();
+        if let (Some(a), true, true, Target::Window(_)) = (self.auto_lat.as_mut(), presented, view.is_some(), &self.target) {
+            if self.frame_n % 120 == 0 { self.target.refresh_period(); }
+            let cpu = ((t4 - t1).as_secs_f64() * 1e3) as f32;
+            if let Some(n) = a.after_present(self.target.period(), cpu, self.gpu_ms) { if !self.target.set_latency(&self.device, n) { a.cur = 3 - n; } }
+        }
+        if let Some(ti) = self.lat_in.take() {
+            self.lat_n = self.lat_n.wrapping_add(1);
+            if self.lat_n % 8 == 0 { let _ = self.device.poll(wgpu::PollType::wait_indefinitely()); if self.lat.len() < self.lat.capacity() { self.lat.push(ti.elapsed().as_secs_f32() * 1e3); } }
+        }
+        let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e3;
+        for (k, v) in [ms(t0, t1), ms(t1, t2), ms(t2, t3), ms(t3, t4), ms(t4, t5)].into_iter().enumerate() { self.prof[k] += v; }
+        if let (Some((buf, bpr, w, h)), Some(path)) = (readback, shot) {
+            buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            let data = buf.slice(..).get_mapped_range().expect("map readback buffer");
+            let bgra = matches!(self.target.format(), wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Bgra8Unorm);
+            let mut px = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h { let row = &data[(y * bpr) as usize..(y * bpr + w * 4) as usize]; for c in row.chunks(4) { if bgra { px.extend_from_slice(&[c[2], c[1], c[0], 255]); } else { px.extend_from_slice(&[c[0], c[1], c[2], 255]); } } }
+            image::save_buffer(path, &px, w, h, image::ColorType::Rgba8).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+/// Copy scene light values (Env) into frame values. shadow = shadows on (sun_col.w)
+fn light_u(fu: &mut FrameU, e: &Env, shadow: bool) {
+    let v4 = |a: [f32; 3], w: f32| [a[0], a[1], a[2], w];
+    fu.sun_dir = v4(e.sun_dir, 1.0); fu.sun_col = v4(e.sun, if shadow { 1.0 } else { 0.0 });
+    fu.hemi_sky = v4(e.hemi_sky, 0.0); fu.hemi_gnd = v4(e.hemi_ground, 0.0);
+    fu.fog = [e.fog_mode as f32, e.fog_a, e.fog_b, 0.0]; fu.fog_col = v4(e.fog, 0.0);
+    fu.zenith = v4(e.zenith, 0.0); fu.horizon = v4(e.horizon, 0.0); fu.sun_disc = v4(e.sun_disc, e.sun_visible); fu.cloud = v4(e.cloud, e.veil);
+}
