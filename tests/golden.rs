@@ -61,7 +61,11 @@ fn fog_blend() -> (Scene, View) {
     (sc, view(Vec3::new(0.0, -6.0, 5.0), Vec3::new(0.0, 40.0, 4.0)))
 }
 
+/// One renderer at a time: test threads run in parallel, and opening two devices at once crashed the Windows software GPU (WARP)
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn check(name: &str, (sc, v): (Scene, View)) {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
     let out = std::env::temp_dir().join(format!("trilit_golden_{name}.png"));
     let mut r = Renderer::new_headless((W, H), &Options::default()).expect("renderer");
