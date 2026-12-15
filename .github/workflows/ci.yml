@@ -17,7 +17,7 @@ jobs:
       matrix:
         include:
           # Metal: golden images are compared against tests/golden.
-          - os: macos-14
+          - os: macos-latest
           # Vulkan on the software rasteriser (lavapipe): frames are checked for being drawn.
           - os: ubuntu-24.04
           # DX12 on WARP (software): frames are checked for being drawn.
