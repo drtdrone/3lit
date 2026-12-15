@@ -959,6 +959,23 @@ impl Renderer {
         self.retarget();
     }
     /// Change resolution scale (auto scale), device scale changed (moved to another display)
+    /// Current quality tier name
+    pub fn quality_name(&self) -> &'static str { self.quality.name }
+    /// Switch the quality tier while running (for automatic step-down). Applied now: draw size cap, small-object culling,
+    /// ground pattern layers, grass spacing (off at low), volumetric clouds (off at low). MSAA and the shadow map size stay as created
+    /// (they need new pipelines and targets; the shadow size follows the tier at the next set_scene). Unknown names are ignored
+    pub fn set_quality(&mut self, name: &str) {
+        let Some(mut q) = crate::quality::QUALITY.iter().copied().find(|q| q.name == name) else { return };
+        q.msaa = self.quality.msaa;
+        q.shadow = self.quality.shadow;
+        if let Some(v) = self.tune.macro_layers { q.macro_layers = v; }
+        self.quality = q;
+        let sp = crate::grass::spacing(q.name);
+        if sp <= 0.0 { self.grass = None; } else if let Some(g) = &mut self.grass { g.set_spacing(sp); }
+        if q.name == "low" { self.clouds = None; }
+        if let Some(sc) = &mut self.scene { sc.frame_u.macro_hi[3] = q.macro_layers as f32; }
+        self.retarget();
+    }
     pub fn set_scale(&mut self, scale: f32, dpr: f32) { self.scale = scale; self.dpr = dpr; self.retarget(); }
     fn retarget(&mut self) {
         let (w, h) = self.target.size();

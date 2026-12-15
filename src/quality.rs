@@ -28,6 +28,11 @@ pub fn pick(name: &str, gpu: &str) -> Quality {
     QUALITY.iter().copied().find(|q| q.name == want).unwrap_or(QUALITY[2])
 }
 
+/// Next lower tier for automatic step-down (native -> high -> medium -> low). None at low
+pub fn lower(name: &str) -> Option<&'static str> {
+    match name { "native" => Some("high"), "high" => Some("medium"), "medium" => Some("low"), _ => None }
+}
+
 pub const SCALE_MIN: f32 = 0.5;
 pub const SCALE_MAX: f32 = 1.0;
 const SCALE_STEP: f32 = 0.05;
@@ -43,24 +48,31 @@ pub fn render_size(pw: u32, ph: u32, dpr: f32, q: &Quality, scale: f32) -> (u32,
 /// Automatic scale. Every 0.5 s, decided from the p90 frame time of the last 0.75 s.
 /// If p90 > target x 1.2, lower by 0.05; if p90 < target x 1.05 for 2 s in a row, raise by 0.05. A lowered scale is not raised again for 10 s (doubles on repeat, max 60 s).
 /// If GPU time is known, lower only when the GPU uses 85 % or more of the target (if it is lighter but still slow, pixels are not the cause),
+/// If the scale is already at its minimum and frames stay slow and GPU-bound for 3 s, sets tier_down (the caller lowers the quality tier and clears it).
 /// raise only when the predicted GPU time at the raised scale (∝ scale²) is below 85 % of the target; if the prediction is below 60 %, ignore the failed-scale wait
 pub struct AutoScale {
     pub scale: f32,
     t: [f64; 256], f: [f32; 256], g: [f32; 256], head: usize, n: usize, buf: [f32; 256], gbuf: [f32; 256],
     last_decide: f64, hold_until: f64, up: u32, failed_scale: f32, failed_until: f64, backoff: f64, changed_at: f64,
     pub changes: u32,
+    /// Decisions in a row at minimum scale that were still slow and GPU-bound
+    floor_slow: u32,
+    /// Set when a lower quality tier is needed; the caller clears it with take_tier_down
+    pub tier_down: bool,
 }
 
 impl AutoScale {
     pub fn new(scale: f32) -> Self {
         Self { scale, t: [0.0; 256], f: [0.0; 256], g: [f32::NAN; 256], head: 0, n: 0, buf: [0.0; 256], gbuf: [0.0; 256], last_decide: f64::NEG_INFINITY, hold_until: 0.0, up: 0,
-            failed_scale: f32::INFINITY, failed_until: 0.0, backoff: 10.0, changed_at: f64::NEG_INFINITY, changes: 0 }
+            failed_scale: f32::INFINITY, failed_until: 0.0, backoff: 10.0, changed_at: f64::NEG_INFINITY, changes: 0, floor_slow: 0, tier_down: false }
     }
     /// One frame: interval ms, GPU time gpu (NaN if unknown)
     pub fn frame(&mut self, t: f64, ms: f32, gpu: f32) {
         self.t[self.head] = t; self.f[self.head] = ms; self.g[self.head] = gpu;
         self.head = (self.head + 1) % 256; self.n = (self.n + 1).min(256);
     }
+    /// true once after a step-down was requested (clears the flag)
+    pub fn take_tier_down(&mut self) -> bool { std::mem::take(&mut self.tier_down) }
     /// Window resized: no decision for 1 s
     pub fn settle(&mut self, t: f64) { self.hold_until = t + 1.0; self.up = 0; self.changed_at = t; }
     /// Decide. target_ms = display refresh period. true if changed
@@ -81,6 +93,13 @@ impl AutoScale {
         // GPU time arrives a few frames late and is noisy, so use the median
         let gpu = if gn > 0 { let g = &mut self.gbuf[..gn]; g.sort_unstable_by(|a, b| a.total_cmp(b)); g[gn / 2] } else { f32::NAN };
         let known = !gpu.is_nan();
+        // Scale cannot go lower: after 6 slow decisions in a row (3 s), ask for a lower tier and wait 2 s before judging again
+        if self.scale <= SCALE_MIN && p90 > target_ms * 1.2 && !(known && gpu < target_ms * 0.85) {
+            self.floor_slow += 1;
+            if self.floor_slow >= 6 { self.floor_slow = 0; self.tier_down = true; self.hold_until = t + 2.0; self.changed_at = t; }
+            return false;
+        }
+        self.floor_slow = 0;
         if p90 > target_ms * 1.2 && self.scale > SCALE_MIN && !(known && gpu < target_ms * 0.85) {
             let repeat = self.scale >= self.failed_scale && t < self.failed_until + 60.0;
             self.backoff = if repeat { (self.backoff * 2.0).min(60.0) } else { 10.0 };
@@ -101,3 +120,42 @@ impl AutoScale {
 }
 
 fn r2(x: f32) -> f32 { (x * 100.0).round() / 100.0 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Feed `secs` of frames at `ms` each (GPU time `gpu`), deciding every frame like the app does
+    fn run(a: &mut AutoScale, t0: f64, secs: f64, ms: f32, gpu: f32) -> f64 {
+        let mut t = t0;
+        while t < t0 + secs { t += ms as f64 / 1e3; a.frame(t, ms, gpu); a.update(t, 16.67); }
+        t
+    }
+
+    #[test]
+    fn steps_tier_down_only_at_minimum_scale() {
+        let mut a = AutoScale::new(SCALE_MAX);
+        // 30 ms GPU-bound frames: the scale falls to the minimum first, then a tier step-down is requested
+        let t = run(&mut a, 0.0, 6.0, 30.0, 29.0);
+        assert!(!a.tier_down, "no step-down before the scale reaches its minimum");
+        let t = run(&mut a, t, 6.0, 30.0, 29.0);
+        assert_eq!(a.scale, SCALE_MIN);
+        assert!(a.take_tier_down() && !a.tier_down);
+        // CPU-bound (GPU light) at minimum scale: lowering the tier would not help
+        let mut b = AutoScale::new(SCALE_MIN);
+        run(&mut b, t, 10.0, 30.0, 5.0);
+        assert!(!b.tier_down);
+        // Fast frames: never
+        let mut c = AutoScale::new(SCALE_MIN);
+        run(&mut c, 0.0, 10.0, 10.0, 8.0);
+        assert!(!c.tier_down);
+    }
+
+    #[test]
+    fn lower_chain() {
+        assert_eq!(lower("native"), Some("high"));
+        assert_eq!(lower("high"), Some("medium"));
+        assert_eq!(lower("medium"), Some("low"));
+        assert_eq!(lower("low"), None);
+    }
+}

@@ -53,6 +53,17 @@ pub struct Grass {
 
 
 impl Grass {
+    /// Change the clump spacing at runtime (quality step-down). false if the tile grid would not fit (keep the old spacing)
+    pub fn set_spacing(&mut self, sp: f32) -> bool {
+        let cells = ((TILE / sp).round() as u32).max(1);
+        let tm = cells as f32 * sp;
+        let n = ((2.0 * R) / tm).ceil() as u32 + 1;
+        if sp <= 0.0 || (n * n) as usize > MAX_TILES { return false; }
+        let full = cells * cells;
+        self.u.cfg = [sp, cells as f32, perm_stride(full) as f32, full as f32];
+        (self.tm, self.n, self.full) = (tm, n, full);
+        true
+    }
     /// None on quality tier low or without data
     #[allow(clippy::too_many_arguments)]
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, field: &crate::scene::GrassField, quality: &str, frame_bgl: &wgpu::BindGroupLayout,
