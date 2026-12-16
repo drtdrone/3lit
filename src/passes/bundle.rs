@@ -17,7 +17,7 @@ pub(crate) struct Bundles { pub scene: wgpu::RenderBundle, pub shadow: Vec<wgpu:
 
 /// Inputs for building bundles: shared and per-material-kind pipelines, alpha-cut depth pre-pass, texture formats
 pub(crate) struct Spec<'a> {
-    pub pipes: &'a [wgpu::RenderPipeline], pub spec: &'a [wgpu::RenderPipeline], pub sky: &'a wgpu::RenderPipeline, pub cut_pre: bool, pub scene_bg: &'a wgpu::BindGroup,
+    pub pipes: &'a [wgpu::RenderPipeline], pub spec: &'a [wgpu::RenderPipeline], pub dpipes: &'a [Option<wgpu::RenderPipeline>], pub dspec: &'a [Option<wgpu::RenderPipeline>], pub sky: &'a wgpu::RenderPipeline, pub cut_pre: bool, pub scene_bg: &'a wgpu::BindGroup,
     pub color: wgpu::TextureFormat, pub depth: wgpu::TextureFormat, pub msaa: u32, pub shadow_pipe: &'a wgpu::RenderPipeline,
 }
 
@@ -43,7 +43,7 @@ impl Bundles {
         let n: usize = sc.draws.iter().map(|d| d.lods.iter().filter(|x| x.1 > 0).count() * 2).sum::<usize>() * 4;
         let buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("indirect"), size: (n.max(1) * 20) as u64, usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let mut slots = Vec::with_capacity(n);
-        let nopaque = sc.draws.len() - sc.blend_order.len();
+        let nopaque = sc.draws.partition_point(|d| d.pipe < crate::render::P_BLEND);
         let poff = if sc.outdoor { 0 } else { 6 };
         let mut be = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor { label: Some("opaque"), color_formats: &[Some(s.color)],
             depth_stencil: Some(wgpu::RenderBundleDepthStencil { format: s.depth, depth_read_only: false, stencil_read_only: true }), sample_count: s.msaa, multiview: None });
@@ -58,14 +58,17 @@ impl Bundles {
             if pre && d.pipe == P_CUT {
                 if !pre_done {
                     be.set_pipeline(&s.pipes[12]);
-                    for d2 in 0..nopaque { if sc.draws[d2].pipe == P_CUT && sc.draws[d2].show { part(&mut be, sc, &buf, &mut slots, d2, 0); } }
-                    be.set_pipeline(&s.pipes[13]); cur = usize::MAX - 1; pre_done = true;
+                    for d2 in 0..nopaque { let x = &sc.draws[d2]; if x.pipe == P_CUT && x.show && !x.dith { part(&mut be, sc, &buf, &mut slots, d2, 0); } }
+                    if let Some(p) = &s.dpipes[12] { be.set_pipeline(p); for d2 in 0..nopaque { let x = &sc.draws[d2]; if x.pipe == P_CUT && x.show && x.dith { part(&mut be, sc, &buf, &mut slots, d2, 0); } } }
+                    cur = usize::MAX; pre_done = true;
                 }
+                let (id, dp) = if d.dith { (usize::MAX - 2, s.dpipes[13].as_ref()) } else { (usize::MAX - 1, None) };
+                if cur != id { be.set_pipeline(dp.unwrap_or(&s.pipes[13])); cur = id; }
                 part(&mut be, sc, &buf, &mut slots, di, 0);
                 continue;
             }
-            let id = d.pso.map_or(d.pipe, |i| 100 + i);
-            if cur != id { be.set_pipeline(match d.pso { Some(i) => &s.spec[i], None => &s.pipes[d.pipe + poff] }); cur = id; }
+            let id = d.pso.map_or(d.pipe, |i| 100 + i) | if d.dith { 1 << 30 } else { 0 };
+            if cur != id { be.set_pipeline(crate::passes::scene::pick(s.pipes, s.spec, s.dpipes, s.dspec, d, poff)); cur = id; }
             part(&mut be, sc, &buf, &mut slots, di, 0);
         }
         let scene = be.finish(&wgpu::RenderBundleDescriptor { label: Some("opaque") });

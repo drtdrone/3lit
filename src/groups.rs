@@ -5,7 +5,7 @@ use crate::world::{GroupDesc, GroupId, GroupState};
 use std::collections::VecDeque;
 
 /// Group being uploaded. Large images are split into row bands (BAND bytes) uploaded as several jobs; mipmaps are built after the last band
-pub(super) struct Pending { desc: GroupDesc, imgs: Vec<wgpu::TextureView>, img: Option<(wgpu::Texture, u32)>, next_part: usize, done: Vec<(PartGpu, Vec<Draw>)> }
+pub(super) struct Pending { desc: GroupDesc, dith: [f32; 2], imgs: Vec<wgpu::TextureView>, img: Option<(wgpu::Texture, u32)>, next_part: usize, done: Vec<(PartGpu, Vec<Draw>)> }
 /// Image bytes per upload job (split on row boundaries)
 const BAND: usize = 1 << 20;
 /// Measures time per byte \[ms\] for each job kind (image band, part, group insert) to predict the next job's time
@@ -46,7 +46,7 @@ impl Renderer {
         self.scene.as_ref()?;
         let g = &mut self.groups;
         g.gen_n = g.gen_n.wrapping_add(1).max(1);
-        let p = Slot::Pending(Box::new(Pending { imgs: Vec::with_capacity(d.images.len()), img: None, next_part: 0, done: Vec::with_capacity(d.parts.len()), desc: d }));
+        let p = Slot::Pending(Box::new(Pending { dith: [0.0, 1.0], imgs: Vec::with_capacity(d.images.len()), img: None, next_part: 0, done: Vec::with_capacity(d.parts.len()), desc: d }));
         let idx = match g.slots.iter().position(|s| matches!(s.1, Slot::Free)) { Some(i) => { g.slots[i] = (g.gen_n, p); i } None => { g.slots.push((g.gen_n, p)); g.slots.len() - 1 } };
         // The front group may already have some pieces uploaded, so insert after it (urgent groups keep insertion order)
         if urgent {
@@ -76,6 +76,20 @@ impl Renderer {
     }
     /// Part handles of a visible group (in desc.parts order; parts without instances are skipped). Empty if uploading or absent
     pub fn group_parts(&self, id: GroupId) -> &[PartId] { match self.groups.get(id) { Some(Slot::Ready(v)) => v, _ => &[] } }
+    /// Screen-door cross-fade: the group's pixels are drawn only where a fixed per-pixel noise in \[0, 1) falls in \[lo, hi), in the view and shadow passes,
+    /// for every material kind including shader extensions. Swap a group for another by giving the new one \[0, t) and the old one \[t, 1) while t runs 0 → 1:
+    /// each pixel is covered exactly once. \[0, 1) (the default) draws normally; ranges other than that use a dithered pipeline variant (built the first time a
+    /// material kind needs it, a few ms), so steady-state cost is unchanged. A group still uploading keeps the range and gets it when it appears
+    pub fn set_group_dither(&mut self, id: GroupId, lo: f32, hi: f32) {
+        let r = [lo.clamp(0.0, 1.0), hi.clamp(0.0, 1.0)];
+        if self.groups.get(id).is_none() { return; }
+        let i = id.idx as usize;
+        match std::mem::replace(&mut self.groups.slots[i].1, Slot::Free) {
+            Slot::Pending(mut p) => { p.dith = r; self.groups.slots[i].1 = Slot::Pending(p); }
+            Slot::Ready(ids) => { self.set_parts_dither(&ids, r); self.groups.slots[i].1 = Slot::Ready(ids); }
+            Slot::Free => {}
+        }
+    }
     /// Time \[ms\] per frame for group uploads (default 2). At least one job always runs
     pub fn set_upload_budget(&mut self, ms: f32) { self.groups.budget_ms = ms.max(0.0); }
     /// CPU time \[ms\] spent on group uploads this frame (including submit)
@@ -132,6 +146,7 @@ impl Renderer {
                     }
                     _ => {
                         let ids = self.insert_parts(std::mem::take(&mut p.done));
+                        if p.dith != [0.0, 1.0] { self.set_parts_dither(&ids, p.dith); }
                         self.groups.slots[gi].1 = Slot::Ready(ids);
                         self.groups.order.pop_front(); self.groups.urgent.retain(|&k| k != gi);
                         ready += 1;

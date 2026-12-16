@@ -2,6 +2,8 @@
 //! extra parts. Front ring: blended discs (a spinning prop's motion disc), alpha multiplies. Back ring: alpha-cut
 //! blades, alpha becomes a per-pixel dither. Each instance fades on its own phase; below half alpha an instance
 //! stops casting shadows. Only alpha changes per frame (matrices stay as uploaded), and nothing is allocated per frame.
+//! Front strip: thin white marks at 0.35 alpha, blended in linear space on the left and in display space (`Material::display`,
+//! as WebGL / three.js blend) on the right; the display-space ones read fainter, matching the web build.
 //!   cargo run --release --example instance_alpha
 //!   cargo run --release --example instance_alpha -- --shot instance_alpha.png
 mod common;
@@ -28,6 +30,10 @@ impl Demo for Fades {
         let (cv, ci) = cube();
         sc.parts.push(Part::new("discs", sv, si, Material { base: [0.75, 0.8, 0.85, 1.0], blend: true, ..Default::default() }, ring(5.0, -2.0, Vec3::new(1.8, 1.8, 0.06))));
         sc.parts.push(Part::new("blades", cv.clone(), ci.clone(), Material { base: rgb(0x2f6fd8), cut: 0.5, ..Default::default() }, ring(5.0, 5.0, Vec3::new(2.4, 0.3, 0.08))));
+        let marks = |x0: f32| (0..6).map(|k| Mat4::from_scale_rotation_translation(Vec3::new(0.12, 2.0, 0.02), Quat::IDENTITY, Vec3::new(x0 + k as f32 * 0.6, -5.0, 0.05))).collect::<Vec<_>>();
+        let mark = |display: bool| Material { base: [1.0, 1.0, 1.0, 0.35], blend: true, unlit: true, display, ..Default::default() };
+        sc.parts.push(Part::new("marks-linear", cv.clone(), ci.clone(), mark(false), marks(-5.0)));
+        sc.parts.push(Part::new("marks-display", cv.clone(), ci.clone(), mark(true), marks(1.8)));
         sc.parts.push(Part::new("posts", cv, ci, Material { base: rgb(0xd8c9a8), ..Default::default() }, (0..2).map(|k| Mat4::from_scale_rotation_translation(Vec3::new(0.4, 0.4, 3.2), Quat::IDENTITY, Vec3::new(0.0, k as f32 * 7.0 - 2.0, 1.6))).collect()));
         sc
     }

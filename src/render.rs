@@ -40,7 +40,11 @@ enum ExtRes { Buf(wgpu::Buffer), Tex(wgpu::TextureView) }
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct MatU { base: [f32; 4], emissive: [f32; 4], flags: [f32; 4], photo: [f32; 4], extra: [f32; 4], imp: [f32; 4], ext: [[f32; 4]; 22] }
+struct MatU { base: [f32; 4], emissive: [f32; 4], flags: [f32; 4], photo: [f32; 4], extra: [f32; 4], imp: [f32; 4], ext: [[f32; 4]; 22], dith: [f32; 4] }
+/// Byte offset of MatU::dith (rewritten in place by set_group_dither)
+const DITH_OFF: u64 = std::mem::offset_of!(MatU, dith) as u64;
+/// Full screen-door range (no dithering)
+const DITH_ALL: [f32; 2] = [0.0, 1.0];
 
 /// Depth-test pull-forward per priority layer (fraction of distance). Visible position is unchanged; only depth moves.
 /// A fixed bias (polygonOffset, lifting off the ground) becomes smaller than depth error and terrain LOD error with distance and z-fights again, so it is proportional to distance.
@@ -77,6 +81,8 @@ pub(crate) struct PartGpu {
     /// Calling write_buffer per moving part makes wgpu create an upload buffer per call, costing 1~2 ms per frame on DX12 (traffic, aircraft)
     pub(crate) moving: bool,
     pub(crate) far: f32,
+    /// Screen-door range [lo, hi) asked for this part (set_group_dither)
+    pub(crate) dith: [f32; 2],
     /// Has pieces drawn on screen (shadow-only parts are not counted as drawn)
     pub(crate) show: bool,
     /// This frame, per LOD level (main view, shadow, far shadow): (start in vis buffer, count, original buffer as is)
@@ -87,7 +93,11 @@ pub(crate) struct PartGpu {
 /// Including small parts makes stacked layered surfaces (a guard's black band is a tube 2 mm thicker than the yellow tube) thinner than the LOD error, so the pattern changes
 
 
-pub(crate) struct Draw { pub(crate) vb: wgpu::Buffer, pub(crate) lods: Vec<(wgpu::Buffer, u32)>, pub(crate) inst: usize, pub(crate) mat: wgpu::BindGroup, pub(crate) pipe: usize, pub(crate) cast: bool, pub(crate) show: bool, /** Per-material-kind pipeline (index in spec); if None, the shared one in pipes */ pub(crate) pso: Option<usize> }
+pub(crate) struct Draw { pub(crate) vb: wgpu::Buffer, pub(crate) lods: Vec<(wgpu::Buffer, u32)>, pub(crate) inst: usize, pub(crate) mat: wgpu::BindGroup, pub(crate) pipe: usize, pub(crate) cast: bool, pub(crate) show: bool, /** Per-material-kind pipeline (index in spec); if None, the shared one in pipes */ pub(crate) pso: Option<usize>,
+    /// Material uniform buffer (dither range rewritten in place), range written to it, and whether the dithered pipeline variant is used
+    pub(crate) mbuf: wgpu::Buffer, pub(crate) dr: [f32; 2], pub(crate) dith: bool,
+    /// Blends in display space (Material::display): drawn in the display pass, not in blend_order
+    pub(crate) disp: bool }
 
 pub use crate::options::{Diag, Options, Tune};
 
@@ -108,6 +118,8 @@ pub(crate) struct SceneGpu {
     pub(crate) draws: Vec<Draw>,
     /// Blended/additive draw order (re-sorted far-to-near every frame)
     pub(crate) blend_order: Vec<usize>,
+    /// Display-space blended draws (Material::display), drawn far-to-near in the display pass after everything else
+    pub(crate) disp_order: Vec<usize>,
     pub(crate) outdoor: bool,
     /// Shadow atlas (sun cascades in the top row, spot tiles below) and spot tile size, spot shadows this frame
     pub(crate) atlas: wgpu::TextureView, pub(crate) spot_t: u32, pub(crate) spot_y: u32, pub(crate) spots: u32,
@@ -136,6 +148,12 @@ pub struct Renderer {
     kit: PipeKit,
     spec: Vec<wgpu::RenderPipeline>,
     spec_of: std::collections::HashMap<(usize, i32, i32), usize>,
+    /// Dithered variants (DITHER = 1) of pipes and spec, built on first use by set_group_dither
+    dpipes: Vec<Option<wgpu::RenderPipeline>>, dspec: Vec<Option<wgpu::RenderPipeline>>,
+    /// (pipe, pso) pairs that newly need a dithered variant (scratch, kept to avoid allocation)
+    dith_need: Vec<(usize, Option<usize>)>,
+    /// Display-space variants (DISPLAY = 1, non-sRGB target) of blended and additive pipelines: [blend, add] outdoor, then indoor; built on first use
+    disp_pipes: [Option<wgpu::RenderPipeline>; 4],
     sky_pipe: wgpu::RenderPipeline,
     shadow_pipe: wgpu::RenderPipeline,
     s_lin: wgpu::Sampler,
@@ -205,7 +223,10 @@ pub struct Renderer {
 }
 
 /// Scene draw target: with MSAA, multisample color + depth. If the scene size differs from the surface, draw to a single-sample image (off) then stretch to the surface
-struct Targets { ms: Option<wgpu::TextureView>, depth: wgpu::TextureView, off: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+struct Targets { ms: Option<wgpu::TextureView>,
+    /// Non-sRGB views of ms and off (display-space blending pass)
+    ms_u: Option<wgpu::TextureView>, off_u: Option<wgpu::TextureView>,
+    depth: wgpu::TextureView, off: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     /// When scene copy is on: drawn targets (color off, depth) and copies (color, depth)
     grab: Option<GrabTex>,
     /// group(2) scene copy (when off, a 1-pixel empty texture)
@@ -260,17 +281,22 @@ fn make_pipe(device: &wgpu::Device, kit: &PipeKit, k: usize, consts: &[(&str, f6
 fn make_targets(device: &wgpu::Device, format: wgpu::TextureFormat, out_size: (u32, u32), rs: (u32, u32), msaa: u32, bgl: &wgpu::BindGroupLayout, smp: &wgpu::Sampler, late: bool, grab_bgl: &wgpu::BindGroupLayout, grab: bool) -> Targets {
     let grab = grab && msaa == 1;
     let size = wgpu::Extent3d { width: rs.0, height: rs.1, depth_or_array_layers: 1 };
-    let tex = |format, label, n, usage, size| device.create_texture(&wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some(label), size, mip_level_count: 1, sample_count: n, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] });
-    let mk = |format, label, n, usage| tex(format, label, n, usage, size).create_view(&Default::default());
+    // Colour targets also get a non-sRGB view format (display-space blending pass, Material::display)
+    let vf = [format.remove_srgb_suffix()];
+    let vf: &[wgpu::TextureFormat] = if format.has_srgb_suffix() { &vf } else { &[] };
+    let tex = |f: wgpu::TextureFormat, label, n, usage, size| device.create_texture(&wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some(label), size, mip_level_count: 1, sample_count: n, dimension: wgpu::TextureDimension::D2, format: f, usage, view_formats: if f == format { vf } else { &[] } });
     let ra = wgpu::TextureUsages::RENDER_ATTACHMENT;
     let (cs, tb) = (wgpu::TextureUsages::COPY_SRC, wgpu::TextureUsages::TEXTURE_BINDING);
-    let ms = (msaa > 1).then(|| mk(format, "msaa", msaa, ra));
+    let ms_t = (msaa > 1).then(|| tex(format, "msaa", msaa, ra, size));
+    let (ms, ms_u) = (ms_t.as_ref().map(|t| t.create_view(&Default::default())), ms_t.as_ref().map(unorm_view));
     let depth_tex = tex(DEPTH, "depth", msaa, if grab { ra | cs } else { ra }, size);
     let depth = depth_tex.create_view(&Default::default());
     let mut off_tex = None;
+    let mut off_u = None;
     let off = (late || rs != out_size || grab).then(|| {
         let t = tex(format, "scene", 1, if grab { ra | tb | cs } else { ra | tb }, size);
         let v = t.create_view(&Default::default());
+        off_u = Some(unorm_view(&t));
         off_tex = Some(t);
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: bgl, entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&v) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(smp) }] });
@@ -283,8 +309,10 @@ fn make_targets(device: &wgpu::Device, format: wgpu::TextureFormat, out_size: (u
         wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&color_copy.create_view(&Default::default())) },
         wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&depth_copy.create_view(&Default::default())) }] });
     let grab = grab.then(|| GrabTex { color: off_tex.expect("scene copy texture"), depth: depth_tex, color_copy, depth_copy });
-    Targets { ms, depth, off, grab, scene_bg }
+    Targets { ms, ms_u, off_u, depth, off, grab, scene_bg }
 }
+/// Non-sRGB view of an sRGB colour target: blending on it happens on the stored (display) values
+pub(crate) fn unorm_view(t: &wgpu::Texture) -> wgpu::TextureView { t.create_view(&wgpu::TextureViewDescriptor { format: Some(t.format().remove_srgb_suffix()), ..Default::default() }) }
 
 /// Ground macro variation texture: 256², value noise octaves at 4, 8, 16, 32 cells, stretched to 0~1, sRGB texture.
 /// Uses the same seed sequence (s = 7, x 16807 mod 2^31−1), starting after skipping the first values (4000 x 5 + 128) (matches the old pattern)
@@ -583,7 +611,7 @@ impl Renderer {
         let rsize = crate::quality::render_size(tw, th, dpr, &quality, scale);
         let grab = opt.tune.scene_copy;
         let tg = make_targets(&device, format, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab);
-        Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white: { let t = device.create_texture_with_data(&queue, &wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some("white"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }, wgpu::util::TextureDataOrder::LayerMajor, &[255, 255, 255, 255]); t.create_view(&Default::default()) }, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), sky_pipe, shadow_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
+        Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white: { let t = device.create_texture_with_data(&queue, &wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some("white"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }, wgpu::util::TextureDataOrder::LayerMajor, &[255, 255, 255, 255]); t.create_view(&Default::default()) }, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
             clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, scale, dpr, rsize })
     }
 
@@ -745,7 +773,8 @@ impl Renderer {
         }
         draws.sort_by_key(|d| (d.pipe, d.pso)); // opaque → double-sided → decal → blended film → additive
         for d in &draws { if d.pipe >= P_BLEND { parts[d.inst].blend = true; } if d.show { parts[d.inst].show = true; } }
-        let blend_order: Vec<usize> = (0..draws.len()).filter(|&i| draws[i].pipe >= P_BLEND).collect();
+        let blend_order: Vec<usize> = (0..draws.len()).filter(|&i| draws[i].pipe >= P_BLEND && !draws[i].disp).collect();
+        let disp_order: Vec<usize> = (0..draws.len()).filter(|&i| draws[i].disp).collect();
         self.clear = if scene.env.is_some() { [0.5, 0.6, 0.7] } else { [0.01, 0.01, 0.012] };
         let total: usize = parts.iter().map(|p| p.data.len()).sum();
         if self.diag.part_stats { // Diagnostics: parts using many triangles
@@ -759,7 +788,7 @@ impl Renderer {
         let views = if self.spot_req { VIEWS } else { 3 };
         let vis_buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("vis"), size: (total.max(1) * views * 80) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let scratch = Vec::with_capacity(total * views);
-        self.scene = Some(SceneGpu { frame_u: fu, frame_buf, frame_bg, shadow_bg, frame_buf2, shadow_bg2, parts, vis_buf, scratch, draws, blend_order, outdoor: scene.env.is_some(), atlas, spot_t, spot_y: sh_size, spots: 0, shadow, bundles: None });
+        self.scene = Some(SceneGpu { frame_u: fu, frame_buf, frame_bg, shadow_bg, frame_buf2, shadow_bg2, parts, vis_buf, scratch, draws, blend_order, disp_order, outdoor: scene.env.is_some(), atlas, spot_t, spot_y: sh_size, spots: 0, shadow, bundles: None });
         t0.elapsed().as_secs_f64() * 1e3
     }
 
@@ -831,7 +860,7 @@ impl Renderer {
         let nlev = lod_err.len();
         let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(&part.name), contents: bytemuck::cast_slice(&data), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST });
         let n = data.len() as u32;
-        let pg = PartGpu { moving: false, gen: self.next_gen(), name: part.name.clone(), lsph: [c.x, c.y, c.z, r], buf, data, sph, scl, base: part.instances.clone(), lod_err, lod_tris, lv: vec![0; n as usize], keys: Vec::with_capacity(n as usize), blend: false, far: 0.0, show: false, vis: vec![[(0, n, true); VIEWS]; nlev] };
+        let pg = PartGpu { moving: false, gen: self.next_gen(), name: part.name.clone(), lsph: [c.x, c.y, c.z, r], buf, data, sph, scl, base: part.instances.clone(), lod_err, lod_tris, lv: vec![0; n as usize], keys: Vec::with_capacity(n as usize), blend: false, far: 0.0, dith: DITH_ALL, show: false, vis: vec![[(0, n, true); VIEWS]; nlev] };
         let mut draws = Vec::new();
         for p in &part.prims {
             let pk = part.prims.iter().position(|q| std::ptr::eq(q, p)).unwrap();
@@ -848,13 +877,15 @@ impl Renderer {
                 (None, Some(p)) => (2.0, p.size, p.gain, p.turn as u8 as f32, p.vary as u8 as f32),
                 _ => (0.0, 1.0, 1.0, 0.0, 0.0),
             };
-            let mu = MatU { base: m.base, emissive: [m.emissive[0], m.emissive[1], m.emissive[2], m.metal], flags: [mode, size, gain, m.cut], photo: [turn, vary, m.unlit as u8 as f32, m.ground as u8 as f32], extra: [layer_pull(m.layer), m.mode as f32, m.swap[0], m.swap[1]], imp: m.imp, ext: m.ext };
-            let mb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&mu), usage: wgpu::BufferUsages::UNIFORM });
+            let mu = MatU { base: m.base, emissive: [m.emissive[0], m.emissive[1], m.emissive[2], m.metal], flags: [mode, size, gain, m.cut], photo: [turn, vary, m.unlit as u8 as f32, m.ground as u8 as f32], extra: [layer_pull(m.layer), m.mode as f32, m.swap[0], m.swap[1]], imp: if m.mode == 0 { [m.imp[0], m.imp[1], (m.no_receive as u8 | (m.billboard as u8) << 1) as f32, m.imp[3]] } else { m.imp }, ext: m.ext, dith: [0.0, 1.0, 0.0, 0.0] };
+            let mb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&mu), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST });
             let tvw = m.image.or(m.photo.as_ref().map(|p| p.image)).and_then(|i| img_views.get(i)).unwrap_or(white);
             let mat = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.mat_bgl, entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: mb.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: tv(tvw) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.s_rep) }] });
             let pipe = self.pipe_of(m);
+            let disp = m.display && pipe >= P_BLEND;
+            if disp { self.ensure_display(pipe, outdoor); }
             let cast = !m.blend && !m.add && !m.ground && !m.unlit && !m.no_cast;
             // Alpha-cut materials share the two depth pre-pass pipelines. Others use pipelines compiled per material kind (disabled with NATIVE_NOSPEC)
             let pso = self.spec_key(m, outdoor).map(|key| {
@@ -862,7 +893,7 @@ impl Renderer {
                 self.spec.push(make_pipe(&self.device, &self.kit, key.0, &spec_consts(key)));
                 self.spec_of.insert(key, self.spec.len() - 1); self.spec.len() - 1
             });
-            draws.push(Draw { vb, lods, inst: usize::MAX, mat, pipe, cast, show: !m.shadow_only, pso });
+            draws.push(Draw { vb, lods, inst: usize::MAX, mat, pipe, cast, show: !m.shadow_only, pso, mbuf: mb, dr: DITH_ALL, dith: false, disp });
         }
         Some((pg, draws))
     }
@@ -909,12 +940,55 @@ impl Renderer {
         true
     }
     /// Re-sync the draw order (opaque → double-sided → decal → blended film → additive, grouped by pipeline) and parts' transparency/visibility flags
+    /// Apply a screen-door range to parts and rewrite it into their draws' material values; draws that leave the full range switch to dithered pipeline variants
+    pub(crate) fn set_parts_dither(&mut self, ids: &[PartId], r: [f32; 2]) {
+        let Some(sc) = self.scene.as_mut() else { return };
+        for id in ids { if let Some(p) = sc.parts.get_mut(id.idx as usize).filter(|p| p.gen == id.gen && id.gen != 0) { p.dith = r; } }
+        let mut need = std::mem::take(&mut self.dith_need);
+        need.clear();
+        let (parts, draws) = (&sc.parts, &mut sc.draws);
+        let mut toggled = false;
+        for d in draws.iter_mut() {
+            let r = parts[d.inst].dith;
+            if d.dr == r { continue; }
+            d.dr = r;
+            self.queue.write_buffer(&d.mbuf, DITH_OFF, bytemuck::cast_slice(&[r[0], r[1], 0.0, 0.0]));
+            let on = r[0] > 0.0 || r[1] < 1.0;
+            if on != d.dith { d.dith = on; toggled = true; if on { need.push((d.pipe, d.pso)); } }
+        }
+        if toggled { sc.bundles = None; }
+        let outdoor = sc.outdoor;
+        for &(pipe, pso) in &need { self.ensure_dither(pipe, pso, outdoor); }
+        self.dith_need = need;
+    }
+    /// Build the display-space variant of a blended or additive pipeline
+    fn ensure_display(&mut self, pipe: usize, outdoor: bool) {
+        let i = (pipe - P_BLEND) + if outdoor { 0 } else { 2 };
+        if self.disp_pipes[i].is_some() { return; }
+        let kit = PipeKit { format: self.kit.format.remove_srgb_suffix(), ..self.kit.clone() };
+        self.disp_pipes[i] = Some(make_pipe(&self.device, &kit, pipe + if outdoor { 0 } else { 6 }, &[("DISPLAY", 1.0)]));
+    }
+    /// Build the dithered variant a draw needs (alpha-cut materials also need the depth pre-pass pair)
+    fn ensure_dither(&mut self, pipe: usize, pso: Option<usize>, outdoor: bool) {
+        const ON: [(&str, f64); 1] = [("DITHER", 1.0)];
+        if let Some(i) = pso {
+            if self.dspec.len() <= i { self.dspec.resize_with(i + 1, || None); }
+            if self.dspec[i].is_some() { return; }
+            let Some((&key, _)) = self.spec_of.iter().find(|(_, &v)| v == i) else { return };
+            let c = spec_consts(key);
+            self.dspec[i] = Some(make_pipe(&self.device, &self.kit, key.0, &[c[0], c[1], ON[0]]));
+            return;
+        }
+        let ks = [pipe + if outdoor { 0 } else { 6 }, if pipe == P_CUT { 12 } else { usize::MAX }, if pipe == P_CUT { 13 } else { usize::MAX }];
+        for k in ks { if k < self.dpipes.len() && self.dpipes[k].is_none() { self.dpipes[k] = Some(make_pipe(&self.device, &self.kit, k, &ON)); } }
+    }
     fn reorder(sc: &mut SceneGpu) {
         sc.bundles = None;
         sc.draws.sort_by_key(|d| (d.pipe, d.pso));
         for p in &mut sc.parts { p.blend = false; p.show = false; }
         for d in &sc.draws { if d.pipe >= P_BLEND { sc.parts[d.inst].blend = true; } if d.show { sc.parts[d.inst].show = true; } }
-        sc.blend_order = (0..sc.draws.len()).filter(|&i| sc.draws[i].pipe >= P_BLEND).collect();
+        sc.blend_order = (0..sc.draws.len()).filter(|&i| sc.draws[i].pipe >= P_BLEND && !sc.draws[i].disp).collect();
+        sc.disp_order = (0..sc.draws.len()).filter(|&i| sc.draws[i].disp).collect();
     }
 
     /// Diagnostics: draw call count last frame (main view, shadow) and the scene's part and draw counts. Counted when called (not counted inside a frame)
@@ -1173,7 +1247,7 @@ impl Renderer {
                 if !sc.scratch.is_empty() { self.queue.write_buffer(&sc.vis_buf, 0, bytemuck::cast_slice(&sc.scratch)); }
                 if self.tune.bundles && self.device.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE) {
                     if sc.bundles.is_none() {
-                        let s = crate::passes::bundle::Spec { pipes: &self.pipes, spec: &self.spec, sky: &self.sky_pipe, cut_pre: self.cut_pre, scene_bg: &self.tg.scene_bg,
+                        let s = crate::passes::bundle::Spec { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, sky: &self.sky_pipe, cut_pre: self.cut_pre, scene_bg: &self.tg.scene_bg,
                             color: self.target.format(), depth: DEPTH, msaa: if self.quality.msaa { MSAA } else { 1 }, shadow_pipe: &self.shadow_pipe };
                         sc.bundles = Some(crate::passes::bundle::Bundles::build(&self.device, sc, &s));
                     }
@@ -1211,7 +1285,12 @@ impl Renderer {
                         for rep in 0..reps {
                         let single = self.tg.off.as_ref().map(|o| &o.0).unwrap_or_else(|| &tex.as_ref().expect("surface").view);
                         let (cv, rv, st) = match &self.tg.ms { Some(m) => (m, Some(single), wgpu::StoreOp::Discard), None => (single, None, wgpu::StoreOp::Store) };
-                        let res = crate::passes::scene::Res { pipes: &self.pipes, spec: &self.spec, sky: &self.sky_pipe, grass: self.grass.as_ref(), clouds: self.clouds.as_ref(), cut_pre: self.cut_pre, scene_bg: &self.tg.scene_bg, particles: (!self.particles.is_empty()).then_some(&self.particles) };
+                        // Display pass targets: non-sRGB views of the same images (made only when the scene has display-space draws)
+                        let disp_u = (!sc.disp_order.is_empty()).then(|| {
+                            let single_u = self.tg.off_u.clone().unwrap_or_else(|| unorm_view(self.target.texture(tex.as_ref().expect("surface"))));
+                            match &self.tg.ms_u { Some(m) => (m.clone(), Some(single_u)), None => (single_u, None) }
+                        });
+                        let res = crate::passes::scene::Res { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, disp_pipes: &self.disp_pipes, disp_target: disp_u.as_ref().map(|(c, r)| (c, r.as_ref())), sky: &self.sky_pipe, grass: self.grass.as_ref(), clouds: self.clouds.as_ref(), cut_pre: self.cut_pre, scene_bg: &self.tg.scene_bg, particles: (!self.particles.is_empty()).then_some(&self.particles) };
                         let grab = self.tg.grab.as_ref().map(|g| crate::passes::scene::Grab { color: &g.color, depth: &g.depth, color_copy: &g.color_copy, depth_copy: &g.depth_copy });
                         crate::passes::scene::record(&mut enc, sc, &res, (cv, rv, st), &self.tg.depth, clear, if rep + 1 == reps { tw(Pass::Scene) } else { None }, grab);
                         }

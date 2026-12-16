@@ -14,6 +14,12 @@ pub struct Photo { pub image: usize, pub size: f32, pub gain: f32, pub turn: boo
 
 /// image = base color texture (UV), photo = image surface of the part material, decal = sheet applied on a face (depth bias), cut = alpha-cut threshold (0 = off),
 /// double = double-sided, unlit = color as-is without lighting, add = additive blending, ground = outdoor ground (macro variation)
+/// Billboard orientation of a standard material. Author the quad in the part's XZ plane, centred on its Z axis: x maps to the view's right,
+/// z to the view's up (`Face`) or stays along the instance's own Z axis (`Axis`, the quad only turns about it). Instance scale applies per axis,
+/// instance colour and alpha apply as usual. In shadow passes the quad faces the light. Billboard parts are never merged
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Billboard { #[default] Off, Face, Axis }
+
 #[derive(Default, Clone)]
 pub struct Material { pub base: [f32; 4], pub emissive: [f32; 3], pub metal: f32, pub blend: bool, pub image: Option<usize>, pub photo: Option<Photo>, pub decal: bool,
     pub cut: f32, pub double: bool, pub unlit: bool, pub add: bool, pub ground: bool,
@@ -21,6 +27,13 @@ pub struct Material { pub base: [f32; 4], pub emissive: [f32; 3], pub metal: f32
     pub layer: u8,
     /// Shadow pass only (shadow-only group: all vertices are discarded in the view pass), does not cast shadows (view-only group)
     pub shadow_only: bool, pub no_cast: bool,
+    /// Blended or additive materials: blend in display (sRGB-encoded) space like WebGL / three.js instead of linear space, for thin overlays
+    /// (prop discs, lines, marks) to match the web build. Drawn in a pass after all other translucent draws (far to near among themselves)
+    pub display: bool,
+    /// Standard materials (mode 0): camera-facing quads (lamp glow sprites, beacon flares, exhaust or plume cards); see [`Billboard`]
+    pub billboard: Billboard,
+    /// Standard materials (mode 0): lit as if nothing shadows them (no sun or spot shadows on it), e.g. thin prop blades that would show self-shadow streaks
+    pub no_receive: bool,
     /// Draw mode: 0 default, 1 tree leaves, 2 tree bark, 3 heightmap terrain, 4 tree impostor, 5 water. 6 and up = shader extension (ext.rs).
     /// swap = switch between tree mesh and impostor (switch screen size \[part m/pixel\], cross-fade band width ratio), imp = impostor (half extent, center height, 0, variant)
     pub mode: u8, pub swap: [f32; 2], pub imp: [f32; 4],

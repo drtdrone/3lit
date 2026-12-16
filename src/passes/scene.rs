@@ -1,12 +1,16 @@
 //! Scene pass: sky -> opaque (pipelines in material-kind order) -> alpha-cut materials (depth pre-pass -> equal depth only) -> grass and cloud composite -> blended and additive materials (far to near) -> GPU particles.
 //! With scene copy (grab) on, the pass is split after the grass and cloud composite, color and depth are copied, then drawing continues:
 //! blended materials (water refraction and thickness, heat haze) read the copy in group(2). With it off, a single pass is kept (depth is not stored out of tile memory).
-use crate::render::{Draw, SceneGpu, P_CUT};
+use crate::render::{Draw, SceneGpu, P_BLEND, P_CUT};
 
 /// Pipelines and overlays used by the scene pass. pipes = shared (outdoor 0~5, indoor 6~11, alpha-cut depth pre-pass 12, equal depth 13), spec = per material kind
 pub(crate) struct Res<'a> {
     pub pipes: &'a [wgpu::RenderPipeline],
     pub spec: &'a [wgpu::RenderPipeline],
+    /// Dithered variants of pipes and spec (None until a group fade first needs them)
+    pub dpipes: &'a [Option<wgpu::RenderPipeline>], pub dspec: &'a [Option<wgpu::RenderPipeline>],
+    /// Display-space blending: variants ([blend, add] outdoor, then indoor) and the non-sRGB views (colour, resolve) of the scene images
+    pub disp_pipes: &'a [Option<wgpu::RenderPipeline>; 4], pub disp_target: Option<(&'a wgpu::TextureView, Option<&'a wgpu::TextureView>)>,
     pub sky: &'a wgpu::RenderPipeline,
     pub grass: Option<&'a crate::grass::Grass>,
     pub clouds: Option<&'a crate::clouds::Clouds>,
@@ -18,16 +22,25 @@ pub(crate) struct Res<'a> {
     pub particles: Option<&'a crate::particles::Particles>,
 }
 
+/// Pipeline for a draw: its dithered variant while a group fade asks for one, else the shared or per-kind pipeline
+pub(crate) fn pick<'a>(pipes: &'a [wgpu::RenderPipeline], spec: &'a [wgpu::RenderPipeline], dpipes: &'a [Option<wgpu::RenderPipeline>], dspec: &'a [Option<wgpu::RenderPipeline>], d: &Draw, poff: usize) -> &'a wgpu::RenderPipeline {
+    let dv = if d.dith { match d.pso { Some(i) => dspec.get(i).and_then(|p| p.as_ref()), None => dpipes[d.pipe + poff].as_ref() } } else { None };
+    dv.unwrap_or(match d.pso { Some(i) => &spec[i], None => &pipes[d.pipe + poff] })
+}
+
 /// Scene copy: drawn target (single-sample color, depth) -> copy
 pub(crate) struct Grab<'a> { pub color: &'a wgpu::Texture, pub depth: &'a wgpu::Texture, pub color_copy: &'a wgpu::Texture, pub depth_copy: &'a wgpu::Texture }
 
 /// color = (target, resolve target, store op): with MSAA, resolve the multisample target into a single-sample target. grab disables MSAA (blocked at creation)
 pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res, color: (&wgpu::TextureView, Option<&wgpu::TextureView>, wgpu::StoreOp), depth: &wgpu::TextureView, clear: [f64; 3], ts: Option<wgpu::RenderPassTimestampWrites>, grab: Option<Grab>) {
     let (cv, rv, st) = color;
+    // A display pass follows: keep colour and depth for it
+    let disp = r.disp_target.is_some() && !sc.disp_order.is_empty();
+    let st = if disp { wgpu::StoreOp::Store } else { st };
     let begin = |enc: &mut wgpu::CommandEncoder, first: bool, ts: Option<wgpu::RenderPassTimestampWrites>| {
         let cl = if first { wgpu::LoadOp::Clear(wgpu::Color { r: clear[0], g: clear[1], b: clear[2], a: 1.0 }) } else { wgpu::LoadOp::Load };
         let dl = if first { wgpu::LoadOp::Clear(0.0) } else { wgpu::LoadOp::Load };
-        let ds = if first && grab.is_some() { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
+        let ds = if (first && grab.is_some()) || disp { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
         enc.begin_render_pass(&wgpu::RenderPassDescriptor { multiview_mask: None,
             label: Some(if first { "scene" } else { "scene-after-grab" }),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None, view: cv, resolve_target: rv, ops: wgpu::Operations { load: cl, store: st } })],
@@ -51,8 +64,10 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
     {
         let (parts, draws) = (&sc.parts, &sc.draws);
         sc.blend_order.sort_unstable_by(|&a, &b| parts[draws[b].inst].far.total_cmp(&parts[draws[a].inst].far).then(a.cmp(&b))); // A stable sort allocates a buffer, so the order is fixed by index
+        sc.disp_order.sort_unstable_by(|&a, &b| parts[draws[b].inst].far.total_cmp(&parts[draws[a].inst].far).then(a.cmp(&b)));
     }
-    let nopaque = sc.draws.len() - sc.blend_order.len();
+    // Draws are sorted by pipeline kind, so opaque kinds come first
+    let nopaque = sc.draws.partition_point(|d| d.pipe < P_BLEND);
     let draw_one = |rp: &mut wgpu::RenderPass, d: &Draw| super::draw_part(rp, &sc.parts, &sc.vis_buf, d, 0);
     let visible = |d: &Draw| d.show && !sc.parts[d.inst].vis.iter().all(|v| v[0].1 == 0);
     // Alpha-cut materials: outdoors, draw a depth pre-pass once, then shade only pixels with equal depth (disable with NATIVE_NOPRE)
@@ -64,14 +79,17 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
         if pre && d.pipe == P_CUT {
             if !pre_done {
                 rp.set_pipeline(&r.pipes[12]);
-                for d2 in sc.draws.iter().filter(|d2| d2.pipe == P_CUT && visible(d2)) { draw_one(rp, d2); }
-                rp.set_pipeline(&r.pipes[13]); *cur = usize::MAX - 1; pre_done = true;
+                for d2 in sc.draws.iter().filter(|d2| d2.pipe == P_CUT && !d2.dith && visible(d2)) { draw_one(rp, d2); }
+                if let Some(p) = &r.dpipes[12] { rp.set_pipeline(p); for d2 in sc.draws.iter().filter(|d2| d2.pipe == P_CUT && d2.dith && visible(d2)) { draw_one(rp, d2); } }
+                *cur = usize::MAX; pre_done = true;
             }
+            let (id, dp) = if d.dith { (usize::MAX - 2, r.dpipes[13].as_ref()) } else { (usize::MAX - 1, None) };
+            if *cur != id { rp.set_pipeline(dp.unwrap_or(&r.pipes[13])); *cur = id; }
             draw_one(rp, d);
             return;
         }
-        let id = d.pso.map_or(d.pipe, |i| 100 + i);
-        if *cur != id { rp.set_pipeline(match d.pso { Some(i) => &r.spec[i], None => &r.pipes[d.pipe + poff] }); *cur = id; }
+        let id = d.pso.map_or(d.pipe, |i| 100 + i) | if d.dith { 1 << 30 } else { 0 };
+        if *cur != id { rp.set_pipeline(pick(r.pipes, r.spec, r.dpipes, r.dspec, d, poff)); *cur = id; }
         draw_one(rp, d);
     };
     // With render bundles, sky and opaque in one go (passes/bundle.rs, arguments filled each frame). Pass state is empty after executing bundles, so rebind below
@@ -93,4 +111,24 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
     }
     for i in 0..sc.blend_order.len() { let di = sc.blend_order[i]; draw(&mut rp, di, &mut cur); }
     if let Some(p) = r.particles { p.draw(&mut rp, r.scene_bg); }
+    // Display pass: same images through non-sRGB views, so blending works on the stored display values (as WebGL does)
+    if let (true, Some((cu, ru))) = (disp, r.disp_target) {
+        drop(rp);
+        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor { multiview_mask: None, label: Some("display-blend"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None, view: cu, resolve_target: ru, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: if ru.is_some() { color.2 } else { wgpu::StoreOp::Store } } })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard }), stencil_ops: None }),
+            timestamp_writes: None, occlusion_query_set: None });
+        rp.set_bind_group(0, &sc.frame_bg, &[]);
+        rp.set_bind_group(2, r.scene_bg, &[]);
+        let ioff = if sc.outdoor { 0 } else { 2 };
+        let mut cur = usize::MAX;
+        for &di in &sc.disp_order {
+            let d = &sc.draws[di];
+            if !visible(d) { continue; }
+            let k = d.pipe - P_BLEND + ioff;
+            let Some(p) = &r.disp_pipes[k] else { continue };
+            if cur != k { rp.set_pipeline(p); cur = k; }
+            draw_one(&mut rp, d);
+        }
+    }
 }

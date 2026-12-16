@@ -43,7 +43,9 @@ impl WindowTarget {
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | if can_copy { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
-            format, width: size.width.max(1), height: size.height.max(1), present_mode, desired_maximum_frame_latency: max_latency, alpha_mode: caps.alpha_modes[0], color_space: wgpu::SurfaceColorSpace::Auto, view_formats: vec![],
+            format, width: size.width.max(1), height: size.height.max(1), present_mode, desired_maximum_frame_latency: max_latency, alpha_mode: caps.alpha_modes[0], color_space: wgpu::SurfaceColorSpace::Auto,
+            // Non-sRGB view for display-space blending (Material::display)
+            view_formats: if format.has_srgb_suffix() { vec![format.remove_srgb_suffix()] } else { vec![] },
         };
         surface.configure(device, &config);
         let uncap = !vsync && uncapped;
@@ -83,7 +85,7 @@ impl HeadlessTarget {
     }
     fn make(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Texture {
         device.create_texture(&wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some("headless"), size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
-            dimension: wgpu::TextureDimension::D2, format: HEADLESS_FORMAT, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] })
+            dimension: wgpu::TextureDimension::D2, format: HEADLESS_FORMAT, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[HEADLESS_FORMAT.remove_srgb_suffix()] })
     }
 }
 

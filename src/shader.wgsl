@@ -49,6 +49,7 @@ struct Mat {
   extra: vec4<f32>,    // x = priority pull (distance ratio), y = mode (0 default, 1 tree leaves, 2 tree bark, 3 heightmap terrain, 4 tree impostor, 5 water), z, w = switch to impostor (screen size [part m/pixel], band fraction) / for water z = kind (1 lake, 2 river, 3 sea)
   imp: vec4<f32>,      // impostor (half extent, center height, 0, variant) / for water (shallow water color rgb, turbidity) / for extension modes defined by the extension
   ext: array<vec4<f32>, 22>, // extension material values (mode 6 and up, ext.rs)
+  dith: vec4<f32>,     // x, y = screen-door range [lo, hi) of swap_noise kept (cross-fades between groups; [0, 1) = all)
 };
 @group(0) @binding(0) var<uniform> fr: Frame;
 @group(0) @binding(1) var t_floor: texture_2d<f32>;
@@ -103,6 +104,15 @@ struct VOutI {
 // removes branches of other materials (with all materials in one shader, every face pays the register and branch cost). −1 = read the material value (mat) at run time
 override MODE: f32 = -1.0;
 override GROUND: f32 = -1.0;
+// 1 = dithered variant of a pipeline (Renderer::set_group_dither); 0 leaves the branch out so normal pipelines keep hidden surface removal
+override DITHER: f32 = 0.0;
+// 1 = display-space variant (Material::display): output sRGB-encoded colour to a non-sRGB view, so blending happens on display values
+override DISPLAY: f32 = 0.0;
+fn out_space(c: vec4<f32>) -> vec4<f32> {
+  if (DISPLAY < 0.5) { return c; }
+  let x = max(c.rgb, vec3<f32>(0.0));
+  return vec4<f32>(select(1.055 * pow(x, vec3<f32>(1.0 / 2.4)) - 0.055, x * 12.92, x <= vec3<f32>(0.0031308)), c.a);
+}
 fn mmode() -> f32 { if (MODE >= 0.0) { return MODE; } return mat.extra.y; }
 fn mground() -> f32 { if (GROUND >= 0.0) { return GROUND; } return mat.photo.w; }
 
@@ -112,15 +122,40 @@ fn vary(m3: vec4<f32>) -> vec3<f32> {
   return fract(sin(vec3<f32>(dot(k, vec3<f32>(12.9898, 78.233, 37.719)), dot(k, vec3<f32>(39.346, 11.135, 83.155)), dot(k, vec3<f32>(73.156, 52.235, 9.151)))) * 43758.5453);
 }
 
+// Billboards (standard materials, imp.z bits 1-2): 1 = faces the viewer (quad axes = view right and up), 2 = turns about the part's own Z axis only.
+// The quad is authored in the part's XZ plane: x -> right, z -> up (or the Z axis), y -> away from the viewer. Instance scale applies per axis.
+// eye.w = 1: eye is the viewer position (axis lock turns toward it); 0: viewer direction comes from vp (shadow passes)
+struct Placed { w: vec4<f32>, n: vec3<f32> };
+fn bb_mode() -> u32 { if (mmode() > 0.5) { return 0u; } return (u32(mat.imp.z) >> 1u) & 3u; }
+fn place(v: VIn, vp: mat4x4<f32>, eye: vec4<f32>) -> Placed {
+  let m = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+  let b = bb_mode();
+  if (b == 0u) { return Placed(m * vec4<f32>(v.pos, 1.0), (m * vec4<f32>(v.nrm, 0.0)).xyz); }
+  let c = v.m3.xyz;
+  let s = vec3<f32>(length(v.m0.xyz), length(v.m1.xyz), length(v.m2.xyz));
+  let r0 = normalize(vec3<f32>(vp[0].x, vp[1].x, vp[2].x));
+  let r1 = normalize(vec3<f32>(vp[0].y, vp[1].y, vp[2].y));
+  var right = r0; var up = r1;
+  if (b == 2u) {
+    up = v.m2.xyz / max(s.z, 1e-6);
+    var d = normalize(cross(r0, r1));
+    if (eye.w > 0.5) { d = eye.xyz - c; }
+    let x = cross(up, d);
+    right = select(normalize(r0 - up * dot(r0, up) + vec3<f32>(1e-6, 0.0, 0.0)), normalize(x), dot(x, x) > 1e-10);
+  }
+  let n = normalize(cross(right, up));
+  return Placed(vec4<f32>(c + right * (v.pos.x * s.x) + up * (v.pos.z * s.z) - n * (v.pos.y * s.y), 1.0), n);
+}
+
 @vertex
 fn vs_in(v: VIn) -> VOutI {
-  let m = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
-  let w = m * vec4<f32>(v.pos, 1.0);
+  let pl = place(v, fr.view_proj, vec4<f32>(fr.cam.xyz, 1.0));
+  let w = pl.w;
   var o: VOutI;
   o.clip = fr.view_proj * w;
   o.clip.z = o.clip.z * (1.0 + mat.extra.x);
   o.wpos = w.xyz;
-  o.nrm = (m * vec4<f32>(v.nrm, 0.0)).xyz;
+  o.nrm = pl.n;
   o.uv = v.uv;
   o.lp = vec3<f32>(v.pos.x, v.pos.z, -v.pos.y);
   o.ln = vec3<f32>(v.nrm.x, v.nrm.z, -v.nrm.y);
@@ -211,14 +246,14 @@ fn imp_frag(i: VOut) -> vec4<f32> {
 @vertex
 fn vs(v: VIn) -> VOut {
   if (mmode() > 3.5 && mmode() < 4.5) { return imp_vs(v); }
-  let m = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
-  let w = m * vec4<f32>(v.pos, 1.0);
+  let pl = place(v, fr.view_proj, vec4<f32>(fr.cam.xyz, 1.0));
+  let w = pl.w;
   var o: VOut;
   o.clip = fr.view_proj * w;
   // priority: with infinite reverse-Z, depth = near plane / distance, so multiplying clip.z by (1 + p) equals dividing distance by (1 + p) (screen position unchanged)
   o.clip.z = o.clip.z * (1.0 + mat.extra.x);
   o.wpos = w.xyz;
-  o.nrm = (m * vec4<f32>(v.nrm, 0.0)).xyz; // no object scale (objects are assumed to have rotation and translation only)
+  o.nrm = pl.n; // no object scale (objects are assumed to have rotation and translation only)
   o.uv = v.uv;
   // Instance alpha (icol.a) fades standard-material instances: multiplies alpha on blended materials, dithers alpha-cut ones, scales coverage under alpha-to-coverage
   o.col = v.col * vec4<f32>(v.icol.rgb, select(1.0, v.icol.a, mmode() < 0.5));
@@ -346,7 +381,10 @@ fn fog_mix(c: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
 // Opaque faces use the entry point without discard (fs): any discard in a shader prevents Apple GPU hidden surface removal (HSR),
 // which makes triangle-heavy indoor scenes more than 2x slower. Only alpha-cut materials use fs_cut.
 @fragment
-fn fs(i: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> { return shade(i, ff); }
+fn fs(i: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> { dither(i.clip.xy); return out_space(shade(i, ff)); }
+// Screen-door cross-fade: keep pixels whose noise falls in [dith.x, dith.y). Complementary ranges on two groups cover each pixel exactly once
+fn dithered(p: vec2<f32>) -> bool { let n = swap_noise(p); return n < mat.dith.x || n >= mat.dith.y; }
+fn dither(p: vec2<f32>) { if (DITHER > 0.5 && dithered(p)) { discard; } }
 
 // Tree leaves: scale alpha by mip level so leaves do not vanish as alpha blurs in far mips (a *= 1 + mip x 0.35)
 fn leaf_alpha(i: VOut, a: f32) -> f32 {
@@ -360,6 +398,7 @@ fn leaf_alpha(i: VOut, a: f32) -> f32 {
 // Apple GPUs cannot do hidden surface removal with discarding shaders and would light every overlapping leaf, so the expensive shading runs only once on visible pixels
 @fragment
 fn fs_cut_pre(i: VOut) -> @location(0) vec4<f32> {
+  dither(i.clip.xy);
   if (mmode() > 3.5) {
     if (imp_frag(i).a < mat.flags.w || swap_noise(i.clip.xy) < i.ln.z) { discard; }
     return vec4<f32>(0.0);
@@ -371,12 +410,14 @@ fn fs_cut_pre(i: VOut) -> @location(0) vec4<f32> {
 }
 @fragment
 fn fs_cut_eq(i: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
+  dither(i.clip.xy);
   if (mmode() > 3.5) { let t = imp_frag(i); return vec4<f32>(fog_mix(sunlit(t.rgb, normalize(i.nrm), i.wpos), i.wpos), 1.0); }
   return vec4<f32>(shade(i, ff).rgb, 1.0);
 }
 
 @fragment
 fn fs_cut(i: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
+  dither(i.clip.xy);
   if (mmode() > 3.5) {
     let t = imp_frag(i);
     if (t.a < mat.flags.w || swap_noise(i.clip.xy) < i.ln.z) { discard; }
@@ -396,21 +437,24 @@ fn faded(i: VOut) -> bool { return mmode() < 0.5 && i.col.a < 1.0 && swap_noise(
 fn a2c(a: f32) -> f32 { return clamp((a - mat.flags.w) / max(fwidth(a), 1e-4) + 0.5, 0.0, 1.0); }
 @fragment
 fn fs_a2c(i: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
+  dither(i.clip.xy);
   let c = shade(i, ff);
   return vec4<f32>(c.rgb, a2c(leaf_alpha(i, c.a / fade(i))) * fade(i));
 }
 
 @fragment
-fn fs_in(i: VOutI, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> { return shade_in(i, ff); }
+fn fs_in(i: VOutI, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> { dither(i.clip.xy); return out_space(shade_in(i, ff)); }
 
 @fragment
 fn fs_in_cut(i: VOutI, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
+  dither(i.clip.xy);
   let c = shade_in(i, ff);
   if (c.a < mat.flags.w) { discard; }
   return c;
 }
 @fragment
 fn fs_in_a2c(i: VOutI, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
+  dither(i.clip.xy);
   let c = shade_in(i, ff);
   return vec4<f32>(c.rgb, a2c(c.a));
 }
@@ -458,7 +502,8 @@ fn spot_shadow(k: i32, p: vec3<f32>, n: vec3<f32>, texel: f32) -> f32 {
 
 /// Light arriving from the dynamic lights on a surface at p with normal n (same scale as sun_col x n·l).
 /// Inverse-square falloff with a smooth window to zero at range (as three.js), spot cone by smoothstep
-fn dyn_lights(n: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
+fn dyn_lights(n: vec3<f32>, p: vec3<f32>) -> vec3<f32> { return dyn_lights_r(n, p, true); }
+fn dyn_lights_r(n: vec3<f32>, p: vec3<f32>, recv: bool) -> vec3<f32> {
   var e = vec3<f32>(0.0);
   let k = u32(fr.nlight.x);
   for (var j = 0u; j < k; j++) {
@@ -473,19 +518,23 @@ fn dyn_lights(n: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
     let ndl = max(dot(n, L), 0.0);
     if (cone * ndl <= 0.0) { continue; }
     var vis = 1.0;
-    if (l.sh.x >= 0.0) { vis = spot_shadow(i32(l.sh.x), p, n, sqrt(d2) * l.sh.y); }
+    if (recv && l.sh.x >= 0.0) { vis = spot_shadow(i32(l.sh.x), p, n, sqrt(d2) * l.sh.y); }
     e += l.col.rgb * (ndl * cone * vis * w * w / d2);
   }
   return e;
 }
 
 // Sun (shadow map) + hemisphere light + dynamic lights, Lambert
-fn sunlit(d: vec3<f32>, n: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
+fn sunlit(d: vec3<f32>, n: vec3<f32>, p: vec3<f32>) -> vec3<f32> { return sunlit_r(d, n, p, true); }
+// recv = false: lit as if nothing shadows it (sun and spot shadows skipped)
+fn sunlit_r(d: vec3<f32>, n: vec3<f32>, p: vec3<f32>, recv: bool) -> vec3<f32> {
   let ndl = max(dot(n, fr.sun_dir.xyz), 0.0);
-  let sh = select(1.0, shadow_at(p, n), ndl > 0.0);
+  let sh = select(1.0, shadow_at(p, n), recv && ndl > 0.0);
   let hemi = mix(fr.hemi_gnd.rgb, fr.hemi_sky.rgb, n.z * 0.5 + 0.5);
-  return d * (fr.sun_col.rgb * ndl * sh + hemi + dyn_lights(n, p)) * 0.31830988618;
+  return d * (fr.sun_col.rgb * ndl * sh + hemi + dyn_lights_r(n, p, recv)) * 0.31830988618;
 }
+// Standard-material flags packed in imp.z (render.rs MatU): bit 0 = does not receive shadows
+fn mflag(bit: u32) -> bool { return mmode() < 0.5 && ((u32(mat.imp.z) >> bit) & 1u) == 1u; }
 
 fn shade(i: VOut, ff: bool) -> vec4<f32> {
   { var eo = vec4<f32>(0.0); if (ext_shade(i, ff, &eo)) { return eo; } }
@@ -511,7 +560,7 @@ fn shade(i: VOut, ff: bool) -> vec4<f32> {
 
   var c: vec3<f32>;
   if (mat.photo.z > 0.5) { c = base.rgb; }
-  else { c = sunlit(d, n, i.wpos) + mat.emissive.rgb; }
+  else { c = sunlit_r(d, n, i.wpos, !mflag(0u)) + mat.emissive.rgb; }
   return vec4<f32>(fog_mix(c, i.wpos), alpha);
 }
 
@@ -537,8 +586,7 @@ struct ShOut { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> };
 @group(0) @binding(20) var<uniform> spot_cam: mat4x4<f32>;
 @vertex
 fn vs_spot_shadow(v: VIn) -> ShOut {
-  let m = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
-  var o: ShOut; o.clip = spot_cam * (m * vec4<f32>(v.pos, 1.0)); o.uv = v.uv;
+  var o: ShOut; o.clip = spot_cam * place(v, spot_cam, vec4<f32>(0.0)).w; o.uv = v.uv;
   if (faded_out(v)) { o.clip = vec4<f32>(0.0, 0.0, -2.0, 1.0); }
   return o;
 }
@@ -546,13 +594,13 @@ fn vs_spot_shadow(v: VIn) -> ShOut {
 fn faded_out(v: VIn) -> bool { return mmode() < 0.5 && v.icol.a < 0.5; }
 @vertex
 fn vs_shadow(v: VIn) -> ShOut {
-  let m = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
-  var o: ShOut; o.clip = fr.shadow_vp * (m * vec4<f32>(v.pos, 1.0)); o.uv = v.uv;
+  var o: ShOut; o.clip = fr.shadow_vp * place(v, fr.shadow_vp, vec4<f32>(0.0)).w; o.uv = v.uv;
   if (faded_out(v)) { o.clip = vec4<f32>(0.0, 0.0, -2.0, 1.0); }
   return o;
 }
 @fragment
 fn fs_shadow(i: ShOut) {
+  if (mat.dith.x > 0.0 || mat.dith.y < 1.0) { if (dithered(i.clip.xy)) { discard; } }
   if (mat.flags.w > 0.0 && mat.flags.x > 0.5 && mat.flags.x < 1.5) {
     if (mat.base.a * textureSample(t_base, s_rep, i.uv).a < mat.flags.w) { discard; }
   }
