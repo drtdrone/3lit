@@ -98,7 +98,7 @@ All scenes are built in code; no asset files are needed.
 | `axes` | ENU and Y-up conversion: `Y_UP_TO_ENU`, `ENU_TO_Y_UP`, `y_up_to_enu`, `y_up_world`, `y_up_transform` |
 | `Error` | Error enum returned by renderer creation and `frame` |
 | `merge`, `lod` | Static batching and level-of-detail building, run before `set_scene` |
-| `gltf` | glTF 2.0 loading (feature `gltf`, on by default): `load`, `load_with`, `from_slice`, `Model::add_to` |
+| `gltf` | glTF 2.0 loading (feature `gltf`, on by default): `load`, `from_slice`, `Model::add_to`; lower level `read`, `Doc` |
 
 Mode 0 is the general material that any ordinary model uses: base colour or
 texture, metalness, emission, alpha cut or blend, double-sided, unlit. Modes 1
@@ -118,7 +118,9 @@ renderer.set_lights(&lights);
 ```
 
 Each mesh becomes one part and every node using it one instance, already turned
-from Y-up to Z-up. Read: base colour factor and texture, vertex colours, metalness,
+from Y-up to Z-up. Loaders with their own rules (named nodes, material names, other
+axes) use `gltf::read`, which returns the meshes, the node tree and the material names
+(`Doc`, `Doc::baked`, `Doc::take_images`). Read: base colour factor and texture, vertex colours, metalness,
 emission, alpha blend and cut, double-sided, unlit, point and spot lights
 (`KHR_lights_punctual`), quantized attributes (`KHR_mesh_quantization`) and
 texture transforms on the base colour texture. Not read yet: normal, occlusion,

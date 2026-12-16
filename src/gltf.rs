@@ -89,13 +89,85 @@ pub fn load_with(path: impl AsRef<Path>, opt: Options) -> Result<Model, Error> {
     let err = |msg: String| Error::Model { file: path.display().to_string(), msg };
     let bytes = std::fs::read(path).map_err(|e| err(e.to_string()))?;
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "gltf".into());
-    build(&bytes, path.parent(), &stem, opt).map_err(err)
+    build_doc(&bytes, path.parent(), opt).map(|d| d.into_model(&stem)).map_err(err)
 }
 
 /// Loads glTF from memory. `dir` is where relative buffer and image files are looked up (None = only GLB and `data:` URIs);
 /// `name` prefixes the part names
 pub fn from_slice(bytes: &[u8], dir: Option<&Path>, name: &str, opt: Options) -> Result<Model, Error> {
-    build(bytes, dir, name, opt).map_err(|msg| Error::Model { file: name.to_string(), msg })
+    build_doc(bytes, dir, opt).map(|d| d.into_model(name)).map_err(|msg| Error::Model { file: name.to_string(), msg })
+}
+
+/// Reads a `.glb` or `.gltf` file into its meshes and node tree, for loaders that apply their own rules
+/// (named nodes, material names, their own axes). Most code wants `load`.
+pub fn read(path: impl AsRef<Path>, opt: Options) -> Result<Doc, Error> {
+    let path = path.as_ref();
+    let err = |msg: String| Error::Model { file: path.display().to_string(), msg };
+    let bytes = std::fs::read(path).map_err(|e| err(e.to_string()))?;
+    build_doc(&bytes, path.parent(), opt).map_err(err)
+}
+
+/// `read` from memory (`dir` as in `from_slice`, `name` is used in error messages)
+pub fn read_slice(bytes: &[u8], dir: Option<&Path>, name: &str, opt: Options) -> Result<Doc, Error> {
+    build_doc(bytes, dir, opt).map_err(|msg| Error::Model { file: name.to_string(), msg })
+}
+
+/// A glTF file as stored: meshes in their own (Y-up) frame and the node tree that places them
+pub struct Doc {
+    /// Every mesh of the file by glTF index. Meshes no node uses are empty
+    pub meshes: Vec<Mesh>,
+    /// Nodes of the scene, depth first (a parent comes before its children)
+    pub nodes: Vec<Node>,
+    pub images: Vec<Image>,
+    /// Point and spot lights, already in the Z-up frame
+    pub lights: Vec<Light>,
+    pub warnings: Vec<String>,
+}
+
+/// One glTF mesh: pieces in the mesh's own frame, and the glTF material name of each piece
+pub struct Mesh { pub name: Option<String>, pub prims: Vec<Prim>, pub materials: Vec<Option<String>> }
+
+/// One scene node. `world` is in the glTF (Y-up) frame; multiply by `axes::Y_UP_TO_ENU` for the renderer's frame
+#[derive(Clone, Debug)]
+pub struct Node { pub name: Option<String>, pub mesh: Option<usize>, pub world: Mat4, pub parent: Option<usize> }
+
+impl Doc {
+    /// Groups the meshes into parts: one part per used mesh, one instance per node (Z-up), names `<name>/<mesh>`
+    pub fn into_model(self, name: &str) -> Model {
+        let mut inst: BTreeMap<usize, Vec<Mat4>> = BTreeMap::new();
+        for n in &self.nodes { if let Some(m) = n.mesh { inst.entry(m).or_default().push(Y_UP_TO_ENU * n.world); } }
+        let mut parts = Vec::new();
+        for (k, mesh) in self.meshes.into_iter().enumerate() {
+            let Some(instances) = inst.remove(&k) else { continue };
+            if mesh.prims.is_empty() { continue; }
+            let pname = format!("{name}/{}", mesh.name.unwrap_or_else(|| k.to_string()));
+            parts.push(Part { name: pname, prims: mesh.prims, instances, icol: None, lods: vec![], lod_auto: true });
+        }
+        Model { parts, images: self.images, lights: self.lights, warnings: self.warnings }
+    }
+
+    /// Copies of a mesh's pieces with `m` baked into the vertices (normals by the inverse transpose,
+    /// winding flipped when `m` mirrors), for loaders that merge nodes into one body
+    pub fn baked(&self, mesh: usize, m: Mat4) -> Vec<Prim> { bake(&self.meshes[mesh].prims, m) }
+
+    /// Moves the images onto the end of `into` (a scene's image list) and renumbers the materials to match
+    pub fn take_images(&mut self, into: &mut Vec<Image>) {
+        let off = into.len();
+        into.append(&mut self.images);
+        for m in &mut self.meshes { for p in &mut m.prims { if let Some(i) = &mut p.mat.image { *i += off; } } }
+    }
+}
+
+/// `prims` with `m` baked into the vertices (see `Doc::baked`)
+pub fn bake(prims: &[Prim], m: Mat4) -> Vec<Prim> {
+    let nm = glam::Mat3::from_mat4(m).inverse().transpose();
+    let flip = m.determinant() < 0.0;
+    prims.iter().map(|p| {
+        let verts = p.verts.iter().map(|v| Vertex { pos: m.transform_point3(v.pos.into()).into(), nrm: (nm * Vec3::from(v.nrm)).try_normalize().unwrap_or(Vec3::Z).into(), ..*v }).collect();
+        let mut idx = p.idx.clone();
+        if flip { for t in idx.chunks_exact_mut(3) { t.swap(1, 2); } }
+        Prim { verts, idx, mat: p.mat.clone() }
+    }).collect()
 }
 
 const SUPPORTED: [&str; 5] = ["KHR_materials_unlit", "KHR_lights_punctual", "KHR_materials_emissive_strength", "KHR_mesh_quantization", "KHR_texture_transform"];
@@ -131,7 +203,7 @@ fn read_attr<const N: usize>(acc: &gltf::Accessor, buffers: &[Vec<u8>]) -> Resul
     Ok(out)
 }
 
-fn build(bytes: &[u8], dir: Option<&Path>, stem: &str, opt: Options) -> Result<Model, String> {
+fn build_doc(bytes: &[u8], dir: Option<&Path>, opt: Options) -> Result<Doc, String> {
     // The crate's validation rejects custom attribute names (`_NAME`, allowed by the spec). When those are the only
     // errors the file is read without validation (the attributes are unused); every other validation error stops loading.
     let g = match gltf::Gltf::from_slice(bytes) {
@@ -185,24 +257,28 @@ fn build(bytes: &[u8], dir: Option<&Path>, stem: &str, opt: Options) -> Result<M
         Ok(images.len() - 1)
     };
 
-    // Node world matrices (Z-up) per mesh, and lights
-    let mut inst: BTreeMap<usize, Vec<Mat4>> = BTreeMap::new();
+    // Node tree in scene order (depth first, parents before children), world matrices in the glTF frame
+    let mut nodes: Vec<Node> = Vec::new();
     let mut lights = Vec::new();
     let scene = doc.default_scene().or_else(|| doc.scenes().next());
-    let mut stack: Vec<(gltf::Node, Mat4)> = match &scene {
-        Some(s) => s.nodes().map(|n| (n, Y_UP_TO_ENU)).collect(),
+    let mut stack: Vec<(gltf::Node, Mat4, Option<usize>)> = match &scene {
+        Some(s) => s.nodes().collect::<Vec<_>>().into_iter().rev().map(|n| (n, Mat4::IDENTITY, None)).collect(),
         None => { warnings.push("no scene; meshes placed at the origin".into()); vec![] }
     };
-    if scene.is_none() { for m in doc.meshes() { inst.entry(m.index()).or_default().push(Y_UP_TO_ENU); } }
+    if scene.is_none() { for m in doc.meshes() { nodes.push(Node { name: None, mesh: Some(m.index()), world: Mat4::IDENTITY, parent: None }); } }
     let (mut skins, mut cams) = (false, false);
-    while let Some((n, parent)) = stack.pop() {
+    let limit = doc.nodes().count() * 4 + 16;
+    while let Some((n, parent, up)) = stack.pop() {
+        if nodes.len() > limit { return Err("node hierarchy has a cycle".into()); }
         let w = parent * Mat4::from_cols_array_2d(&n.transform().matrix());
-        if let Some(m) = n.mesh() { inst.entry(m.index()).or_default().push(w); }
+        let me = nodes.len();
+        nodes.push(Node { name: n.name().map(str::to_string), mesh: n.mesh().map(|m| m.index()), world: w, parent: up });
         skins |= n.skin().is_some();
         cams |= n.camera().is_some();
         if let Some(l) = n.light() {
-            let pos = w.transform_point3(Vec3::ZERO);
-            let dir = w.transform_vector3(Vec3::NEG_Z).normalize_or_zero();
+            let wz = Y_UP_TO_ENU * w;
+            let pos = wz.transform_point3(Vec3::ZERO);
+            let dir = wz.transform_vector3(Vec3::NEG_Z).normalize_or_zero();
             let i = l.intensity() * opt.light_scale;
             let range = l.range().unwrap_or_else(|| (i * 1000.0).sqrt()).max(0.01);
             let c = l.color();
@@ -213,16 +289,18 @@ fn build(bytes: &[u8], dir: Option<&Path>, stem: &str, opt: Options) -> Result<M
                 gltf::khr_lights_punctual::Kind::Directional => warnings.push(format!("directional light {} skipped (use Env::sun)", l.index())),
             }
         }
-        for c in n.children() { stack.push((c, w)); }
+        for c in n.children().collect::<Vec<_>>().into_iter().rev() { stack.push((c, w, Some(me))); }
     }
     if skins { warnings.push("skins ignored (meshes drawn in bind pose)".into()); }
     if cams { warnings.push("cameras ignored".into()); }
     if doc.animations().next().is_some() { warnings.push("animations ignored".into()); }
 
-    let mut parts = Vec::new();
+    // Meshes no node uses stay empty (their images are not decoded)
+    let used: std::collections::BTreeSet<usize> = nodes.iter().filter_map(|n| n.mesh).collect();
+    let mut meshes = Vec::new();
     for mesh in doc.meshes() {
-        let Some(instances) = inst.remove(&mesh.index()) else { continue };
-        let mut prims = Vec::new();
+        let mut out = Mesh { name: mesh.name().map(str::to_string), prims: Vec::new(), materials: Vec::new() };
+        if !used.contains(&mesh.index()) { meshes.push(out); continue; }
         for pr in mesh.primitives() {
             if pr.mode() != gltf::mesh::Mode::Triangles { warnings.push(format!("mesh {} primitive {}: mode {:?} skipped", mesh.index(), pr.index(), pr.mode())); continue; }
             if pr.morph_targets().next().is_some() { warnings.push(format!("mesh {}: morph targets ignored", mesh.index())); }
@@ -235,7 +313,12 @@ fn build(bytes: &[u8], dir: Option<&Path>, stem: &str, opt: Options) -> Result<M
             if idx.len() % 3 != 0 { return Err(format!("mesh {} primitive {}: index count is not a multiple of 3", mesh.index(), pr.index())); }
             if idx.iter().any(|&i| i as usize >= pos.len()) { return Err(format!("mesh {} primitive {}: index out of range", mesh.index(), pr.index())); }
             let nrm: Vec<[f32; 3]> = match pr.get(&gltf::Semantic::Normals) {
-                Some(a) => read_attr::<3>(&a, &buffers)?.into_iter().map(|n| Vec3::from(n).try_normalize().unwrap_or(Vec3::Y).into()).collect(),
+                Some(a) => {
+                    // zero-length normals in the file are replaced by ones computed from the faces
+                    let n: Vec<Option<Vec3>> = read_attr::<3>(&a, &buffers)?.into_iter().map(|n| Vec3::from(n).try_normalize()).collect();
+                    let s = if n.iter().any(|v| v.is_none()) { smooth_normals(&pos, &idx) } else { vec![] };
+                    n.iter().enumerate().map(|(i, v)| v.map(|v| v.into()).unwrap_or_else(|| s[i])).collect()
+                }
                 None => smooth_normals(&pos, &idx),
             };
             let uv: Vec<[f32; 2]> = match pr.get(&gltf::Semantic::TexCoords(0)) { Some(a) => read_attr(&a, &buffers)?, None => vec![[0.0; 2]; pos.len()] };
@@ -276,14 +359,13 @@ fn build(bytes: &[u8], dir: Option<&Path>, stem: &str, opt: Options) -> Result<M
             };
             let mat = Material { base: pbr.base_color_factor(), emissive: [e[0] * es, e[1] * es, e[2] * es], metal: pbr.metallic_factor(),
                 blend, cut, double: m.double_sided(), unlit: m.unlit(), image: tex, ..Default::default() };
-            prims.push(Prim { verts, idx, mat });
+            out.prims.push(Prim { verts, idx, mat });
+            out.materials.push(m.name().map(str::to_string));
         }
-        if prims.is_empty() { continue; }
-        let name = format!("{stem}/{}", mesh.name().map(str::to_string).unwrap_or_else(|| mesh.index().to_string()));
-        parts.push(Part { name, prims, instances, icol: None, lods: vec![], lod_auto: true });
+        meshes.push(out);
     }
     warnings.dedup();
-    Ok(Model { parts, images, lights, warnings })
+    Ok(Doc { meshes, nodes, images, lights, warnings })
 }
 
 /// Area-weighted vertex normals for primitives that have none
