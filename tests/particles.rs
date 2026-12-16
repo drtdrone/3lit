@@ -3,7 +3,7 @@
 //!   cargo test --release --test particles
 use glam::{Mat4, Vec3};
 use std::sync::Mutex;
-use trilit::particles::{Forces, Look, ParticlesId, Plane, Spawn, Splash};
+use trilit::particles::{Breakup, Forces, Look, ParticlesId, Plane, Spawn, Splash};
 use trilit::render::{Options, Renderer, View};
 use trilit::scene::{Env, Material, Part, Scene, Vertex};
 
@@ -32,9 +32,17 @@ fn scene() -> Scene {
 /// Renders `frames` frames after one spawn and returns the centroid of red pixels (None if none)
 fn glow_after(spawn: Spawn, forces: Forces, frames: u32) -> Option<(f32, f32)> { glow_with(spawn, forces, frames, |_, _, _| {}).0 }
 
+/// Centroid of the green (splash) pixels
+static GREEN_AT: Mutex<Option<(f32, f32)>> = Mutex::new(None);
+
 /// Same, with `setup(renderer, red system, green system)` before the spawn; also returns the number of green pixels
 fn glow_with(spawn: Spawn, forces: Forces, frames: u32, setup: impl FnOnce(&mut Renderer, ParticlesId, ParticlesId)) -> (Option<(f32, f32)>, usize) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    glow_inner(spawn, forces, frames, setup)
+}
+
+/// glow_with without taking the one-renderer lock (the caller holds it)
+fn glow_inner(spawn: Spawn, forces: Forces, frames: u32, setup: impl FnOnce(&mut Renderer, ParticlesId, ParticlesId)) -> (Option<(f32, f32)>, usize) {
     let out = std::env::temp_dir().join(format!("trilit_particles_{}.png", std::process::id()));
     let mut r = Renderer::new_headless((W, H), &Options::default()).expect("renderer");
     r.set_scene(&scene());
@@ -47,11 +55,12 @@ fn glow_with(spawn: Spawn, forces: Forces, frames: u32, setup: impl FnOnce(&mut 
     r.emit_particles(id, &[spawn]);
     for k in 0..frames { r.advance_particles(DT); r.frame(Some(&v), None, (k + 1 == frames).then_some(out.as_path())).expect("frame"); }
     let img = image::open(&out).expect("shot").to_rgba8();
-    let (mut sx, mut sy, mut n, mut g) = (0.0, 0.0, 0.0, 0);
+    let (mut sx, mut sy, mut n, mut g, mut gx, mut gy) = (0.0, 0.0, 0.0, 0, 0.0, 0.0);
     for (x, y, p) in img.enumerate_pixels() {
         if p[0] > 150 && p[1] < 80 { sx += x as f32; sy += y as f32; n += 1.0; }
-        if p[1] > 150 && p[0] < 80 { g += 1; }
+        if p[1] > 150 && p[0] < 80 { g += 1; gx += x as f32; gy += y as f32; }
     }
+    *GREEN_AT.lock().unwrap_or_else(|e| e.into_inner()) = (g > 0).then(|| (gx / g as f32, gy / g as f32));
     ((n > 0.0).then(|| (sx / n, sy / n)), g)
 }
 
@@ -81,7 +90,7 @@ fn drag_toward_wind() {
     // No gravity, drag 2/s toward a 3 m/s wind: v_n = w + (v0 − w) e^{−k dt n}, position sums the per-step velocities
     let (n, k, w, v0) = (60u32, 2.0f32, 3.0f32, -2.0f32);
     let x: f32 = (1..=n).map(|i| (w + (v0 - w) * (-k * DT * i as f32).exp()) * DT).sum();
-    let f = Forces { accel: [0.0; 3], wind: [w, 0.0, 0.0], drag: k, floor: None };
+    let f = Forces { accel: [0.0; 3], wind: [w, 0.0, 0.0], drag: k, floor: None, drag_quad: 0.0, breakup: None };
     near(glow_after(Spawn { pos: [0.0, 0.0, 3.0], vel: [v0, 0.0, 0.0], life: 5.0, size: 1.0 }, f, n), Vec3::new(x, 0.0, 3.0), "drag");
 }
 
@@ -105,7 +114,7 @@ fn floor_bounce() {
 fn wall(bounce: f32, splash: bool) -> Plane {
     Plane { point: [2.0, 0.0, 3.0], normal: [-1.0, 0.0, 0.0], bounce, friction: 0.0, rect: Some(([0.0, 1.0, 0.0], 1.0, 1.0)), splash }
 }
-const NO_G: Forces = Forces { accel: [0.0; 3], wind: [0.0; 3], drag: 0.0, floor: None };
+const NO_G: Forces = Forces { accel: [0.0; 3], wind: [0.0; 3], drag: 0.0, floor: None, drag_quad: 0.0, breakup: None };
 
 #[test]
 fn wall_kills_inside_its_rectangle_only() {
@@ -129,11 +138,37 @@ fn wall_bounce_reflects() {
 #[test]
 fn splash_spawns_into_the_target() {
     let s = Spawn { pos: [0.0, 0.0, 3.0], vel: [4.0, 0.0, 0.0], life: 5.0, size: 1.0 };
-    let splash = |into| Splash { into, count: 8, speed: 0.5, spread: 0.6, chance: 1.0, life: [3.0, 3.0], size: [1.0, 1.0] };
-    let (p, g) = glow_with(s, NO_G, 60, |r, id, green| { r.set_particle_planes(id, &[wall(0.0, true)]); r.set_particle_splash(id, Some(splash(green))); });
+    let splash = |into| Splash { count: 8.0, speed: [0.25, 0.5], life: [3.0, 3.0], ..Splash::new(into) };
+    let (p, g) = glow_with(s, NO_G, 60, |r, id, green| { r.set_particle_planes(id, &[wall(0.0, true)]); r.set_particle_splash(id, &[splash(green)]); });
     assert!(p.is_none(), "the hitting particle must vanish");
     assert!(g > 50, "splash particles must be drawn ({g} green pixels)");
     // Without the splash flag on the plane nothing is thrown
-    let (_, g) = glow_with(s, NO_G, 60, |r, id, green| { r.set_particle_planes(id, &[wall(0.0, false)]); r.set_particle_splash(id, Some(splash(green))); });
+    let (_, g) = glow_with(s, NO_G, 60, |r, id, green| { r.set_particle_planes(id, &[wall(0.0, false)]); r.set_particle_splash(id, &[splash(green)]); });
     assert_eq!(g, 0, "a plane without splash must not throw particles");
+}
+
+#[test]
+fn quadratic_drag_after_breakup() {
+    // No gravity, 10 m/s along x, k = 0.5/m. No drag until 2 m flown (before = 0, no kick), then v ← v / (1 + k v dt)
+    let (k, brk, n) = (0.5f32, 2.0f32, 60u32);
+    let (mut x, mut v, mut d) = (-4.0f32, 10.0f32, 0.0f32);
+    for _ in 0..n {
+        if d >= brk { v /= 1.0 + k * v * DT; }
+        d += v * DT; x += v * DT;
+    }
+    let f = Forces { accel: [0.0; 3], drag_quad: k, breakup: Some(Breakup { distance: brk, before: 0.0, kick: 0.0 }), ..Forces::default() };
+    near(glow_after(Spawn { pos: [-4.0, 0.0, 3.0], vel: [10.0, 0.0, 0.0], life: 5.0, size: 1.0 }, f, n), Vec3::new(x, 0.0, 3.0), "quadratic drag");
+}
+
+#[test]
+fn crown_splash_stays_on_the_surface() {
+    // Thrown along the wall only (no speed off it, no gravity): the splash spreads around the hit point, its centroid stays there
+    let s = Spawn { pos: [0.0, 0.0, 3.0], vel: [4.0, 0.0, 0.0], life: 5.0, size: 1.0 };
+    let crown = |into| Splash { count: 24.0, speed: [0.2, 0.3], along: 1.0, life: [3.0, 3.0], size: [0.4, 0.4], ..Splash::new(into) };
+    // Seen along +y the wall plane is edge-on: a crown that stays in it draws as a short vertical line at x = 1.99
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, g) = glow_inner(s, NO_G, 45, |r, id, green| { r.set_particle_planes(id, &[wall(0.0, true)]); r.set_particle_splash(id, &[crown(green)]); });
+    assert!(g > 10, "crown particles must be drawn ({g} green pixels)");
+    let at = *GREEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    near(at, Vec3::new(1.99, 0.0, 3.0), "crown centroid");
 }

@@ -1,17 +1,19 @@
 // Particle compute: inject (CPU spawns from the inbox), step (one thread per slot: acceleration, linear drag toward the wind,
 // collision planes that bounce or kill and may spawn splash particles into another system, ageing), compact (list of live slots
 // and the instance count of the indirect draw). Every spawn takes its slot from the system's head counter (ctl[4]).
-struct Particle { p0: vec4<f32>, p1: vec4<f32>, p2: vec4<f32> }; // (pos, age), (vel, life), (size scale, seed, 0, 0)
+struct Particle { p0: vec4<f32>, p1: vec4<f32>, p2: vec4<f32> }; // (pos, age), (vel, life), (size scale, seed, distance flown, 0)
 struct PartU {
   accel: vec4<f32>,  // xyz acceleration, w = dt
-  wind: vec4<f32>,   // xyz wind, w = drag rate
+  wind: vec4<f32>,   // xyz wind, w = linear drag rate
   size: vec4<f32>,   // drawing: size at birth, at death, stretch, lit
   c0: vec4<f32>, c1: vec4<f32>,
   look2: vec4<f32>,  // drawing: x soft fade distance
   cnt: vec4<f32>,    // plane count, splash plane mask, frame seed, inbox count
-  misc: vec4<f32>,   // capacity, splash target capacity, 0, 0
-  splash: vec4<f32>, // count per hit, speed fraction, cone half-angle [rad], chance per hit
-  splash2: vec4<f32>,// life min, life max, size min, size max
+  misc: vec4<f32>,   // capacity, splash target count, 0, 0
+  quad: vec4<f32>,   // quadratic drag k, breakup distance (0 = none), drag share before breakup, sideways kick at breakup
+  // per splash target: (count, cone half-angle, along-surface share, start disc radius), (speed share min, max, off-surface speed min, max),
+  // (life min, max, size min, max), (target capacity, 0, 0, 0)
+  splash: array<vec4<f32>, 12>,
   planes: array<vec4<f32>, 32>, // per plane: (centre, bounce), (normal, friction), (u axis, half u; 0 = unbounded), (v axis, half v)
 };
 @group(0) @binding(0) var<storage, read_write> parts: array<Particle>;
@@ -19,8 +21,13 @@ struct PartU {
 @group(0) @binding(2) var<storage, read_write> ctl: array<atomic<u32>, 8>; // indirect draw (4 vertices, instances, 0, 0), head
 @group(0) @binding(3) var<storage, read> inbox: array<Particle>;
 @group(0) @binding(4) var<storage, read_write> alive: array<u32>;
-@group(0) @binding(5) var<storage, read_write> child: array<Particle>;
-@group(0) @binding(6) var<storage, read_write> child_ctl: array<atomic<u32>, 8>;
+// Splash targets (rings and their control words); a missing target is a 1-slot dummy with capacity 0 in the uniform
+@group(0) @binding(5) var<storage, read_write> child0: array<Particle>;
+@group(0) @binding(6) var<storage, read_write> child0_ctl: array<atomic<u32>, 8>;
+@group(0) @binding(7) var<storage, read_write> child1: array<Particle>;
+@group(0) @binding(8) var<storage, read_write> child1_ctl: array<atomic<u32>, 8>;
+@group(0) @binding(9) var<storage, read_write> child2: array<Particle>;
+@group(0) @binding(10) var<storage, read_write> child2_ctl: array<atomic<u32>, 8>;
 
 @compute @workgroup_size(64)
 fn inject(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -35,25 +42,40 @@ fn hash(a: u32) -> f32 {
   return f32((x >> 22u) ^ x) / 4294967295.0;
 }
 
-fn spawn_splash(h: vec3<f32>, v: vec3<f32>, n: vec3<f32>, seed: u32) {
-  let ccap = u32(pu.misc.y);
-  if (ccap == 0u || hash(seed) > pu.splash.w) { return; }
+fn put_child(t: u32, q: Particle) {
+  let cap = u32(pu.splash[t * 4u + 3u].x);
+  if (cap == 0u) { return; }
+  if (t == 0u) { child0[atomicAdd(&child0_ctl[4], 1u) % cap] = q; }
+  else if (t == 1u) { child1[atomicAdd(&child1_ctl[4], 1u) % cap] = q; }
+  else { child2[atomicAdd(&child2_ctl[4], 1u) % cap] = q; }
+}
+
+fn spawn_splash(t: u32, h: vec3<f32>, v: vec3<f32>, n: vec3<f32>, seed: u32) {
+  let s0 = pu.splash[t * 4u]; let s1 = pu.splash[t * 4u + 1u]; let s2 = pu.splash[t * 4u + 2u];
+  let nfull = u32(s0.x);
+  let count = nfull + select(0u, 1u, hash(seed) < fract(s0.x));
+  if (count == 0u) { return; }
   let r = reflect(v, n);
-  let speed = length(r) * pu.splash.y;
+  let vin = length(v);
   let d0 = select(n, r / max(length(r), 1e-6), length(r) > 1e-4);
-  // Two axes across the reflected direction for the cone
+  // Axes across the reflected direction (cone) and in the surface (crown, start disc)
   let a = normalize(cross(d0, select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(d0.z) > 0.9)));
   let b = cross(d0, a);
-  for (var j = 0u; j < u32(pu.splash.x); j++) {
-    let s = seed * 9u + j * 3u + 1u;
+  let ta = normalize(cross(n, select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.z) > 0.9)));
+  let tb = cross(n, ta);
+  for (var j = 0u; j < count; j++) {
+    let s = seed * 9u + j * 7u + t * 131u + 1u;
     let phi = hash(s) * 6.2831853;
-    let th = sqrt(hash(s + 1u)) * pu.splash.z;
-    var d = d0 * cos(th) + (a * cos(phi) + b * sin(phi)) * sin(th);
-    if (dot(d, n) < 0.05) { d = normalize(d + n * (0.05 - dot(d, n))); } // never back into the surface
-    let sp = speed * mix(0.5, 1.0, hash(s + 2u));
-    let k = atomicAdd(&child_ctl[4], 1u) % ccap;
-    child[k] = Particle(vec4<f32>(h + n * 0.01, 0.0), vec4<f32>(d * sp, mix(pu.splash2.x, pu.splash2.y, hash(s + 3u))),
-                        vec4<f32>(mix(pu.splash2.z, pu.splash2.w, hash(s + 4u)), hash(s + 5u), 0.0, 0.0));
+    let th = sqrt(hash(s + 1u)) * s0.y;
+    var dc = d0 * cos(th) + (a * cos(phi) + b * sin(phi)) * sin(th);
+    if (dot(dc, n) < 0.05) { dc = normalize(dc + n * (0.05 - dot(dc, n))); } // never back into the surface
+    let radial = ta * cos(phi) + tb * sin(phi);
+    let sp = vin * mix(s1.x, s1.y, hash(s + 2u));
+    let vel = mix(dc, radial, s0.z) * sp + n * mix(s1.z, s1.w, hash(s + 6u));
+    let rr = s0.w * sqrt(hash(s + 7u));
+    let p = h + n * 0.01 + radial * rr;
+    put_child(t, Particle(vec4<f32>(p, 0.0), vec4<f32>(vel, mix(s2.x, s2.y, hash(s + 3u))),
+                          vec4<f32>(mix(s2.z, s2.w, hash(s + 4u)), hash(s + 5u), 0.0, 0.0)));
   }
 }
 
@@ -67,6 +89,21 @@ fn step(@builtin(global_invocation_id) id: vec3<u32>) {
   let p_old = q.p0.xyz;
   var v = q.p1.xyz + pu.accel.xyz * dt;
   v = pu.wind.xyz + (v - pu.wind.xyz) * exp(-pu.wind.w * dt); // drag relaxes velocity toward the wind
+  var dist = q.p2.z;
+  if (pu.quad.x > 0.0) {
+    // Quadratic drag, semi-implicit (stable for fast jets): v_rel / (1 + k |v_rel| dt)
+    let rel = v - pu.wind.xyz;
+    let before = pu.quad.y > 0.0 && dist < pu.quad.y;
+    let k = pu.quad.x * length(rel) * select(1.0, pu.quad.z, before);
+    v = pu.wind.xyz + rel / (1.0 + k * dt);
+  }
+  let d_new = dist + length(v) * dt;
+  if (pu.quad.y > 0.0 && dist < pu.quad.y && d_new >= pu.quad.y) {
+    let s = i * 2654435761u + u32(pu.cnt.z) * 40503u;
+    let kick = vec3<f32>(hash(s) - 0.5, hash(s + 1u) - 0.5, hash(s + 2u) - 0.5) * 2.0;
+    v += kick * length(v) * pu.quad.w;
+  }
+  q.p2.z = d_new;
   var p = p_old + v * dt;
   let np = u32(pu.cnt.x);
   let mask = u32(pu.cnt.y);
@@ -80,7 +117,9 @@ fn step(@builtin(global_invocation_id) id: vec3<u32>) {
     let rel = h - c.xyz;
     if (u.w > 0.0 && abs(dot(rel, u.xyz)) > u.w) { continue; }
     if (w.w > 0.0 && abs(dot(rel, w.xyz)) > w.w) { continue; }
-    if ((mask & (1u << k)) != 0u) { spawn_splash(h, v, n, i * 7919u + u32(pu.cnt.z) * 104729u + k); }
+    if ((mask & (1u << k)) != 0u) {
+      for (var t = 0u; t < u32(pu.misc.y); t++) { spawn_splash(t, h, v, n, i * 7919u + u32(pu.cnt.z) * 104729u + k); }
+    }
     if (c.w > 0.0) {
       let vn = dot(v, n);
       v = (v - n * vn) * (1.0 - nf.w) - n * vn * c.w;

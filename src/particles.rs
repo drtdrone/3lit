@@ -1,7 +1,7 @@
 //! GPU particles: each system is a fixed ring of particle slots in a storage buffer. The caller spawns particles
 //! (where, how fast, how long they live: rules belong to the application). Every frame a compute pass takes the
 //! spawns in, moves the particles (acceleration, linear drag toward the wind, collision planes that bounce or kill and
-//! may throw splash particles into another system) and lists the live ones; the scene pass then draws only those, as
+//! may throw splash particles into other systems, optional quadratic air drag and jet breakup) and lists the live ones; the scene pass then draws only those, as
 //! camera-facing quads after blended materials. Drawing does not sort: alpha and additive blending of small soft quads
 //! look right in any order.
 
@@ -52,10 +52,26 @@ pub struct Forces {
     pub drag: f32,
     /// Floor plane: (height \[m\], bounce). Bounce 0 kills particles that reach it. Counts as one of the MAX_PLANES planes
     pub floor: Option<(f32, f32)>,
+    /// Quadratic air drag \[1/m\]: acceleration −k |v_rel| v_rel (fast drops, broken-up jets); 0 = off
+    pub drag_quad: f32,
+    /// A coherent jet that breaks into drops after flying some distance (None = drops from the start)
+    pub breakup: Option<Breakup>,
 }
 
 impl Default for Forces {
-    fn default() -> Self { Forces { accel: [0.0, 0.0, -9.81], wind: [0.0; 3], drag: 0.0, floor: None } }
+    fn default() -> Self { Forces { accel: [0.0, 0.0, -9.81], wind: [0.0; 3], drag: 0.0, floor: None, drag_quad: 0.0, breakup: None } }
+}
+
+/// Jet breakup: until a particle has flown `distance` it feels only `before` x the quadratic drag (a coherent stream);
+/// when it passes that distance it gets a random sideways kick of `kick` x its speed (the stream falls apart into drops)
+#[derive(Clone, Copy, Debug)]
+pub struct Breakup {
+    /// Distance flown before breakup \[m\]
+    pub distance: f32,
+    /// Share of the quadratic drag before breakup
+    pub before: f32,
+    /// Sideways velocity at breakup, as a share of the speed
+    pub kick: f32,
 }
 
 /// A collision plane. Particles crossing it from the front (the side the normal points to) bounce or die
@@ -80,28 +96,41 @@ pub struct Plane {
 pub struct Splash {
     /// System that receives the splash (its own look and forces apply)
     pub into: ParticlesId,
-    /// Particles per hit
-    pub count: u32,
-    /// Share of the incoming speed, along the reflected direction
-    pub speed: f32,
+    /// Particles per hit (a fractional part is thrown with that probability)
+    pub count: f32,
+    /// Speed range as a share of the incoming speed
+    pub speed: [f32; 2],
     /// Half-angle of the cone around the reflected direction \[rad\]
     pub spread: f32,
-    /// Probability that a hit throws a splash (thins out dense jets)
-    pub chance: f32,
+    /// 0 = thrown around the reflected direction, 1 = thrown along the surface, outward from the hit (a crown)
+    pub along: f32,
+    /// Extra speed straight off the surface \[m/s\] (range)
+    pub out: [f32; 2],
+    /// Particles start on a disc of this radius around the hit, in the surface \[m\]
+    pub radius: f32,
     /// Lifetime range \[s\]
     pub life: [f32; 2],
     /// Size multiplier range
     pub size: [f32; 2],
 }
 
+impl Splash {
+    /// A splash into `into` with one particle per hit thrown around the reflected direction at half to full speed
+    pub fn new(into: ParticlesId) -> Self {
+        Splash { into, count: 1.0, speed: [0.5, 1.0], spread: 0.6, along: 0.0, out: [0.0; 2], radius: 0.0, life: [0.5, 1.0], size: [1.0, 1.0] }
+    }
+}
+
 /// Most collision planes per system, the floor included
 pub const MAX_PLANES: usize = 8;
+/// Most splash targets per system
+pub const MAX_SPLASH: usize = 3;
 
 /// Handle of a particle system (Renderer::add_particles)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ParticlesId(pub(crate) u32);
 
-/// GPU slot: (pos, age), (vel, life), (size, seed, 0, 0)
+/// GPU slot: (pos, age), (vel, life), (size, seed, distance flown, 0)
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Slot { p0: [f32; 4], p1: [f32; 4], p2: [f32; 4] }
@@ -110,7 +139,7 @@ struct Slot { p0: [f32; 4], p1: [f32; 4], p2: [f32; 4] }
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct PartU {
     accel: [f32; 4], wind: [f32; 4], size: [f32; 4], c0: [f32; 4], c1: [f32; 4], look2: [f32; 4],
-    cnt: [f32; 4], misc: [f32; 4], splash: [f32; 4], splash2: [f32; 4], planes: [[f32; 4]; MAX_PLANES * 4],
+    cnt: [f32; 4], misc: [f32; 4], quad: [f32; 4], splash: [[f32; 4]; MAX_SPLASH * 4], planes: [[f32; 4]; MAX_PLANES * 4],
 }
 
 /// ctl buffer: indirect draw arguments (vertex count 4, instance count, first vertex, first instance), spawn head, 3 spare
@@ -122,7 +151,7 @@ pub(crate) struct System {
     look: Look,
     forces: Forces,
     planes: Vec<Plane>,
-    splash: Option<Splash>,
+    splash: Vec<Splash>,
     buf: wgpu::Buffer,
     ubo: wgpu::Buffer,
     ctl: wgpu::Buffer,
@@ -145,7 +174,7 @@ pub(crate) struct Kit {
     draw_bgl: wgpu::BindGroupLayout,
     alpha: wgpu::RenderPipeline,
     add: wgpu::RenderPipeline,
-    /// Bound as the splash target when a system has none
+    /// Bound in place of missing splash targets
     no_child: (wgpu::Buffer, wgpu::Buffer),
 }
 
@@ -187,7 +216,7 @@ impl Particles {
             wgpu::BindGroupEntry { binding: 30, resource: buf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 31, resource: ubo.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 32, resource: alive.as_entire_binding() }] });
         let id = self.next_id; self.next_id += 1;
-        self.sys.push(System { id, cap, look, forces, planes: Vec::new(), splash: None, buf, ubo, ctl, alive, stage: Vec::new(), inbox, sim_bg: None, draw_bg, dt: 0.0 });
+        self.sys.push(System { id, cap, look, forces, planes: Vec::new(), splash: Vec::new(), buf, ubo, ctl, alive, stage: Vec::new(), inbox, sim_bg: None, draw_bg, dt: 0.0 });
         ParticlesId(id)
     }
 
@@ -196,16 +225,16 @@ impl Particles {
     pub fn remove(&mut self, id: ParticlesId) {
         self.sys.retain(|s| s.id != id.0);
         // Systems that splashed into it stop splashing
-        for s in &mut self.sys { if s.splash.is_some_and(|k| k.into == id) { s.splash = None; s.sim_bg = None; } }
+        for s in &mut self.sys { if s.splash.iter().any(|k| k.into == id) { s.splash.retain(|k| k.into != id); s.sim_bg = None; } }
     }
 
     pub fn set_look(&mut self, id: ParticlesId, look: Look) { if let Some(s) = self.get(id) { s.look = look; } }
     pub fn set_forces(&mut self, id: ParticlesId, f: Forces) { if let Some(s) = self.get(id) { s.forces = f; } }
     /// Planes beyond MAX_PLANES (the floor counts) are ignored
     pub fn set_planes(&mut self, id: ParticlesId, planes: &[Plane]) { if let Some(s) = self.get(id) { s.planes.clear(); s.planes.extend_from_slice(planes); } }
-    /// A system cannot splash into itself (ignored)
-    pub fn set_splash(&mut self, id: ParticlesId, splash: Option<Splash>) {
-        let splash = splash.filter(|k| k.into != id && self.sys.iter().any(|s| s.id == k.into.0));
+    /// Up to MAX_SPLASH targets; a system cannot splash into itself (ignored)
+    pub fn set_splash(&mut self, id: ParticlesId, splash: &[Splash]) {
+        let splash: Vec<Splash> = splash.iter().filter(|k| k.into != id && self.sys.iter().any(|s| s.id == k.into.0)).take(MAX_SPLASH).copied().collect();
         if let Some(s) = self.get(id) { s.splash = splash; s.sim_bg = None; }
     }
 
@@ -231,8 +260,9 @@ impl Particles {
         let (f, l) = (&s.forces, &s.look);
         let mut u = PartU { accel: [f.accel[0], f.accel[1], f.accel[2], dt], wind: [f.wind[0], f.wind[1], f.wind[2], f.drag],
             size: [l.size[0], l.size[1], l.stretch, l.lit], c0: l.color[0], c1: l.color[1], look2: [l.soft.max(0.0), l.refract.max(0.0), 0.0, 0.0],
-            cnt: [0.0, 0.0, (self.frame % (1 << 20)) as f32, inbox as f32], misc: [s.cap as f32, 0.0, 0.0, 0.0], splash: [0.0; 4], splash2: [0.0; 4],
-            planes: [[0.0; 4]; MAX_PLANES * 4] };
+            cnt: [0.0, 0.0, (self.frame % (1 << 20)) as f32, inbox as f32], misc: [s.cap as f32, 0.0, 0.0, 0.0],
+            quad: f.breakup.map_or([f.drag_quad.max(0.0), 0.0, 1.0, 0.0], |b| [f.drag_quad.max(0.0), b.distance.max(0.0), b.before.max(0.0), b.kick.max(0.0)]),
+            splash: [[0.0; 4]; MAX_SPLASH * 4], planes: [[0.0; 4]; MAX_PLANES * 4] };
         let floor = f.floor.map(|(h, b)| Plane { point: [0.0, 0.0, h], normal: [0.0, 0.0, 1.0], bounce: b, friction: 0.4, rect: None, splash: false });
         let (mut n, mut mask) = (0usize, 0u32);
         for p in floor.iter().chain(&s.planes).take(MAX_PLANES) {
@@ -248,14 +278,17 @@ impl Particles {
             n += 1;
         }
         u.cnt[0] = n as f32;
-        if let Some(k) = &s.splash {
-            if let Some(c) = self.sys.iter().find(|c| c.id == k.into.0) {
-                u.cnt[1] = mask as f32;
-                u.misc[1] = c.cap as f32;
-                u.splash = [k.count as f32, k.speed, k.spread, k.chance];
-                u.splash2 = [k.life[0], k.life[1], k.size[0], k.size[1]];
-            }
+        let mut ns = 0;
+        for k in &s.splash {
+            let Some(c) = self.sys.iter().find(|c| c.id == k.into.0) else { continue };
+            u.splash[ns * 4] = [k.count.max(0.0), k.spread, k.along.clamp(0.0, 1.0), k.radius.max(0.0)];
+            u.splash[ns * 4 + 1] = [k.speed[0], k.speed[1], k.out[0], k.out[1]];
+            u.splash[ns * 4 + 2] = [k.life[0], k.life[1], k.size[0], k.size[1]];
+            u.splash[ns * 4 + 3] = [c.cap as f32, 0.0, 0.0, 0.0];
+            ns += 1;
         }
+        if ns > 0 { u.cnt[1] = mask as f32; }
+        u.misc[1] = ns as f32;
         u
     }
 
@@ -282,11 +315,13 @@ impl Particles {
         }
         for k in 0..self.sys.len() {
             if self.sys[k].sim_bg.is_some() { continue; }
-            let child = self.sys[k].splash.and_then(|sp| self.sys.iter().find(|c| c.id == sp.into.0)).map(|c| (&c.buf, &c.ctl));
-            let (cb, cc) = child.unwrap_or((&kit.no_child.0, &kit.no_child.1));
             let s = &self.sys[k];
+            // Same order as the uniform's splash entries (targets that no longer exist are skipped in both)
+            let mut child = [(&kit.no_child.0, &kit.no_child.1); MAX_SPLASH];
+            for (j, c) in s.splash.iter().filter_map(|sp| self.sys.iter().find(|c| c.id == sp.into.0)).enumerate() { child[j] = (&c.buf, &c.ctl); }
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("particles-sim"), layout: &kit.sim_bgl,
-                entries: &[(0, &s.buf), (1, &s.ubo), (2, &s.ctl), (3, &s.inbox), (4, &s.alive), (5, cb), (6, cc)].map(|(n, b)| wgpu::BindGroupEntry { binding: n, resource: b.as_entire_binding() }) });
+                entries: &[(0, &s.buf), (1, &s.ubo), (2, &s.ctl), (3, &s.inbox), (4, &s.alive), (5, child[0].0), (6, child[0].1), (7, child[1].0), (8, child[1].1), (9, child[2].0), (10, child[2].1)]
+                    .map(|(n, b)| wgpu::BindGroupEntry { binding: n, resource: b.as_entire_binding() }) });
             self.sys[k].sim_bg = Some(bg);
         }
         let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("particles"), timestamp_writes: ts });
@@ -330,7 +365,8 @@ impl Kit {
             ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None };
         let c = wgpu::ShaderStages::COMPUTE;
         let sim_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("particles-sim"),
-            entries: &[buf_entry(0, c, false), ubo_entry(1, c), buf_entry(2, c, false), buf_entry(3, c, true), buf_entry(4, c, false), buf_entry(5, c, false), buf_entry(6, c, false)] });
+            entries: &[buf_entry(0, c, false), ubo_entry(1, c), buf_entry(2, c, false), buf_entry(3, c, true), buf_entry(4, c, false),
+                buf_entry(5, c, false), buf_entry(6, c, false), buf_entry(7, c, false), buf_entry(8, c, false), buf_entry(9, c, false), buf_entry(10, c, false)] });
         let draw_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("particles-draw"),
             entries: &[buf_entry(30, wgpu::ShaderStages::VERTEX, true), ubo_entry(31, wgpu::ShaderStages::VERTEX_FRAGMENT), buf_entry(32, wgpu::ShaderStages::VERTEX, true)] });
         let sim_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("particles-sim"), source: wgpu::ShaderSource::Wgsl(include_str!("particles_sim.wgsl").into()) });

@@ -1028,8 +1028,8 @@ impl Renderer {
     pub fn emit_particles(&mut self, id: crate::particles::ParticlesId, spawns: &[crate::particles::Spawn]) { self.particles.emit(id, spawns); }
     /// Collision planes of a system (walls, facades; up to particles::MAX_PLANES with the floor)
     pub fn set_particle_planes(&mut self, id: crate::particles::ParticlesId, planes: &[crate::particles::Plane]) { self.particles.set_planes(id, planes); }
-    /// Splash thrown into another system where this system's particles hit planes marked `splash`
-    pub fn set_particle_splash(&mut self, id: crate::particles::ParticlesId, splash: Option<crate::particles::Splash>) { self.particles.set_splash(id, splash); }
+    /// Splashes thrown into other systems where this system's particles hit planes marked `splash` (up to particles::MAX_SPLASH, empty = none)
+    pub fn set_particle_splash(&mut self, id: crate::particles::ParticlesId, splash: &[crate::particles::Splash]) { self.particles.set_splash(id, splash); }
     pub fn set_particle_look(&mut self, id: crate::particles::ParticlesId, look: crate::particles::Look) { self.particles.set_look(id, look); }
     pub fn set_particle_forces(&mut self, id: crate::particles::ParticlesId, forces: crate::particles::Forces) { self.particles.set_forces(id, forces); }
     pub fn remove_particles(&mut self, id: crate::particles::ParticlesId) { self.particles.remove(id); }

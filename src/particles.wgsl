@@ -10,6 +10,7 @@ struct PartU {
   c1: vec4<f32>,     // colour at death
   look2: vec4<f32>,  // x soft fade distance [m] (0 = off), y refraction strength (0 = off)
 };
+const MIN_PX: f32 = 1.5;
 @group(1) @binding(30) var<storage, read> parts: array<Particle>;
 @group(1) @binding(31) var<uniform> pu: PartU;
 @group(1) @binding(32) var<storage, read> alive: array<u32>;
@@ -39,7 +40,13 @@ fn vs_particle(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32)
   let c = mix(pu.c0, pu.c1, f);
   // Fully faded (no pixel would change an 8-bit colour): drop the quad. Fading mist is often largest at the end of its life
   if (c.a < 1.0 / 255.0) { o.clip = vec4<f32>(0.0, 0.0, -2.0, 1.0); return o; }
-  let s = mix(pu.size.x, pu.size.y, f) * q.p2.x;
+  var s = mix(pu.size.x, pu.size.y, f) * q.p2.x;
+  // Drops smaller than a pixel would vanish between pixel centres (a far jet of 2 cm drops): draw them at least
+  // MIN_PX wide and fade them by the share of that width they really cover, like an anti-aliased thin line
+  var cover = 1.0;
+  let depth = max(dot(q.p0.xyz - fr.cam.xyz, fr.cam_fwd.xyz), 1e-3);
+  let px = s * fr.shadow_px.w / depth;
+  if (px < MIN_PX) { cover = px / MIN_PX; s = s / max(cover, 1e-4); }
   let corner = vec2<f32>(f32(vi & 1u) * 2.0 - 1.0, f32(vi >> 1u) * 2.0 - 1.0);
   let p = q.p0.xyz;
   let to_cam = normalize(fr.cam.xyz - p);
@@ -68,7 +75,7 @@ fn vs_particle(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32)
   // Lit: sky from above and the sun, brighter when the sun is behind the particle (forward scattering of water drops)
   let fwd = 0.6 + 0.8 * pow(max(dot(-to_cam, fr.sun_dir.xyz), 0.0), 4.0);
   let light = fr.hemi_sky.rgb + fr.sun_col.rgb * fwd * 0.5 * o.sun;
-  o.col = vec4<f32>(fog_mix(mix(c.rgb, c.rgb * light, pu.size.w), p), c.a);
+  o.col = vec4<f32>(fog_mix(mix(c.rgb, c.rgb * light, pu.size.w), p), c.a * cover);
   return o;
 }
 

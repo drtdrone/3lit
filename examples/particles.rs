@@ -51,13 +51,13 @@ impl Demo for Spray {
         let jet = r.add_particles(c(8192.0), Look { size: [0.06, 0.08], color: clear(1.0), stretch: 0.02, refract: 1.0, ..Look::default() }, Forces { drag: 0.1, ..Forces::default() });
         let drops = r.add_particles(c(16384.0), Look { size: [0.035, 0.03], color: clear(0.97), stretch: 0.015, refract: 0.8, ..Look::default() }, Forces { drag: 0.4, ..Forces::default() });
         let mist = r.add_particles(c(16384.0), Look { size: [0.2, 1.0], color: [[0.9, 0.93, 0.96, 0.02], [0.9, 0.93, 0.96, 0.0]], soft: 0.4, ..Look::default() },
-            Forces { accel: [0.0, 0.0, -0.5], wind: [0.6, 0.3, 0.2], drag: 2.5, floor: None });
+            Forces { accel: [0.0, 0.0, -0.5], wind: [0.6, 0.3, 0.2], drag: 2.5, floor: None, drag_quad: 0.0, breakup: None });
         let wall = Plane { point: [WALL_X, 0.0, 3.0], normal: [-1.0, 0.0, 0.0], bounce: 0.0, friction: 0.0, rect: Some(([0.0, 1.0, 0.0], 12.0, 3.0)), splash: true };
         let floor = |splash| Plane { point: [0.0; 3], normal: [0.0, 0.0, 1.0], bounce: 0.0, friction: 0.0, rect: None, splash };
         r.set_particle_planes(jet, &[wall, floor(false)]);
-        r.set_particle_splash(jet, Some(Splash { into: drops, count: 3, speed: 0.3, spread: 0.9, chance: 0.8, life: [0.8, 2.0], size: [0.6, 1.4] }));
+        r.set_particle_splash(jet, &[Splash { count: 2.4, speed: [0.15, 0.3], spread: 0.9, life: [0.8, 2.0], size: [0.6, 1.4], ..Splash::new(drops) }]);
         r.set_particle_planes(drops, &[floor(true)]);
-        r.set_particle_splash(drops, Some(Splash { into: mist, count: 1, speed: 0.4, spread: 1.2, chance: 0.5, life: [1.0, 2.5], size: [0.6, 1.4] }));
+        r.set_particle_splash(drops, &[Splash { count: 0.5, speed: [0.2, 0.4], spread: 1.2, life: [1.0, 2.5], size: [0.6, 1.4], ..Splash::new(mist) }]);
         self.jet = Some(jet);
     }
     fn update(&mut self, r: &mut Renderer, t: f32) -> View {
