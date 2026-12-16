@@ -5,6 +5,8 @@
 //!   --shot <file.png>   render headless and save the last frame (no window)
 //!   --frames <n>        frames to render in headless mode (default 120)
 //!   --size <w>x<h>      image or window size in pixels (default 1280x720)
+//!   --bench <s>         window without display sync, fixed 1/60 s steps: after 2 s of warm-up, measure s seconds,
+//!                       print frame time and per-pass GPU time, then close
 #![allow(dead_code)]
 
 use glam::{Mat4, Vec3};
@@ -34,10 +36,10 @@ pub trait Demo {
 }
 
 /// `file` = first argument that is not an option (for examples that open a file)
-pub struct Args { pub shot: Option<PathBuf>, pub frames: u32, pub size: (u32, u32), pub file: Option<PathBuf> }
+pub struct Args { pub shot: Option<PathBuf>, pub frames: u32, pub size: (u32, u32), pub file: Option<PathBuf>, pub bench: Option<f32> }
 
 pub fn args() -> Args {
-    let mut a = Args { shot: None, frames: 120, size: (1280, 720), file: None };
+    let mut a = Args { shot: None, frames: 120, size: (1280, 720), file: None, bench: None };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         match k.as_str() {
@@ -45,6 +47,8 @@ pub fn args() -> Args {
             "--frames" => a.frames = it.next().and_then(|v| v.parse().ok()).unwrap_or(a.frames),
             "--size" => if let Some((w, h)) = it.next().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))) { a.size = (w, h) },
             other if !other.starts_with("--") && a.file.is_none() => a.file = Some(PathBuf::from(other)),
+            "--bench" => a.bench = it.next().and_then(|v| v.parse().ok()),
+            "--scale" => { it.next(); } // read by the examples that use it
             other => eprintln!("unknown argument: {other}"),
         }
     }
@@ -69,19 +73,44 @@ pub fn run<D: Demo + 'static>(title: &str, mut demo: D) -> Result<(), Box<dyn st
         return Ok(());
     }
     let el = EventLoop::new()?;
-    let mut app = App { title: title.into(), size: a.size, demo, win: None, r: None, t0: Instant::now(), err: None };
+    let mut app = App { title: title.into(), size: a.size, demo, win: None, r: None, t0: Instant::now(), err: None, bench: a.bench.map(|s| Bench { secs: s, n: 0, last: None, gaps: Vec::with_capacity(65536), gpu: [0.0; trilit::render::NPASS], gpu_n: [0; trilit::render::NPASS] }) };
     el.run_app(&mut app)?;
     app.err.map_or(Ok(()), Err)
 }
 
-struct App<D: Demo> { title: String, size: (u32, u32), demo: D, win: Option<Arc<Window>>, r: Option<Renderer>, t0: Instant, err: Option<Box<dyn std::error::Error>> }
+struct App<D: Demo> { title: String, size: (u32, u32), demo: D, win: Option<Arc<Window>>, r: Option<Renderer>, t0: Instant, err: Option<Box<dyn std::error::Error>>, bench: Option<Bench> }
+
+/// --bench: frame gaps after warm-up and summed per-pass GPU times
+struct Bench { secs: f32, n: u32, last: Option<Instant>, gaps: Vec<f32>, gpu: [f32; trilit::render::NPASS], gpu_n: [u32; trilit::render::NPASS] }
+
+impl Bench {
+    /// Records one frame; true when the measurement is over (prints the result)
+    fn frame(&mut self, r: &Renderer, since_start: f32) -> bool {
+        self.n += 1;
+        let now = Instant::now();
+        if since_start > 2.0 {
+            if let Some(l) = self.last { self.gaps.push((now - l).as_secs_f32() * 1e3); }
+            for (k, g) in r.gpu_pass.iter().enumerate() { if g.is_finite() { self.gpu[k] += g; self.gpu_n[k] += 1; } }
+        }
+        self.last = Some(now);
+        if since_start < 2.0 + self.secs || self.gaps.is_empty() { return false; }
+        self.gaps.sort_by(f32::total_cmp);
+        let mean = self.gaps.iter().sum::<f32>() / self.gaps.len() as f32;
+        let p95 = self.gaps[self.gaps.len() * 95 / 100];
+        let passes: Vec<String> = trilit::render::PASSES.iter().enumerate().filter(|(k, _)| self.gpu_n[*k] > 0)
+            .map(|(k, p)| format!("{} {:.3}", p.name(), self.gpu[k] / self.gpu_n[k] as f32)).collect();
+        println!("bench: {} frames, mean {mean:.3} ms ({:.1} fps), p95 {p95:.3} ms | GPU ms: {} | {}", self.gaps.len(), 1e3 / mean, passes.join(", "), r.info);
+        true
+    }
+}
 
 impl<D: Demo> ApplicationHandler for App<D> {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.win.is_some() { return; }
         let attrs = Window::default_attributes().with_title(&self.title).with_inner_size(winit::dpi::PhysicalSize::new(self.size.0, self.size.1));
         let w = match el.create_window(attrs) { Ok(w) => Arc::new(w), Err(e) => { self.err = Some(e.into()); el.exit(); return; } };
-        match Renderer::new_window(w.clone(), &self.demo.options()) {
+        let opt = if self.bench.is_some() { trilit::render::Options { vsync: false, ..self.demo.options() } } else { self.demo.options() };
+        match Renderer::new_window(w.clone(), &opt) {
             Ok(mut r) => { let sc = self.demo.scene(); r.set_scene(&sc); self.demo.setup(&mut r); self.r = Some(r); }
             Err(e) => { self.err = Some(e.into()); el.exit(); return; }
         }
@@ -94,9 +123,11 @@ impl<D: Demo> ApplicationHandler for App<D> {
             WindowEvent::KeyboardInput { event: KeyEvent { logical_key: Key::Named(NamedKey::Escape), state: ElementState::Pressed, .. }, .. } => el.exit(),
             WindowEvent::Resized(s) => if let Some(r) = &mut self.r { r.resize(s.width, s.height) },
             WindowEvent::RedrawRequested => if let Some(r) = &mut self.r {
-                let t = self.t0.elapsed().as_secs_f32();
+                let wall = self.t0.elapsed().as_secs_f32();
+                let t = match &self.bench { Some(b) => b.n as f32 / 60.0, None => wall };
                 let view = self.demo.update(r, t);
                 if let Err(e) = self.demo.draw(r, &view, None) { self.err = Some(e.into()); el.exit(); }
+                if let Some(b) = &mut self.bench { if b.frame(r, wall) { el.exit(); } }
             },
             _ => {}
         }

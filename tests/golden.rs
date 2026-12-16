@@ -82,14 +82,17 @@ fn lights() -> (Scene, View, Vec<Light>) {
 /// One renderer at a time: test threads run in parallel, and opening two devices at once crashed the Windows software GPU (WARP)
 static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn check(name: &str, (sc, v): (Scene, View), lights: &[Light]) {
+fn check(name: &str, sv: (Scene, View), lights: &[Light]) { check_with(name, sv, lights, |_, _| {}); }
+
+/// `each(renderer, k)` runs before frame k (0..8)
+fn check_with(name: &str, (sc, v): (Scene, View), lights: &[Light], mut each: impl FnMut(&mut Renderer, u32)) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
     let out = std::env::temp_dir().join(format!("trilit_golden_{name}.png"));
     let mut r = Renderer::new_headless((W, H), &Options::default()).expect("renderer");
     r.set_scene(&sc);
     r.set_lights(lights);
-    for k in 0..8 { r.frame(Some(&v), None, (k == 7).then_some(out.as_path())).expect("frame"); }
+    for k in 0..8 { each(&mut r, k); r.frame(Some(&v), None, (k == 7).then_some(out.as_path())).expect("frame"); }
     let got = image::open(&out).expect("read shot").to_rgba8();
     let reference = dir.join(format!("{name}.png"));
     if std::env::var_os("TRILIT_GOLDEN_UPDATE").is_some() { std::fs::copy(&out, &reference).expect("write reference"); return; }
@@ -117,6 +120,28 @@ fn golden_boxes() { check("boxes", boxes(), &[]); }
 
 #[test]
 fn golden_fog_blend() { check("fog_blend", fog_blend(), &[]); }
+
+/// GPU particles over the boxes scene: an alpha-blended stretched spray and an additive glow, spawned in a fixed pattern
+fn golden_particles_each(r: &mut Renderer, k: u32, ids: &mut Option<(trilit::particles::ParticlesId, trilit::particles::ParticlesId)>) {
+    use trilit::particles::{Forces, Look, Spawn};
+    let (spray, glow) = *ids.get_or_insert_with(|| {
+        (r.add_particles(4096, Look { size: [0.1, 0.16], color: [[0.85, 0.9, 0.95, 0.6], [0.85, 0.9, 0.95, 0.3]], stretch: 0.04, lit: 1.0, additive: false },
+            Forces { drag: 0.2, floor: Some((0.0, 0.0)), ..Forces::default() }),
+         r.add_particles(1024, Look { size: [0.25, 0.05], color: [[3.0, 1.2, 0.3, 1.0], [1.0, 0.2, 0.05, 0.2]], stretch: 0.0, lit: 0.0, additive: true },
+            Forces { accel: [0.0, 0.0, 1.0], wind: [1.0, 0.0, 0.0], drag: 1.0, floor: None }))
+    });
+    // A jet emitted over the 8 frames (so it draws an arc) and a glow fountain, in a fixed pattern
+    let s: Vec<Spawn> = (0..256).map(|i| { let f = (i % 97) as f32 / 97.0; let g = (i % 31) as f32 / 31.0;
+        Spawn { pos: [-20.0, -10.0, 0.5], vel: [4.0 + 0.4 * (f - 0.5), 3.0 + 0.4 * (g - 0.5), 7.0 + 0.4 * f], life: 3.0, size: 0.7 + 0.6 * g } }).collect();
+    r.emit_particles(spray, &s);
+    let g: Vec<Spawn> = (0..128).map(|i| { let f = (i % 53) as f32 / 53.0; let a = (i + 128 * k) as f32 * 2.399;
+        Spawn { pos: [-13.0 + 0.3 * a.cos(), -10.0 + 0.3 * a.sin(), 0.3], vel: [0.4 * a.cos(), 0.4 * a.sin(), 1.0 + 2.0 * f], life: 0.5 + 1.5 * f, size: 0.6 + 0.8 * f } }).collect();
+    r.emit_particles(glow, &g);
+    r.advance_particles(1.0 / 10.0);
+}
+
+#[test]
+fn golden_particles() { let mut ids = None; check_with("particles", boxes(), &[], |r, k| golden_particles_each(r, k, &mut ids)); }
 
 #[test]
 fn golden_lights() { let (sc, v, ls) = lights(); check("lights", (sc, v), &ls); }

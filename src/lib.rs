@@ -14,6 +14,7 @@ pub mod lod;
 pub mod merge;
 pub mod render;
 pub mod overlay;
+pub mod particles;
 pub mod scene;
 pub mod world;
 pub mod backend;

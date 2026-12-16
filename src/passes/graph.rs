@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 /// One pass in a frame (a node of the render graph). Order is PASSES; GPU time is in the same index of Renderer::gpu_pass
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Pass { Shadow, GrassBake, CloudMarch, Scene, Blit }
-pub const NPASS: usize = 5;
-pub const PASSES: [Pass; NPASS] = [Pass::Shadow, Pass::GrassBake, Pass::CloudMarch, Pass::Scene, Pass::Blit];
+pub enum Pass { Shadow, GrassBake, CloudMarch, Particles, Scene, Blit }
+pub const NPASS: usize = 6;
+pub const PASSES: [Pass; NPASS] = [Pass::Shadow, Pass::GrassBake, Pass::CloudMarch, Pass::Particles, Pass::Scene, Pass::Blit];
 impl Pass {
-    pub fn name(self) -> &'static str { match self { Pass::Shadow => "shadow", Pass::GrassBake => "grass-bare", Pass::CloudMarch => "clouds", Pass::Scene => "scene", Pass::Blit => "blit" } }
+    pub fn name(self) -> &'static str { match self { Pass::Shadow => "shadow", Pass::GrassBake => "grass-bare", Pass::CloudMarch => "clouds", Pass::Particles => "particles", Pass::Scene => "scene", Pass::Blit => "blit" } }
 }
 
 /// Slot count: reading back GPU timestamps takes a few frames, so slots are rotated
@@ -64,6 +64,11 @@ impl GpuTimer {
         self.ran[slot].set(self.ran[slot].get() | 1 << p as u32);
         let i = (slot * 2 * NPASS + 2 * p as usize) as u32;
         wgpu::RenderPassTimestampWrites { query_set: &self.qs, beginning_of_pass_write_index: Some(i), end_of_pass_write_index: Some(i + 1) }
+    }
+    /// Same as writes, for a compute pass
+    pub fn cwrites(&self, slot: usize, p: Pass) -> wgpu::ComputePassTimestampWrites<'_> {
+        let w = self.writes(slot, p);
+        wgpu::ComputePassTimestampWrites { query_set: w.query_set, beginning_of_pass_write_index: w.beginning_of_pass_write_index, end_of_pass_write_index: w.end_of_pass_write_index }
     }
     /// Commands that copy this frame's timestamps to the readback buffer (before submit)
     pub fn resolve(&self, enc: &mut wgpu::CommandEncoder, slot: usize) {

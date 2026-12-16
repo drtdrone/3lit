@@ -185,6 +185,8 @@ pub struct Renderer {
     imp: Option<crate::passes::impostor::ImpostorBaker>,
     /// Grass near layer (src/grass.rs). Scenes with grass fields, quality tier medium or higher
     grass: Option<crate::grass::Grass>,
+    /// GPU particle systems (src/particles.rs), independent of the scene
+    particles: crate::particles::Particles,
     /// Water shader values: (time s, wind x, wind y \[m/s, ENU\]) — set by the caller every frame
     pub water: [f32; 3],
     /// Cloud drift \[m\]: mean wind x 2 accumulated over frame time. (accumulated drift, smoothed wind, previous time)
@@ -581,7 +583,7 @@ impl Renderer {
         let grab = opt.tune.scene_copy;
         let tg = make_targets(&device, format, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white: { let t = device.create_texture_with_data(&queue, &wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some("white"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }, wgpu::util::TextureDataOrder::LayerMajor, &[255, 255, 255, 255]); t.create_view(&Default::default()) }, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), sky_pipe, shadow_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, scale, dpr, rsize })
     }
 
     /// Upload an sRGB texture; mipmaps are generated on the GPU (mipmaps, anisotropy 8). Does not copy rgba
@@ -1017,6 +1019,20 @@ impl Renderer {
     /// Change sun, sky and fog values (time of day, weather). Does not re-upload the scene; shadow on/off, size and cascades keep their set_scene values
     /// Set the dynamic point and spot lights (replaces the previous set; an empty slice turns them off).
     /// Any number may be set; each frame the MAX_LIGHTS with the most light at the camera are drawn
+    /// Adds a GPU particle system of `capacity` slots (spawns beyond it overwrite the oldest). Systems outlive scenes
+    pub fn add_particles(&mut self, capacity: u32, look: crate::particles::Look, forces: crate::particles::Forces) -> crate::particles::ParticlesId {
+        self.particles.add(&self.device, &self.frame_bgl, &self.shader_src, self.kit.format, self.kit.msaa, DEPTH, capacity, look, forces)
+    }
+    /// Spawns particles (written to the GPU now, moving from the next frame)
+    pub fn emit_particles(&mut self, id: crate::particles::ParticlesId, spawns: &[crate::particles::Spawn]) { self.particles.emit(&self.queue, id, spawns); }
+    pub fn set_particle_look(&mut self, id: crate::particles::ParticlesId, look: crate::particles::Look) { self.particles.set_look(id, look); }
+    pub fn set_particle_forces(&mut self, id: crate::particles::ParticlesId, forces: crate::particles::Forces) { self.particles.set_forces(id, forces); }
+    pub fn remove_particles(&mut self, id: crate::particles::ParticlesId) { self.particles.remove(id); }
+    /// Moves every particle system forward by dt \[s\] in the next frame (call once per frame; pauses longer than 0.25 s are skipped)
+    pub fn advance_particles(&mut self, dt: f32) { self.particles.advance(dt); }
+    /// Particle slots over all systems (GPU work per frame is proportional to this)
+    pub fn particle_slots(&self) -> u32 { self.particles.slots() }
+
     pub fn set_lights(&mut self, lights: &[crate::scene::Light]) {
         self.lights.clear(); self.lights.extend_from_slice(lights);
         if self.light_pick.capacity() < lights.len() { self.light_pick.reserve(lights.len() - self.light_pick.len()); }
@@ -1068,6 +1084,10 @@ impl Renderer {
         // Begin/end timestamps of passes (pass count x 2 slots per slot)
         let tw = |p: Pass| match (&self.timer, ts_slot) {
             (Some(t), Some(k)) => Some(t.writes(k, p)),
+            _ => None,
+        };
+        let twc = |p: Pass| match (&self.timer, ts_slot) {
+            (Some(t), Some(k)) => Some(t.cwrites(k, p)),
             _ => None,
         };
         let clear = self.clear;
@@ -1168,6 +1188,7 @@ impl Renderer {
                             cl.march(&self.device, &self.queue, &mut enc, tw(Pass::CloudMarch), crs, f.view_proj, f.inv_vp, f.cam, f.sun_dir, f.sun_col, f.hemi_sky, fog_sigma, wind);
                         }
                     }
+                    Pass::Particles => { self.particles.prepare_draw(&self.queue); self.particles.simulate(&self.queue, &mut enc, twc(Pass::Particles)); }
                     Pass::Scene => {
                         // Scene target: (with MSAA, multisample → resolve) scene image (off when drawn smaller, otherwise the surface)
                         // Diagnostics (NATIVE_BENCH=n): draw the scene pass n times to keep the GPU busy and time only the last (background windows lower clocks and make values unstable)
@@ -1175,7 +1196,7 @@ impl Renderer {
                         for rep in 0..reps {
                         let single = self.tg.off.as_ref().map(|o| &o.0).unwrap_or_else(|| &tex.as_ref().expect("surface").view);
                         let (cv, rv, st) = match &self.tg.ms { Some(m) => (m, Some(single), wgpu::StoreOp::Discard), None => (single, None, wgpu::StoreOp::Store) };
-                        let res = crate::passes::scene::Res { pipes: &self.pipes, spec: &self.spec, sky: &self.sky_pipe, grass: self.grass.as_ref(), clouds: self.clouds.as_ref(), cut_pre: self.cut_pre, scene_bg: &self.tg.scene_bg };
+                        let res = crate::passes::scene::Res { pipes: &self.pipes, spec: &self.spec, sky: &self.sky_pipe, grass: self.grass.as_ref(), clouds: self.clouds.as_ref(), cut_pre: self.cut_pre, scene_bg: &self.tg.scene_bg, particles: (!self.particles.is_empty()).then_some(&self.particles) };
                         let grab = self.tg.grab.as_ref().map(|g| crate::passes::scene::Grab { color: &g.color, depth: &g.depth, color_copy: &g.color_copy, depth_copy: &g.depth_copy });
                         crate::passes::scene::record(&mut enc, sc, &res, (cv, rv, st), &self.tg.depth, clear, if rep + 1 == reps { tw(Pass::Scene) } else { None }, grab);
                         }

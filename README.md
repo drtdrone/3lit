@@ -19,6 +19,7 @@ and for dense indoor scenes, at high frame rates.
 - Streaming: groups of parts upload over several frames within a time budget, nearest first
 - Tree rendering: leaves, bark, and octahedral impostors baked on the GPU
 - Water (lake and river shading with flow, foam and sun glints), near-camera grass, volumetric clouds
+- GPU particles: a compute pass moves them (gravity, drag toward the wind, a floor plane), camera-facing or velocity-stretched quads draw them
 - Shader extensions: append your own WGSL material, ground and surface hooks
 - Optional copy of the opaque scene for refraction and heat-haze materials
 - 2D overlay layer for any UI library (positions, colours and textures per frame)
@@ -80,8 +81,12 @@ All scenes are built in code; no asset files are needed.
 | `glass_heat` | Extension shader reading the scene copy: glass refraction and heat haze |
 | `shader_ext` | A custom striped material and ground grid via a shader extension |
 | `lights` | Coloured point lights and a sweeping flashlight with shadows at dusk (`set_lights`) |
+| `particles` | A water jet with landing mist and drifting sparks (`add_particles`, `emit_particles`) |
 | `gltf_view` | Opens a `.glb` / `.gltf` file (or the bundled demo) and orbits it, with its lights (`trilit::gltf`) |
 | `overlay_ui` | 2D overlay with a live frame-time graph |
+
+Every example also takes `--bench <seconds>`: it runs in a window without display sync and prints
+the frame time and the GPU time of each pass.
 
 ![examples](docs/examples.jpg)
 
@@ -89,9 +94,10 @@ All scenes are built in code; no asset files are needed.
 
 | Module | Contents |
 |---|---|
-| `render::Renderer` | `new_window`, `start_window` (build on a worker thread), `new_headless`; `set_scene`, `clear_scene`, `frame`, `resize`, `set_scale`; part handles (`part`, `update_instances`, `update_instance_colors`, `add_part`, `remove_part`); streaming groups (`add_group`, `add_group_urgent`, `remove_group`, `group_state`, `set_upload_budget`); `set_lighting`, `set_lights`, `set_clouds`, `set_grass`, `set_scene_copy`; `draw_stats`, `gpu_pass` |
+| `render::Renderer` | `new_window`, `start_window` (build on a worker thread), `new_headless`; `set_scene`, `clear_scene`, `frame`, `resize`, `set_scale`; part handles (`part`, `update_instances`, `update_instance_colors`, `add_part`, `remove_part`); streaming groups (`add_group`, `add_group_urgent`, `remove_group`, `group_state`, `set_upload_budget`); `set_lighting`, `set_lights`, `set_clouds`, `set_grass`, `set_scene_copy`; particles (`add_particles`, `emit_particles`, `advance_particles`, `set_particle_look`, `set_particle_forces`, `remove_particles`); `draw_stats`, `gpu_pass` |
 | `scene` | `Scene`, `Part`, `Prim`, `Vertex`, `Material`, `Image`, `Env` (sun, sky, fog, shadows), `Light` and `Spot` (dynamic point and spot lights), `CloudNoise`, `GrassField`, `ImpBake` |
 | `options` | `Options` (vsync, latency, quality, resolution scale, backends), `Tune` (feature switches; defaults are the normal behaviour), `Diag` (diagnostics, all off by default) |
+| `particles` | `Spawn`, `Look` (size, colour, stretch, lit, additive), `Forces` (acceleration, wind, drag, floor), `ParticlesId` |
 | `overlay` | `Frame`, `Vertex`, `Draw`, `TexId`, `TexWrite` |
 | `ext` | `ShaderExt`, `ExtBinding`, `ExtData`: shader extensions (contract in `src/ext.rs`) |
 | `world` | `PartId`, `PartDesc`, `GroupId`, `GroupDesc`, `GroupState`, `HIDDEN` |
@@ -128,6 +134,21 @@ metal-roughness and emissive textures, roughness, skins, morph targets, animatio
 Draco and meshopt compression. Turn the feature off (`default-features = false`) to
 fill `Scene` from your own loader; `axes` covers the axis change.
 
+## Particles
+
+A particle system is a fixed ring of slots on the GPU. Your code decides where particles are born;
+the GPU moves and draws them:
+
+```rust
+let spray = renderer.add_particles(8192, Look { size: [0.05, 0.1], ..Look::default() },
+                                   Forces { drag: 0.2, floor: Some((0.0, 0.0)), ..Forces::default() });
+// every frame
+renderer.emit_particles(spray, &spawns);   // &[Spawn { pos, vel, life, size }]
+renderer.advance_particles(dt);
+```
+
+Spawns beyond the capacity overwrite the oldest particles. Systems outlive `set_scene`.
+
 ## Design rules
 
 These keep tile-based GPUs (Apple) fast and cost nothing on desktop GPUs:
@@ -150,6 +171,8 @@ These keep tile-based GPUs (Apple) fast and cost nothing on desktop GPUs:
 - Indoor scenes still take their main light from pre-baked lighting (`Scene::bake`).
 - Water has no large ocean waves or shore foam yet.
 - The glTF loader reads the general material only (no normal maps, no roughness) and no animation.
+- Particles collide with one floor plane only, cannot spawn other particles on the GPU, are not sorted
+  and are not softened where they meet surfaces. Dead slots still cost a little vertex work.
 
 ## Screenshots
 
