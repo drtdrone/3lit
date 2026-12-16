@@ -120,3 +120,21 @@ fn golden_fog_blend() { check("fog_blend", fog_blend(), &[]); }
 
 #[test]
 fn golden_lights() { let (sc, v, ls) = lights(); check("lights", (sc, v), &ls); }
+
+/// The bundled demo glTF (instanced crates in a node hierarchy, texture, vertex colours, blended glass,
+/// generated normals) with its spot and point lights, the spot casting shadows.
+#[cfg(feature = "gltf")]
+fn gltf_demo() -> (Scene, View, Vec<Light>) {
+    let mut sc = Scene::default();
+    let m = trilit::gltf::load(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/demo.gltf")).expect("demo.gltf");
+    let mut ls = m.lights.clone();
+    ls[0].shadow = true;
+    m.add_to(&mut sc, Mat4::IDENTITY);
+    let d = Vec3::new(-0.5, 0.6, 0.35).normalize();
+    sc.env = Some(Env { sun_dir: d.into(), sun: [0.35, 0.3, 0.26], hemi_sky: [0.12, 0.15, 0.22], hemi_ground: [0.04, 0.04, 0.045], ..Env::default() });
+    (sc, view(Vec3::new(-5.0, -6.5, 4.5), Vec3::new(0.0, 0.0, 0.4)), ls)
+}
+
+#[cfg(feature = "gltf")]
+#[test]
+fn golden_gltf() { let (sc, v, ls) = gltf_demo(); check("gltf", (sc, v), &ls); }

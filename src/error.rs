@@ -22,6 +22,8 @@ pub enum Error {
     AlreadyFinished,
     /// Writing a screenshot file failed
     Shot(image::ImageError),
+    /// A model file could not be read or parsed (`gltf` module)
+    Model { file: String, msg: String },
 }
 
 impl fmt::Display for Error {
@@ -36,6 +38,7 @@ impl fmt::Display for Error {
             Error::ThreadEnded(name) => write!(f, "{name} thread ended"),
             Error::AlreadyFinished => write!(f, "already finished"),
             Error::Shot(e) => write!(f, "cannot write the screenshot ({e})"),
+            Error::Model { file, msg } => write!(f, "cannot load model {file}: {msg}"),
         }
     }
 }

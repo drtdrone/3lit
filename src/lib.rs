@@ -3,6 +3,8 @@
 /// Re-exported so callers use the same wgpu version for its types (texture formats etc.)
 pub use wgpu;
 pub mod axes;
+#[cfg(feature = "gltf")]
+pub mod gltf;
 pub mod error;
 pub use error::Error;
 pub mod quality;

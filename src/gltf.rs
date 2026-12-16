@@ -1,0 +1,337 @@
+//! glTF 2.0 loading (feature `gltf`): `.glb` and `.gltf` files become parts, images and lights ready for a `Scene`.
+//!
+//! ```no_run
+//! # fn main() -> Result<(), trilit::Error> {
+//! let mut scene = trilit::scene::Scene::default();
+//! let model = trilit::gltf::load("helmet.glb")?;
+//! for w in &model.warnings { eprintln!("{w}"); }
+//! model.add_to(&mut scene, glam::Mat4::IDENTITY);
+//! # Ok(()) }
+//! ```
+//!
+//! - Axes: glTF is Y-up; the loader turns it into the renderer's Z-up frame (`axes::Y_UP_TO_ENU`, same as Blender's import).
+//!   Mesh vertices stay as stored; the rotation is part of each instance matrix.
+//! - Each mesh becomes one `Part`, and every node that uses the mesh becomes one instance of it (shared meshes are drawn instanced).
+//!   Part names are `<file stem>/<mesh name or index>`.
+//! - Materials: base colour factor and texture, vertex colour `COLOR_0`, metallic factor, emissive factor
+//!   (with `KHR_materials_emissive_strength`), alpha mode (`BLEND` = blended, `MASK` = cut at `alphaCutoff`), double sided,
+//!   `KHR_materials_unlit`. Roughness, normal, occlusion, metal-roughness and emissive textures are not used
+//!   (the renderer's general material has no slot for them yet); samplers are ignored; `KHR_texture_transform` on the base colour texture is applied.
+//! - Lights (`KHR_lights_punctual`): point and spot lights become `scene::Light`s. glTF intensity is in candela;
+//!   `Options::light_scale` turns it into the renderer's sun scale (default 1/1000, so a 1000 cd lamp lights like a sun of 1 at 1 m).
+//!   Lights without a range get one where their light falls below 1/1000 of the sun scale. Directional lights are skipped.
+//! - Not loaded: skins, morph targets, animations, cameras, non-triangle primitives, `EXT_mesh_gpu_instancing`,
+//!   compressed meshes (Draco, meshopt). Each skipped feature adds a line to `Model::warnings`.
+//! - Vertex attributes may be quantized (`KHR_mesh_quantization`, as written by gltfpack); sparse accessors are not supported.
+//! - Buffers and images may be in the GLB, in files next to a `.gltf`, or in base64 `data:` URIs. Images: PNG, JPEG, WebP.
+use crate::axes::Y_UP_TO_ENU;
+use crate::scene::{Image, Light, Material, Part, Prim, Scene, Spot, Vertex};
+use crate::Error;
+use glam::{Mat4, Vec3};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Loading options
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    /// Multiplies glTF light intensity (candela) to get `Light::intensity` (sun scale). Pick it to match your exposure
+    pub light_scale: f32,
+}
+impl Default for Options { fn default() -> Self { Options { light_scale: 1e-3 } } }
+
+/// A loaded glTF scene. Image indices in the materials refer to `images`; `add_to` renumbers them for the target scene
+pub struct Model {
+    pub parts: Vec<Part>,
+    pub images: Vec<Image>,
+    /// Point and spot lights in the model's frame (Z-up); give them to `Renderer::set_lights` after placing them
+    pub lights: Vec<Light>,
+    /// Features in the file that were skipped (one line each)
+    pub warnings: Vec<String>,
+}
+
+impl Model {
+    /// Appends the parts and images to `scene`, placed by `place` (applied after the model's own transforms),
+    /// and updates the scene's triangle, draw and object counts. Returns the range of the new part indices.
+    pub fn add_to(self, scene: &mut Scene, place: Mat4) -> std::ops::Range<usize> {
+        let off = scene.images.len();
+        scene.images.extend(self.images);
+        let first = scene.parts.len();
+        for mut p in self.parts {
+            for pr in &mut p.prims {
+                if let Some(i) = &mut pr.mat.image { *i += off; }
+                scene.tris += pr.idx.len() / 3 * p.instances.len();
+            }
+            for m in &mut p.instances { *m = place * *m; }
+            scene.draws += p.prims.len();
+            scene.objects += p.instances.len();
+            scene.parts.push(p);
+        }
+        first..scene.parts.len()
+    }
+
+    /// Lights moved by `place` (for example the same matrix given to `add_to`)
+    pub fn lights_at(&self, place: Mat4) -> Vec<Light> {
+        self.lights.iter().map(|l| {
+            let mut l = *l;
+            l.pos = place.transform_point3(l.pos.into()).into();
+            if let Some(s) = &mut l.spot { s.dir = place.transform_vector3(s.dir.into()).normalize_or_zero().into(); }
+            l
+        }).collect()
+    }
+}
+
+/// Loads a `.glb` or `.gltf` file with default options
+pub fn load(path: impl AsRef<Path>) -> Result<Model, Error> { load_with(path, Options::default()) }
+
+/// Loads a `.glb` or `.gltf` file
+pub fn load_with(path: impl AsRef<Path>, opt: Options) -> Result<Model, Error> {
+    let path = path.as_ref();
+    let err = |msg: String| Error::Model { file: path.display().to_string(), msg };
+    let bytes = std::fs::read(path).map_err(|e| err(e.to_string()))?;
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "gltf".into());
+    build(&bytes, path.parent(), &stem, opt).map_err(err)
+}
+
+/// Loads glTF from memory. `dir` is where relative buffer and image files are looked up (None = only GLB and `data:` URIs);
+/// `name` prefixes the part names
+pub fn from_slice(bytes: &[u8], dir: Option<&Path>, name: &str, opt: Options) -> Result<Model, Error> {
+    build(bytes, dir, name, opt).map_err(|msg| Error::Model { file: name.to_string(), msg })
+}
+
+const SUPPORTED: [&str; 5] = ["KHR_materials_unlit", "KHR_lights_punctual", "KHR_materials_emissive_strength", "KHR_mesh_quantization", "KHR_texture_transform"];
+
+/// Reads a vertex attribute as floats: f32, or integer components (normalized or not, as `KHR_mesh_quantization` allows)
+fn read_attr<const N: usize>(acc: &gltf::Accessor, buffers: &[Vec<u8>]) -> Result<Vec<[f32; N]>, String> {
+    use gltf::accessor::DataType as D;
+    if acc.dimensions().multiplicity() != N { return Err(format!("accessor {}: expected {N} components", acc.index())); }
+    if acc.sparse().is_some() { return Err(format!("accessor {}: sparse accessors are not supported", acc.index())); }
+    let Some(view) = acc.view() else { return Ok(vec![[0.0; N]; acc.count()]) };
+    let size = acc.data_type().size();
+    let stride = view.stride().unwrap_or(size * N);
+    let buf = buffers.get(view.buffer().index()).ok_or_else(|| format!("accessor {}: no such buffer", acc.index()))?;
+    let base = view.offset() + acc.offset();
+    let end = base + stride * acc.count().saturating_sub(1) + size * N;
+    if acc.count() > 0 && (end > buf.len() || end > view.offset() + view.length()) { return Err(format!("accessor {}: out of its buffer view", acc.index())); }
+    let norm = acc.normalized();
+    let mut out = vec![[0.0f32; N]; acc.count()];
+    for (i, o) in out.iter_mut().enumerate() {
+        for (k, c) in o.iter_mut().enumerate() {
+            let p = base + i * stride + k * size;
+            let b = &buf[p..p + size];
+            *c = match acc.data_type() {
+                D::F32 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                D::I8 => { let v = b[0] as i8 as f32; if norm { (v / 127.0).max(-1.0) } else { v } }
+                D::U8 => { let v = b[0] as f32; if norm { v / 255.0 } else { v } }
+                D::I16 => { let v = i16::from_le_bytes([b[0], b[1]]) as f32; if norm { (v / 32767.0).max(-1.0) } else { v } }
+                D::U16 => { let v = u16::from_le_bytes([b[0], b[1]]) as f32; if norm { v / 65535.0 } else { v } }
+                D::U32 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32,
+            };
+        }
+    }
+    Ok(out)
+}
+
+fn build(bytes: &[u8], dir: Option<&Path>, stem: &str, opt: Options) -> Result<Model, String> {
+    // The crate's validation rejects custom attribute names (`_NAME`, allowed by the spec). When those are the only
+    // errors the file is read without validation (the attributes are unused); every other validation error stops loading.
+    let g = match gltf::Gltf::from_slice(bytes) {
+        Ok(g) => g,
+        Err(gltf::Error::Validation(errs)) if errs.iter().all(|(p, _)| p.as_str().contains(".attributes[")) =>
+            gltf::Gltf::from_slice_without_validation(bytes).map_err(|e| e.to_string())?,
+        Err(e) => return Err(e.to_string()),
+    };
+    let doc = &g.document;
+    let mut warnings = Vec::new();
+    for e in doc.extensions_required() {
+        if !SUPPORTED.contains(&e) {
+            return Err(format!("required extension {e} is not supported"));
+        }
+    }
+    for e in doc.extensions_used() {
+        if !SUPPORTED.contains(&e) { warnings.push(format!("extension {e} ignored")); }
+    }
+    let file = |uri: &str| -> Result<Vec<u8>, String> {
+        if let Some(rest) = uri.strip_prefix("data:") {
+            let b64 = rest.split_once(";base64,").map(|x| x.1).ok_or_else(|| "data URI is not base64".to_string())?;
+            return base64(b64).ok_or_else(|| "bad base64 in data URI".to_string());
+        }
+        let d = dir.ok_or_else(|| format!("{uri}: external file but no folder given"))?;
+        let p: PathBuf = d.join(percent_decode(uri));
+        std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))
+    };
+    let mut buffers = Vec::new();
+    for b in doc.buffers() {
+        buffers.push(match b.source() {
+            gltf::buffer::Source::Bin => g.blob.clone().ok_or("GLB has no BIN chunk")?,
+            gltf::buffer::Source::Uri(u) => file(u)?,
+        });
+        if buffers.last().unwrap().len() < b.length() { return Err(format!("buffer {} is shorter than declared", b.index())); }
+    }
+
+    // Images are decoded once, on first use by a material
+    let mut images = Vec::new();
+    let mut img_of: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut image = |tex: gltf::texture::Texture| -> Result<usize, String> {
+        let src = tex.source();
+        if let Some(&i) = img_of.get(&src.index()) { return Ok(i); }
+        let data = match src.source() {
+            gltf::image::Source::View { view, .. } => buffers.get(view.buffer().index()).and_then(|b| b.get(view.offset()..view.offset() + view.length()))
+                .ok_or_else(|| format!("image {}: buffer view out of range", src.index()))?.to_vec(),
+            gltf::image::Source::Uri { uri, .. } => file(uri)?,
+        };
+        let im = image::load_from_memory(&data).map_err(|e| format!("image {}: {e}", src.index()))?.to_rgba8();
+        images.push(Image { w: im.width(), h: im.height(), rgba: im.into_raw() });
+        img_of.insert(src.index(), images.len() - 1);
+        Ok(images.len() - 1)
+    };
+
+    // Node world matrices (Z-up) per mesh, and lights
+    let mut inst: BTreeMap<usize, Vec<Mat4>> = BTreeMap::new();
+    let mut lights = Vec::new();
+    let scene = doc.default_scene().or_else(|| doc.scenes().next());
+    let mut stack: Vec<(gltf::Node, Mat4)> = match &scene {
+        Some(s) => s.nodes().map(|n| (n, Y_UP_TO_ENU)).collect(),
+        None => { warnings.push("no scene; meshes placed at the origin".into()); vec![] }
+    };
+    if scene.is_none() { for m in doc.meshes() { inst.entry(m.index()).or_default().push(Y_UP_TO_ENU); } }
+    let (mut skins, mut cams) = (false, false);
+    while let Some((n, parent)) = stack.pop() {
+        let w = parent * Mat4::from_cols_array_2d(&n.transform().matrix());
+        if let Some(m) = n.mesh() { inst.entry(m.index()).or_default().push(w); }
+        skins |= n.skin().is_some();
+        cams |= n.camera().is_some();
+        if let Some(l) = n.light() {
+            let pos = w.transform_point3(Vec3::ZERO);
+            let dir = w.transform_vector3(Vec3::NEG_Z).normalize_or_zero();
+            let i = l.intensity() * opt.light_scale;
+            let range = l.range().unwrap_or_else(|| (i * 1000.0).sqrt()).max(0.01);
+            let c = l.color();
+            match l.kind() {
+                gltf::khr_lights_punctual::Kind::Point => lights.push(Light { pos: pos.into(), color: c, intensity: i, range, spot: None, shadow: false }),
+                gltf::khr_lights_punctual::Kind::Spot { inner_cone_angle, outer_cone_angle } =>
+                    lights.push(Light { pos: pos.into(), color: c, intensity: i, range, spot: Some(Spot { dir: dir.into(), inner: inner_cone_angle, outer: outer_cone_angle.max(inner_cone_angle + 1e-3) }), shadow: false }),
+                gltf::khr_lights_punctual::Kind::Directional => warnings.push(format!("directional light {} skipped (use Env::sun)", l.index())),
+            }
+        }
+        for c in n.children() { stack.push((c, w)); }
+    }
+    if skins { warnings.push("skins ignored (meshes drawn in bind pose)".into()); }
+    if cams { warnings.push("cameras ignored".into()); }
+    if doc.animations().next().is_some() { warnings.push("animations ignored".into()); }
+
+    let mut parts = Vec::new();
+    for mesh in doc.meshes() {
+        let Some(instances) = inst.remove(&mesh.index()) else { continue };
+        let mut prims = Vec::new();
+        for pr in mesh.primitives() {
+            if pr.mode() != gltf::mesh::Mode::Triangles { warnings.push(format!("mesh {} primitive {}: mode {:?} skipped", mesh.index(), pr.index(), pr.mode())); continue; }
+            if pr.morph_targets().next().is_some() { warnings.push(format!("mesh {}: morph targets ignored", mesh.index())); }
+            let Some(pa) = pr.get(&gltf::Semantic::Positions) else { warnings.push(format!("mesh {} primitive {}: no POSITION, skipped", mesh.index(), pr.index())); continue };
+            let pos: Vec<[f32; 3]> = read_attr(&pa, &buffers)?;
+            let idx: Vec<u32> = match pr.indices() {
+                Some(a) => { if a.dimensions().multiplicity() != 1 { return Err(format!("accessor {}: indices must be scalars", a.index())); } read_attr::<1>(&a, &buffers)?.into_iter().map(|i| i[0] as u32).collect() }
+                None => (0..pos.len() as u32).collect(),
+            };
+            if idx.len() % 3 != 0 { return Err(format!("mesh {} primitive {}: index count is not a multiple of 3", mesh.index(), pr.index())); }
+            if idx.iter().any(|&i| i as usize >= pos.len()) { return Err(format!("mesh {} primitive {}: index out of range", mesh.index(), pr.index())); }
+            let nrm: Vec<[f32; 3]> = match pr.get(&gltf::Semantic::Normals) {
+                Some(a) => read_attr::<3>(&a, &buffers)?.into_iter().map(|n| Vec3::from(n).try_normalize().unwrap_or(Vec3::Y).into()).collect(),
+                None => smooth_normals(&pos, &idx),
+            };
+            let uv: Vec<[f32; 2]> = match pr.get(&gltf::Semantic::TexCoords(0)) { Some(a) => read_attr(&a, &buffers)?, None => vec![[0.0; 2]; pos.len()] };
+            if [nrm.len(), uv.len()].iter().any(|&n| n != pos.len()) { return Err(format!("mesh {} primitive {}: attribute counts differ", mesh.index(), pr.index())); }
+            let col: Vec<[f32; 4]> = match pr.get(&gltf::Semantic::Colors(0)) {
+                Some(a) if a.dimensions().multiplicity() == 3 => read_attr::<3>(&a, &buffers)?.into_iter().map(|c| [c[0], c[1], c[2], 1.0]).collect(),
+                Some(a) => read_attr(&a, &buffers)?,
+                None => vec![[1.0; 4]; pos.len()],
+            };
+            if col.len() != pos.len() { return Err(format!("mesh {} primitive {}: attribute counts differ", mesh.index(), pr.index())); }
+            let m = pr.material();
+            let pbr = m.pbr_metallic_roughness();
+            // KHR_texture_transform on the base colour texture is baked into the UVs (offset + rotation + scale)
+            let xf = pbr.base_color_texture().and_then(|t| t.texture_transform()).map(|t| (t.offset(), t.rotation(), t.scale()));
+            let uv_at = |i: usize| -> [f32; 2] {
+                let [u, v] = uv[i];
+                match xf {
+                    Some((o, r, s)) => { let (su, sv) = (u * s[0], v * s[1]); let (c, n) = (r.cos(), r.sin()); [o[0] + c * su + n * sv, o[1] - n * su + c * sv] }
+                    None => [u, v],
+                }
+            };
+            let verts = (0..pos.len()).map(|i| Vertex { pos: pos[i], nrm: nrm[i], uv: uv_at(i), col: col[i], ext: [0.0; 4] }).collect();
+            let tex = match pbr.base_color_texture() {
+                Some(t) => {
+                    if t.tex_coord() != 0 { warnings.push(format!("material {:?}: base colour texture uses TEXCOORD_{}, read as TEXCOORD_0", m.name(), t.tex_coord())); }
+                    Some(image(t.texture())?)
+                }
+                None => None,
+            };
+            if m.normal_texture().is_some() || m.occlusion_texture().is_some() || m.emissive_texture().is_some() || pbr.metallic_roughness_texture().is_some() {
+                warnings.push(format!("material {:?}: normal, occlusion, emissive and metal-roughness textures ignored", m.name().unwrap_or("")));
+            }
+            let e = m.emissive_factor(); let es = m.emissive_strength().unwrap_or(1.0);
+            let (blend, cut) = match m.alpha_mode() {
+                gltf::material::AlphaMode::Opaque => (false, 0.0),
+                gltf::material::AlphaMode::Blend => (true, 0.0),
+                gltf::material::AlphaMode::Mask => (false, m.alpha_cutoff().unwrap_or(0.5)),
+            };
+            let mat = Material { base: pbr.base_color_factor(), emissive: [e[0] * es, e[1] * es, e[2] * es], metal: pbr.metallic_factor(),
+                blend, cut, double: m.double_sided(), unlit: m.unlit(), image: tex, ..Default::default() };
+            prims.push(Prim { verts, idx, mat });
+        }
+        if prims.is_empty() { continue; }
+        let name = format!("{stem}/{}", mesh.name().map(str::to_string).unwrap_or_else(|| mesh.index().to_string()));
+        parts.push(Part { name, prims, instances, icol: None, lods: vec![], lod_auto: true });
+    }
+    warnings.dedup();
+    Ok(Model { parts, images, lights, warnings })
+}
+
+/// Area-weighted vertex normals for primitives that have none
+fn smooth_normals(pos: &[[f32; 3]], idx: &[u32]) -> Vec<[f32; 3]> {
+    let mut n = vec![Vec3::ZERO; pos.len()];
+    for t in idx.chunks_exact(3) {
+        let (a, b, c) = (Vec3::from(pos[t[0] as usize]), Vec3::from(pos[t[1] as usize]), Vec3::from(pos[t[2] as usize]));
+        let f = (b - a).cross(c - a);
+        for &i in t { n[i as usize] += f; }
+    }
+    n.into_iter().map(|v| v.try_normalize().unwrap_or(Vec3::Y).into()).collect()
+}
+
+fn base64(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| -> Option<u32> { Some(match c { b'A'..=b'Z' => c - b'A', b'a'..=b'z' => c - b'a' + 26, b'0'..=b'9' => c - b'0' + 52, b'+' | b'-' => 62, b'/' | b'_' => 63, _ => return None } as u32) };
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0);
+    for &c in s.as_bytes() {
+        if c == b'=' { break; }
+        if c.is_ascii_whitespace() { continue; }
+        acc = (acc << 6) | val(c)?; bits += 6;
+        if bits >= 8 { bits -= 8; out.push((acc >> bits) as u8); acc &= (1 << bits) - 1; }
+    }
+    Some(out)
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) { out.push(v); i += 3; continue; }
+        }
+        out.push(b[i]); i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn base64_and_percent() {
+        assert_eq!(base64("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(base64("aGVsbG8hIQ").unwrap(), b"hello!!");
+        assert!(base64("a$b").is_none());
+        assert_eq!(percent_decode("my%20file.bin"), "my file.bin");
+        assert_eq!(percent_decode("100%"), "100%");
+    }
+}

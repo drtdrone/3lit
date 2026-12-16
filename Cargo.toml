@@ -3,7 +3,7 @@ name = "trilit"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "3lit: real-time 3D renderer on wgpu. Scenes in, frames out; no file loading, physics or input."
+description = "3lit: real-time 3D renderer on wgpu. Scenes in, frames out; optional glTF loading, no physics or input."
 readme = "README.md"
 keywords = ["renderer", "wgpu", "3d", "graphics", "gamedev"]
 categories = ["rendering", "graphics"]
@@ -18,3 +18,13 @@ bytemuck = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 half = "2"
 meshopt = "0.7.0"
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "KHR_lights_punctual", "KHR_materials_unlit", "KHR_materials_emissive_strength", "KHR_texture_transform"], optional = true }
+
+[features]
+default = ["gltf"]
+# glTF 2.0 loading (trilit::gltf)
+gltf = ["dep:gltf"]
+
+[[example]]
+name = "gltf_view"
+required-features = ["gltf"]

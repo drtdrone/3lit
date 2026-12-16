@@ -2,8 +2,8 @@
 
 A real-time 3D renderer for Rust, built on [wgpu](https://wgpu.rs).
 You hand it scene data (parts, materials, images) and it draws frames to a window
-or to an off-screen image. It does not load files and knows nothing about physics,
-input, sound or UI: those stay in your application.
+or to an off-screen image. Apart from an optional glTF loader it does not read files,
+and it knows nothing about physics, input, sound or UI: those stay in your application.
 
 The crate is called `trilit` because crate names cannot start with a digit.
 
@@ -80,6 +80,7 @@ All scenes are built in code; no asset files are needed.
 | `glass_heat` | Extension shader reading the scene copy: glass refraction and heat haze |
 | `shader_ext` | A custom striped material and ground grid via a shader extension |
 | `lights` | Coloured point lights and a sweeping flashlight with shadows at dusk (`set_lights`) |
+| `gltf_view` | Opens a `.glb` / `.gltf` file (or the bundled demo) and orbits it, with its lights (`trilit::gltf`) |
 | `overlay_ui` | 2D overlay with a live frame-time graph |
 
 ![examples](docs/examples.jpg)
@@ -97,14 +98,33 @@ All scenes are built in code; no asset files are needed.
 | `axes` | ENU and Y-up conversion: `Y_UP_TO_ENU`, `ENU_TO_Y_UP`, `y_up_to_enu`, `y_up_world`, `y_up_transform` |
 | `Error` | Error enum returned by renderer creation and `frame` |
 | `merge`, `lod` | Static batching and level-of-detail building, run before `set_scene` |
+| `gltf` | glTF 2.0 loading (feature `gltf`, on by default): `load`, `load_with`, `from_slice`, `Model::add_to` |
 
 Mode 0 is the general material that any ordinary model uses: base colour or
 texture, metalness, emission, alpha cut or blend, double-sided, unlit. Modes 1
 to 5 are built-in special cases you only use on purpose (tree leaves, tree
 bark, height-map terrain, impostor, water). Extensions use mode 6 and above.
 
-There is no model file loader in the crate. You fill `Scene` from your own
-loader; `axes` covers the axis change.
+## Loading glTF
+
+The `gltf` feature (on by default) reads `.glb` and `.gltf` files into parts, images and lights:
+
+```rust
+let model = trilit::gltf::load("model.glb")?;
+for w in &model.warnings { eprintln!("{w}"); }   // features in the file that were skipped
+let lights = model.lights_at(place);
+model.add_to(&mut scene, place);                 // place: glam::Mat4
+renderer.set_lights(&lights);
+```
+
+Each mesh becomes one part and every node using it one instance, already turned
+from Y-up to Z-up. Read: base colour factor and texture, vertex colours, metalness,
+emission, alpha blend and cut, double-sided, unlit, point and spot lights
+(`KHR_lights_punctual`), quantized attributes (`KHR_mesh_quantization`) and
+texture transforms on the base colour texture. Not read yet: normal, occlusion,
+metal-roughness and emissive textures, roughness, skins, morph targets, animation,
+Draco and meshopt compression. Turn the feature off (`default-features = false`) to
+fill `Scene` from your own loader; `axes` covers the axis change.
 
 ## Design rules
 
@@ -127,7 +147,7 @@ These keep tile-based GPUs (Apple) fast and cost nothing on desktop GPUs:
   and every pixel loops over all of them (no clustered culling yet), so keep the count small.
 - Indoor scenes still take their main light from pre-baked lighting (`Scene::bake`).
 - Water has no large ocean waves or shore foam yet.
-- No model file loader (glTF and others): you convert into `Scene` yourself.
+- The glTF loader reads the general material only (no normal maps, no roughness) and no animation.
 
 ## Screenshots
 

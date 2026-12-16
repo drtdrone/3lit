@@ -33,16 +33,18 @@ pub trait Demo {
     fn draw(&mut self, r: &mut Renderer, view: &View, shot: Option<&std::path::Path>) -> Result<(), trilit::Error> { r.frame(Some(view), None, shot) }
 }
 
-pub struct Args { pub shot: Option<PathBuf>, pub frames: u32, pub size: (u32, u32) }
+/// `file` = first argument that is not an option (for examples that open a file)
+pub struct Args { pub shot: Option<PathBuf>, pub frames: u32, pub size: (u32, u32), pub file: Option<PathBuf> }
 
 pub fn args() -> Args {
-    let mut a = Args { shot: None, frames: 120, size: (1280, 720) };
+    let mut a = Args { shot: None, frames: 120, size: (1280, 720), file: None };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         match k.as_str() {
             "--shot" => a.shot = it.next().map(PathBuf::from),
             "--frames" => a.frames = it.next().and_then(|v| v.parse().ok()).unwrap_or(a.frames),
             "--size" => if let Some((w, h)) = it.next().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))) { a.size = (w, h) },
+            other if !other.starts_with("--") && a.file.is_none() => a.file = Some(PathBuf::from(other)),
             other => eprintln!("unknown argument: {other}"),
         }
     }
