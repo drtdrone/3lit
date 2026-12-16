@@ -2,7 +2,7 @@
 name = "trilit"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 description = "3lit: real-time 3D renderer on wgpu. Scenes in, frames out; optional glTF loading, no physics or input."
 readme = "README.md"
 keywords = ["renderer", "wgpu", "3d", "graphics", "gamedev"]
