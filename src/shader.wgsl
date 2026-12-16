@@ -97,7 +97,9 @@ struct VOutI {
   @location(2) uv: vec2<f32>,
   @location(3) lp: vec3<f32>,
   @location(4) ln: vec3<f32>,
-  @location(5) vo: vec3<f32>,
+  // Per-object image offset packed into one flat word (x, y 15 bits each, flip bit 30): keeps the indoor vertex output small (HSR-bound warehouse scenes)
+  @location(5) @interpolate(flat) vo: u32,
+  @location(6) col: vec4<f32>,  // vertex color x instance color (alpha = instance fade for standard materials), as in VOut
 };
 
 // Fixed material kind (pipeline constant): per-material pipelines bake in MODE and GROUND so the shader compiler
@@ -159,7 +161,9 @@ fn vs_in(v: VIn) -> VOutI {
   o.uv = v.uv;
   o.lp = vec3<f32>(v.pos.x, v.pos.z, -v.pos.y);
   o.ln = vec3<f32>(v.nrm.x, v.nrm.z, -v.nrm.y);
-  o.vo = vary(v.m3);
+  let vo = vary(v.m3);
+  o.vo = u32(vo.x * 32767.0) | (u32(vo.y * 32767.0) << 15u) | (select(0u, 1u, vo.z > 0.5) << 30u);
+  o.col = v.col * vec4<f32>(v.icol.rgb, select(1.0, v.icol.a, mmode() < 0.5));
   return o;
 }
 
@@ -449,23 +453,28 @@ fn fs_in(i: VOutI, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> { 
 fn fs_in_cut(i: VOutI, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
   dither(i.clip.xy);
   let c = shade_in(i, ff);
-  if (c.a < mat.flags.w) { discard; }
+  if (c.a / fade_i(i) < mat.flags.w || faded_i(i)) { discard; }
   return c;
 }
 @fragment
 fn fs_in_a2c(i: VOutI, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
   dither(i.clip.xy);
   let c = shade_in(i, ff);
-  return vec4<f32>(c.rgb, a2c(c.a));
+  return vec4<f32>(c.rgb, a2c(c.a / fade_i(i)) * fade_i(i));
 }
 
 fn shade_in(i: VOutI, ff: bool) -> vec4<f32> {
   var n = normalize(i.nrm);
   if (!ff) { n = -n; }
-  let base = surface(mat.base, i.uv, i.lp, i.ln, i.vo);
+  let vo = vec3<f32>(f32(i.vo & 32767u) / 32767.0, f32((i.vo >> 15u) & 32767u) / 32767.0, f32((i.vo >> 30u) & 1u));
+  let base = surface(mat.base * i.col, i.uv, i.lp, i.ln, vo);
+  if (mat.photo.z > 0.5) { return base; }
   let irr = indoor_irr(i.wpos, n);
-  return vec4<f32>(base.rgb * (1.0 - mat.emissive.w) * (irr * fr.lamp.rgb + dyn_lights(n, i.wpos)) * 0.31830988618 + mat.emissive.rgb, base.a);
+  return vec4<f32>(base.rgb * (1.0 - mat.emissive.w) * (irr * fr.lamp.rgb + dyn_lights_r(n, i.wpos, !mflag(0u))) * 0.31830988618 + mat.emissive.rgb, base.a);
 }
+// Indoor counterparts of fade / faded (instance fade of standard materials)
+fn fade_i(i: VOutI) -> f32 { if (mmode() < 0.5) { return max(i.col.a, 1e-4); } return 1.0; }
+fn faded_i(i: VOutI) -> bool { return mmode() < 0.5 && i.col.a < 1.0 && swap_noise(i.clip.xy) >= i.col.a; }
 
 /// Material color x texture. Texture coordinates: UV for UV textures; for image surfaces, three-direction projection in part coordinates (top and bottom faces = (x, −z), vertical faces = (horizontal, height))
 fn surface(b: vec4<f32>, uv0: vec2<f32>, lp: vec3<f32>, ln: vec3<f32>, vo: vec3<f32>) -> vec4<f32> {

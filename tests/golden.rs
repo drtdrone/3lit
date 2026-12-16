@@ -238,7 +238,8 @@ fn group_dither_complements() {
     // Indoor and outdoor pipelines; outdoor alpha-cut materials go through the depth pre-pass pair
     for (kind, add, cut, outdoor) in [("opaque", false, 0.0, false), ("additive", true, 0.0, false), ("cut", false, 0.5, false), ("opaque-out", false, 0.0, true), ("cut-out", false, 0.5, true)] {
         let mut sc = Scene::default();
-        if outdoor { sc.env = Some(Env::default()); }
+        // Scene::default is outdoor; indoor = no Env (baked lighting optional)
+        sc.env = outdoor.then(Env::default);
         // Black floor under the slabs so additive colours land on black
         sc.parts.push(Part::new("floor", cv.clone(), ci.clone(), Material { base: [0.0, 0.0, 0.0, 1.0], unlit: true, ..Default::default() }, vec![Mat4::from_scale_rotation_translation(Vec3::new(60.0, 60.0, 0.2), Quat::IDENTITY, Vec3::new(0.0, 0.0, -1.0))]));
         let mut r = Renderer::new_headless((W, H), &Options::default()).expect("renderer");
@@ -312,7 +313,8 @@ fn display_space_blending() {
     // grab = scene copy on (the scene pass splits for refraction before the display pass)
     for (outdoor, msaa, grab) in [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (true, false, true)] {
         let mut sc = Scene::default();
-        if outdoor { sc.env = Some(Env::default()); }
+        // Scene::default is outdoor; indoor = no Env (baked lighting optional)
+        sc.env = outdoor.then(Env::default);
         sc.parts.push(Part::new("floor", cv.clone(), ci.clone(), Material { base: [0.0, 0.0, 0.0, 1.0], unlit: true, ..Default::default() }, vec![Mat4::from_scale_rotation_translation(Vec3::new(60.0, 60.0, 0.2), Quat::IDENTITY, Vec3::new(0.0, 0.0, -1.0))]));
         let film = |display: bool, add: bool, a: f32| Material { base: [1.0, 1.0, 1.0, a], unlit: true, blend: !add, add, display, ..Default::default() };
         // One face only (a box would blend its top and bottom faces twice)
@@ -401,6 +403,51 @@ fn billboard_shadow_faces_light() {
     let (face, plain) = (ground_at(Billboard::Face), ground_at(Billboard::Off));
     eprintln!("ground beside the card centre: face card {face:.0}, plain card {plain:.0}");
     assert!(face < 0.7 * plain, "the Face card shades the ground as a square: face {face:.0}, plain {plain:.0}");
+}
+
+/// The indoor path honours vertex colour x instance colour, instance alpha and unlit like the outdoor path:
+/// tinted opaque, alpha-faded blended, tinted additive and alpha-faded cut instances (all unlit) read the same in both
+#[test]
+fn indoor_matches_outdoor_unlit() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let qv: Vec<Vertex> = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].iter().map(|&(x, y)| Vertex { pos: [x, y, 0.0], nrm: [0.0, 0.0, 1.0], uv: [x + 0.5, y + 0.5], col: [1.0; 4], ext: [0.0; 4] }).collect();
+    let qi = vec![0u32, 1, 2, 0, 2, 3];
+    let (cv, ci) = cube();
+    let v = view(Vec3::new(0.0, -0.01, 8.0), Vec3::ZERO);
+    let xs = [-4.5f32, -1.5, 1.5, 4.5];
+    let shot = |outdoor: bool| {
+        let mut sc = Scene::default();
+        // Scene::default is outdoor; indoor = no Env (baked lighting optional)
+        sc.env = outdoor.then(Env::default);
+        sc.parts.push(Part::new("floor", cv.clone(), ci.clone(), Material { base: [0.0, 0.0, 0.0, 1.0], unlit: true, ..Default::default() }, vec![Mat4::from_scale_rotation_translation(Vec3::new(60.0, 60.0, 0.2), Quat::IDENTITY, Vec3::new(0.0, 0.0, -1.0))]));
+        let at = |k: usize| vec![Mat4::from_scale_rotation_translation(Vec3::new(2.4, 2.4, 1.0), Quat::IDENTITY, Vec3::new(xs[k], 0.0, 0.0))];
+        let white = Material { base: [1.0; 4], unlit: true, ..Default::default() };
+        let mut p = Part::new("tint", qv.clone(), qi.clone(), white.clone(), at(0)); p.icol = Some(vec![[1.0, 0.25, 0.1]]); sc.parts.push(p);
+        sc.parts.push(Part::new("fade", qv.clone(), qi.clone(), Material { blend: true, ..white.clone() }, at(1)));
+        let mut p = Part::new("glow", qv.clone(), qi.clone(), Material { base: [1.0, 1.0, 1.0, 0.5], add: true, ..white.clone() }, at(2)); p.icol = Some(vec![[0.2, 0.4, 1.0]]); sc.parts.push(p);
+        sc.parts.push(Part::new("cut", qv.clone(), qi.clone(), Material { cut: 0.5, ..white.clone() }, at(3)));
+        let mut r = Renderer::new_headless((W, H), &Options::default()).expect("renderer");
+        r.set_scene(&sc);
+        for n in ["fade", "cut"] { let id = r.part(n).expect("part"); r.update_instance_alpha(id, 0, &[0.5]); }
+        let out = std::env::temp_dir().join("trilit_indoor_unlit.png");
+        for k in 0..3 { r.frame(Some(&v), None, (k == 2).then_some(out.as_path())).expect("frame"); }
+        let img = image::open(&out).expect("shot").to_rgba8();
+        // Mean colour over a 9x9 block at each quad centre (the cut quad dithers, so its mean is about half)
+        xs.map(|x| {
+            let c = v.view_proj * glam::Vec4::new(x, 0.0, 0.0, 1.0);
+            let (sx, sy) = (((c.x / c.w) * 0.5 + 0.5) * W as f32, (0.5 - (c.y / c.w) * 0.5) * H as f32);
+            let mut m = [0.0f32; 3];
+            for dy in -4..=4 { for dx in -4..=4 { let p = img.get_pixel((sx as i32 + dx) as u32, (sy as i32 + dy) as u32); for k in 0..3 { m[k] += p[k] as f32 / 81.0; } } }
+            m
+        })
+    };
+    let (out, ind) = (shot(true), shot(false));
+    eprintln!("outdoor {out:?}\nindoor  {ind:?}");
+    for k in 0..4 { for c in 0..3 { assert!((out[k][c] - ind[k][c]).abs() < 4.0, "quad {k} channel {c}: outdoor {:.0}, indoor {:.0}", out[k][c], ind[k][c]); } }
+    assert!(ind[0][0] > 240.0 && ind[0][1] < 150.0, "tint reaches indoors: {:?}", ind[0]);
+    assert!((ind[1][0] - 188.0).abs() < 6.0, "instance alpha 0.5 halves the blended quad: {:?}", ind[1]);
+    assert!(ind[2][2] > ind[2][0] + 60.0, "additive glow keeps its tint: {:?}", ind[2]);
+    assert!((ind[3][0] - 128.0).abs() < 40.0, "cut quad dithers to about half: {:?}", ind[3]);
 }
 
 /// Material::no_receive: a slab overhead shades two ground tiles; the normal tile darkens, the no_receive tile stays as lit as open ground
