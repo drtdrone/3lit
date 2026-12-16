@@ -72,9 +72,9 @@ fn lights() -> (Scene, View, Vec<Light>) {
     sc.env = Some(Env { sun_dir: d.into(), sun: [0.05, 0.04, 0.03], hemi_sky: [0.03, 0.04, 0.08], hemi_ground: [0.01; 3], shadow: false,
         zenith: [0.01, 0.015, 0.04], horizon: [0.08, 0.06, 0.08], sun_disc: [0.3; 3], ..Env::default() });
     let ls = vec![
-        Light { pos: [-2.0, 2.0, 1.0], color: [1.0, 0.5, 0.2], intensity: 10.0, range: 10.0, spot: None },
-        Light { pos: [2.0, 6.0, 1.0], color: [0.3, 0.6, 1.0], intensity: 10.0, range: 10.0, spot: None },
-        Light { pos: [0.0, -6.0, 1.7], color: [1.0, 0.95, 0.85], intensity: 200.0, range: 30.0, spot: Some(Spot { dir: [0.3, 1.0, -0.3], inner: 0.12, outer: 0.3 }) },
+        Light { pos: [-2.0, 2.0, 1.0], color: [1.0, 0.5, 0.2], intensity: 10.0, range: 10.0, spot: None, shadow: false },
+        Light { pos: [2.0, 6.0, 1.0], color: [0.3, 0.6, 1.0], intensity: 10.0, range: 10.0, spot: None, shadow: false },
+        Light { pos: [0.0, -6.0, 1.7], color: [1.0, 0.95, 0.85], intensity: 200.0, range: 30.0, spot: Some(Spot { dir: [0.0, 1.0, -0.2], inner: 0.12, outer: 0.3 }), shadow: true },
     ];
     (sc, view(Vec3::new(-6.0, -12.0, 7.0), Vec3::new(0.0, 3.0, 0.5)), ls)
 }

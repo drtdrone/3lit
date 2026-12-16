@@ -9,7 +9,7 @@
 //! ```
 //!
 //! - Material modes 0-5 belong to the renderer (default, tree leaves, tree bark, heightmap terrain, tree impostor, water). Extensions use 6 and up and branch with `mmode()`.
-//! - Available: material values `mat.ext[0..22]` (`Material::ext`), vertex values `v.ext` (`Vertex::ext`), frame values and the sun/fog functions (`fr`, `sunlit`, `fog_mix`; `sunlit` includes the dynamic lights, `dyn_lights(n, p)` gives them alone).
+//! - Available: material values `mat.ext[0..22]` (`Material::ext`), vertex values `v.ext` (`Vertex::ext`), frame values and the sun/fog functions (`fr`, `sunlit`, `fog_mix`; `sunlit` includes the dynamic lights, `dyn_lights(n, p)` gives them alone). Frame binding 20 is reserved (spot shadow camera).
 //! - Declare extension resources as `@group(0) @binding(EXT_BINDING0 + k)` (11, 12, ...) and list them in the same order in `ShaderExt::bindings`. They are visible only in the fragment shader. Per-scene values come from `Scene::ext` (zero-filled if absent).
 //! - Do not use `discard` in opaque materials (return false from ext_surface and draw as a blended material).
 

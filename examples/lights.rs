@@ -49,13 +49,13 @@ impl Demo for Lights {
             let a = t * 0.4 + k as f32 * std::f32::consts::TAU / LAMPS as f32;
             let rad = 6.0 + 3.0 * (t * 0.3 + k as f32).sin();
             let p = Vec3::new(a.cos() * rad, a.sin() * rad, 1.2 + 0.6 * (t + k as f32).sin());
-            self.lights.push(Light { pos: p.into(), color: *c, intensity: 12.0, range: 14.0, spot: None });
+            self.lights.push(Light { pos: p.into(), color: *c, intensity: 12.0, range: 14.0, spot: None, shadow: false });
             self.mats.push(Mat4::from_scale_rotation_translation(Vec3::splat(0.25), Quat::IDENTITY, p));
         }
         // Flashlight held at head height on the near side, sweeping left and right.
         let sweep = (t * 0.5).sin() * 0.7;
         let dir = Vec3::new(sweep.sin(), sweep.cos(), -0.25);
-        self.lights.push(Light { pos: [0.0, -14.0, 1.7], color: [1.0, 0.95, 0.85], intensity: 400.0, range: 45.0, spot: Some(Spot { dir: dir.into(), inner: 0.12, outer: 0.28 }) });
+        self.lights.push(Light { pos: [0.0, -14.0, 1.7], color: [1.0, 0.95, 0.85], intensity: 400.0, range: 45.0, spot: Some(Spot { dir: dir.into(), inner: 0.12, outer: 0.28 }), shadow: true });
         r.set_lights(&self.lights);
         if let Some(id) = self.marks { r.update_instances(id, 0, &self.mats); }
         camera(r, Vec3::new(-9.0, -22.0, 9.0), Vec3::new(1.0, 2.0, 0.5), 55.0)

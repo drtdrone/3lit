@@ -79,7 +79,7 @@ All scenes are built in code; no asset files are needed.
 | `water_grass` | A lake and a river, with grass near the camera (`set_grass`) |
 | `glass_heat` | Extension shader reading the scene copy: glass refraction and heat haze |
 | `shader_ext` | A custom striped material and ground grid via a shader extension |
-| `lights` | Coloured point lights and a sweeping flashlight at dusk (`set_lights`) |
+| `lights` | Coloured point lights and a sweeping flashlight with shadows at dusk (`set_lights`) |
 | `overlay_ui` | 2D overlay with a live frame-time graph |
 
 ![examples](docs/examples.jpg)
@@ -122,7 +122,8 @@ These keep tile-based GPUs (Apple) fast and cost nothing on desktop GPUs:
 
 3lit is young and its API will change. Known gaps:
 
-- Dynamic point and spot lights (up to 128 drawn per frame) cast no shadows yet, water ignores them,
+- Dynamic point and spot lights (up to 128 drawn per frame): up to 4 spot lights cast shadows
+  (`Light::shadow`), point lights do not, water ignores them, there is no indirect light from them,
   and every pixel loops over all of them (no clustered culling yet), so keep the count small.
 - Indoor scenes still take their main light from pre-baked lighting (`Scene::bake`).
 - Water has no large ocean waves or shore foam yet.

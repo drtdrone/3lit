@@ -25,8 +25,14 @@ pub(crate) struct FrameU {
     zenith: [f32; 4], horizon: [f32; 4], sun_disc: [f32; 4], cloud: [f32; 4], macro_lo: [f32; 4], macro_hi: [f32; 4],
     shadow_vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4], shadow_px: [f32; 4], water: [f32; 4], water2: [f32; 4],
     shadow_vp2: [[f32; 4]; 4], shadow_px2: [f32; 4],
-    lights: [[[f32; 4]; 3]; MAX_LIGHTS], nlight: [f32; 4],
+    lights: [[[f32; 4]; 4]; MAX_LIGHTS], nlight: [f32; 4],
+    /// Spot shadow cameras, and the shadow atlas layout: (sun cell width / W, sun cell height / H, spot tile / W, spot tile / H), (spot row top / H, 1 / tile, 0, 0)
+    spot_vp: [[[f32; 4]; 4]; SPOT_SHADOWS], atlas: [f32; 4], atlas2: [f32; 4],
 }
+/// Shadowed spot lights per frame (tiles in the second row of the shadow atlas)
+pub const SPOT_SHADOWS: usize = 4;
+/// Culling views: main, sun near, sun far, then one per spot shadow
+pub(crate) const VIEWS: usize = 3 + SPOT_SHADOWS;
 /// Dynamic lights drawn per frame (the nearest and brightest when more are set). Every pixel loops over all drawn lights, so cost grows with the count
 pub const MAX_LIGHTS: usize = 128;
 /// Per-scene (shader) extension resources
@@ -74,7 +80,7 @@ pub(crate) struct PartGpu {
     /// Has pieces drawn on screen (shadow-only parts are not counted as drawn)
     pub(crate) show: bool,
     /// This frame, per LOD level (main view, shadow, far shadow): (start in vis buffer, count, original buffer as is)
-    pub(crate) vis: Vec<[(u32, u32, bool); 3]>,
+    pub(crate) vis: Vec<[(u32, u32, bool); VIEWS]>,
 }
 
 /// Parts that get LOD meshes: high triangle count per part and high in total across the scene (e.g. many repeated loads, barrels, boxes).
@@ -103,6 +109,8 @@ pub(crate) struct SceneGpu {
     /// Blended/additive draw order (re-sorted far-to-near every frame)
     pub(crate) blend_order: Vec<usize>,
     pub(crate) outdoor: bool,
+    /// Shadow atlas (sun cascades in the top row, spot tiles below) and spot tile size, spot shadows this frame
+    pub(crate) atlas: wgpu::TextureView, pub(crate) spot_t: u32, pub(crate) spot_y: u32, pub(crate) spots: u32,
     pub(crate) shadow: Option<(wgpu::TextureView, u32, f32, f32, f32)>, // (depth, size of one cascade, half-width, far, far cascade half-width (0 = none))
     /// Scene values for the far shadow cascade pass (copy with only shadow_vp switched to the far cascade)
     pub(crate) frame_buf2: wgpu::Buffer,
@@ -150,6 +158,8 @@ pub struct Renderer {
     diag: Diag,
     /// Dynamic lights from set_lights and the per-frame selection scratch (no allocation in frame)
     lights: Vec<crate::scene::Light>, light_pick: Vec<(f32, u32)>,
+    /// Spot shadow pass: pipeline, per-tile camera buffer (256-byte slots, dynamic offset) and its bind group; spot_req = some light asks for shadows
+    spot_pipe: wgpu::RenderPipeline, spot_buf: wgpu::Buffer, spot_bg: wgpu::BindGroup, spot_req: bool,
     /// Alpha-cut material depth pre-pass
     cut_pre: bool,
     px_cull: bool,
@@ -529,6 +539,21 @@ impl Renderer {
             multisample: Default::default(), multiview_mask: None, cache: None,
         });
         if let Some(p) = progress { p.step(); }
+        // Spot shadows: same shading-free depth pass, camera from a small uniform with a dynamic offset per tile (frame binding 20, reserved)
+        let spot_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("spot-shadow"), entries: &[wgpu::BindGroupLayoutEntry { binding: 20, visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(64) }, count: None }] });
+        let spot_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&spot_bgl), Some(&mat_bgl)], immediate_size: 0 });
+        let spot_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("spot-shadow"), layout: Some(&spot_layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_spot_shadow"), compilation_options: Default::default(), buffers: &vbl },
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_shadow"), compilation_options: Default::default(), targets: &[] }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::LessEqual), stencil: Default::default(), bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 } }),
+            multisample: Default::default(), multiview_mask: None, cache: None,
+        });
+        let spot_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("spot-shadow"), size: 256 * SPOT_SHADOWS as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let spot_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &spot_bgl, entries: &[wgpu::BindGroupEntry { binding: 20,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &spot_buf, offset: 0, size: wgpu::BufferSize::new(64) }) }] });
         let kit = PipeKit { shader, layout, format, msaa, a2c: opt.diag.alpha_to_coverage };
         let none: [(&str, f64); 0] = [];
         // Build the 14 base pipelines concurrently: DX12 FXC takes 4~5 s each, so building them in sequence takes over 1 minute to first frame (measured on Windows)
@@ -556,7 +581,7 @@ impl Renderer {
         let grab = opt.tune.scene_copy;
         let tg = make_targets(&device, format, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white: { let t = device.create_texture_with_data(&queue, &wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some("white"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }, wgpu::util::TextureDataOrder::LayerMajor, &[255, 255, 255, 255]); t.create_view(&Default::default()) }, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), sky_pipe, shadow_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), light_pick: Vec::new(), auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, scale, dpr, rsize })
     }
 
     /// Upload an sRGB texture; mipmaps are generated on the GPU (mipmaps, anisotropy 8). Does not copy rgba
@@ -641,9 +666,15 @@ impl Renderer {
         let sh_size = scene.env.as_ref().filter(|e| e.shadow).map(|e| e.shadow_size.min(self.quality.shadow)).unwrap_or(1);
         // Cascade count: with a far cascade, two maps are placed side by side
         let sh_n = if scene.env.as_ref().is_some_and(|e| e.shadow && e.shadow_half2 > 0.0) && self.tune.shadows { 2 } else { 1 };
-        let sh_tex = self.device.create_texture(&wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some("shadow"), size: wgpu::Extent3d { width: sh_size * sh_n, height: sh_size, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: d2, format: DEPTH,
+        // Shadow atlas: sun cascades side by side in the top row, spot shadow tiles in a row below (tile 512 at quality low, else 1024)
+        let spot_t: u32 = if self.tune.shadows { if self.quality.name == "low" { 512 } else { 1024 } } else { 1 };
+        let (aw, ah) = ((sh_size * sh_n).max(spot_t * SPOT_SHADOWS as u32), sh_size + spot_t);
+        fu.atlas = [sh_size as f32 / aw as f32, sh_size as f32 / ah as f32, spot_t as f32 / aw as f32, spot_t as f32 / ah as f32];
+        fu.atlas2 = [sh_size as f32 / ah as f32, 1.0 / spot_t as f32, 0.0, 0.0];
+        let sh_tex = self.device.create_texture(&wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some("shadow"), size: wgpu::Extent3d { width: aw, height: ah, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: d2, format: DEPTH,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] });
         let sh_view = sh_tex.create_view(&Default::default());
+        let atlas = sh_tex.create_view(&Default::default());
         let mut shadow = None;
         if let Some(e) = &scene.env {
             light_u(&mut fu, e, e.shadow);
@@ -722,9 +753,10 @@ impl Renderer {
                 if g.lod_err.len() > 1 { println!("lod {}: triangles {:?}, error mm {:?}", p.name, g.lod_tris, g.lod_err.iter().map(|e| (e * 1000.0 * 10.0).round() / 10.0).collect::<Vec<_>>()); }
             }
         }
-        let vis_buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("vis"), size: (total.max(1) * 3 * 80) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let scratch = Vec::with_capacity(total * 3);
-        self.scene = Some(SceneGpu { frame_u: fu, frame_buf, frame_bg, shadow_bg, frame_buf2, shadow_bg2, parts, vis_buf, scratch, draws, blend_order, outdoor: scene.env.is_some(), shadow, bundles: None });
+        let views = if self.spot_req { VIEWS } else { 3 };
+        let vis_buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("vis"), size: (total.max(1) * views * 80) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let scratch = Vec::with_capacity(total * views);
+        self.scene = Some(SceneGpu { frame_u: fu, frame_buf, frame_bg, shadow_bg, frame_buf2, shadow_bg2, parts, vis_buf, scratch, draws, blend_order, outdoor: scene.env.is_some(), atlas, spot_t, spot_y: sh_size, spots: 0, shadow, bundles: None });
         t0.elapsed().as_secs_f64() * 1e3
     }
 
@@ -796,7 +828,7 @@ impl Renderer {
         let nlev = lod_err.len();
         let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(&part.name), contents: bytemuck::cast_slice(&data), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST });
         let n = data.len() as u32;
-        let pg = PartGpu { moving: false, gen: self.next_gen(), name: part.name.clone(), lsph: [c.x, c.y, c.z, r], buf, data, sph, scl, base: part.instances.clone(), lod_err, lod_tris, lv: vec![0; n as usize], keys: Vec::with_capacity(n as usize), blend: false, far: 0.0, show: false, vis: vec![[(0, n, true); 3]; nlev] };
+        let pg = PartGpu { moving: false, gen: self.next_gen(), name: part.name.clone(), lsph: [c.x, c.y, c.z, r], buf, data, sph, scl, base: part.instances.clone(), lod_err, lod_tris, lv: vec![0; n as usize], keys: Vec::with_capacity(n as usize), blend: false, far: 0.0, show: false, vis: vec![[(0, n, true); VIEWS]; nlev] };
         let mut draws = Vec::new();
         for p in &part.prims {
             let pk = part.prims.iter().position(|q| std::ptr::eq(q, p)).unwrap();
@@ -856,10 +888,7 @@ impl Renderer {
         }
         Self::reorder(sc);
         let total: usize = sc.parts.iter().map(|p| p.data.len()).sum();
-        if (total * 3 * 80) as u64 > sc.vis_buf.size() {
-            sc.vis_buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("vis"), size: (total * 3 * 80) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        }
-        if sc.scratch.capacity() < total * 3 { sc.scratch.reserve(total * 3 - sc.scratch.len()); }
+        grow_vis(&self.device, sc, total * if self.spot_req { VIEWS } else { 3 });
         ids
     }
     /// Remove a part: drop its draws and free the slot (generation 0). Stale handles change nothing
@@ -873,7 +902,7 @@ impl Renderer {
         sc.draws.retain(|d| d.inst != i);
         let p = &mut sc.parts[i];
         p.gen = 0; p.data.clear(); p.sph.clear(); p.scl.clear(); p.base.clear(); p.lv.clear(); p.keys.clear(); p.show = false; p.blend = false;
-        for v in &mut p.vis { *v = [(0, 0, false); 3]; }
+        for v in &mut p.vis { *v = [(0, 0, false); VIEWS]; }
         true
     }
     /// Re-sync the draw order (opaque → double-sided → decal → blended film → additive, grouped by pipeline) and parts' transparency/visibility flags
@@ -939,10 +968,7 @@ impl Renderer {
         p.moving = true;
         sc.bundles = None;
         let total: usize = sc.parts.iter().map(|p| p.data.len()).sum();
-        if (total * 3 * 80) as u64 > sc.vis_buf.size() {
-            sc.vis_buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("vis"), size: (total * 3 * 80) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        }
-        if sc.scratch.capacity() < total * 3 { sc.scratch.reserve(total * 3 - sc.scratch.len()); }
+        grow_vis(&self.device, sc, total * if self.spot_req { VIEWS } else { 3 });
     }
     /// Acquire the next frame's surface ahead (waits for the display to free one). Read input after acquiring. Surface acquire time is added to prof\[0\]
     pub fn acquire(&mut self) {
@@ -994,6 +1020,11 @@ impl Renderer {
     pub fn set_lights(&mut self, lights: &[crate::scene::Light]) {
         self.lights.clear(); self.lights.extend_from_slice(lights);
         if self.light_pick.capacity() < lights.len() { self.light_pick.reserve(lights.len() - self.light_pick.len()); }
+        // Shadowed spots need room for their culling views (reserved once, here, not inside a frame)
+        if !self.spot_req && self.tune.shadows && lights.iter().any(|l| l.shadow && l.spot.is_some()) {
+            self.spot_req = true;
+            if let Some(sc) = self.scene.as_mut() { let total: usize = sc.parts.iter().map(|p| p.data.len()).sum(); grow_vis(&self.device, sc, total * VIEWS); }
+        }
     }
     pub fn set_lighting(&mut self, e: &Env) {
         if let Some(sc) = &mut self.scene { let on = sc.frame_u.sun_col[3] > 0.5; light_u(&mut sc.frame_u, e, on); }
@@ -1047,7 +1078,8 @@ impl Renderer {
                 sc.frame_u.inv_vp = (v.view_proj.as_dmat4() * glam::DMat4::from_translation(v.eye.as_dvec3())).inverse().as_mat4().to_cols_array_2d();
                 sc.frame_u.cam = [v.eye.x, v.eye.y, v.eye.z, 1.0];
                 sc.frame_u.cam_fwd = [v.fwd.x, v.fwd.y, v.fwd.z, 0.0];
-                pick_lights(&mut sc.frame_u, &self.lights, &mut self.light_pick, v.eye);
+                sc.spots = pick_lights(&mut sc.frame_u, &self.lights, &mut self.light_pick, v.eye, sc.spot_t, self.tune.shadows && self.spot_req);
+                for k in 0..sc.spots as usize { self.queue.write_buffer(&self.spot_buf, 256 * k as u64, bytemuck::cast_slice(&sc.frame_u.spot_vp[k])); }
                 if let Some((_, size, half, far, half2)) = &sc.shadow {
                     // Shadow box follows the camera, snapped to shadow texels (prevents shimmering)
                     let l = Vec3::from_slice(&sc.frame_u.sun_dir[..3]).normalize();
@@ -1088,11 +1120,15 @@ impl Renderer {
                 let shadow_vp = sc.shadow.as_ref().map(|_| Mat4::from_cols_array_2d(&sc.frame_u.shadow_vp));
                 let shadow_vp2 = sc.shadow.as_ref().filter(|s| s.4 > 0.0).map(|_| Mat4::from_cols_array_2d(&sc.frame_u.shadow_vp2));
                 if let Some(m) = shadow_vp2 { let mut f2 = sc.frame_u; f2.shadow_vp = m.to_cols_array_2d(); self.queue.write_buffer(&sc.frame_buf2, 0, bytemuck::bytes_of(&f2)); }
-                let planes = [crate::cull::visibility::frustum(&v.view_proj, false), shadow_vp.map(|m| crate::cull::visibility::frustum(&m, true)).unwrap_or_default(), shadow_vp2.map(|m| crate::cull::visibility::frustum(&m, true)).unwrap_or_default()];
+                let mut planes = [[glam::Vec4::ZERO; 6]; VIEWS];
+                planes[0] = crate::cull::visibility::frustum(&v.view_proj, false);
+                if let Some(m) = shadow_vp { planes[1] = crate::cull::visibility::frustum(&m, true); }
+                if let Some(m) = shadow_vp2 { planes[2] = crate::cull::visibility::frustum(&m, true); }
+                for k in 0..sc.spots as usize { planes[3 + k] = crate::cull::visibility::frustum(&Mat4::from_cols_array_2d(&sc.frame_u.spot_vp[k]), true); }
                 // LOD selection, culling, front-to-back sort (cull/visibility.rs)
                 let kpx = self.rsize.1 as f32 / (2.0 * (v.fov_y * 0.5).tan());
                 let cpx = if self.px_cull { self.quality.px_cull } else { 0.0 };
-                let drawn = crate::cull::visibility::select(&mut sc.parts, &mut sc.scratch, &crate::cull::visibility::Params { eye: v.eye, planes, shadow: [shadow_vp.is_some(), shadow_vp2.is_some()], cull: self.cull, kpx, lod_px: self.lod_px, px_cull: cpx });
+                let drawn = crate::cull::visibility::select(&mut sc.parts, &mut sc.scratch, &crate::cull::visibility::Params { eye: v.eye, planes, shadow: [shadow_vp.is_some(), shadow_vp2.is_some()], spots: sc.spots as usize, cull: self.cull, kpx, lod_px: self.lod_px, px_cull: cpx });
                 self.drawn = drawn;
                 if self.diag.part_stats && { static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 120 == 0 } { // Diagnostics: parts with many visible instances
                     let mut v: Vec<(u32, u64, &str)> = sc.parts.iter().filter(|p| p.show).map(|p| { let n: u32 = (0..p.lod_err.len()).map(|l| p.vis[l][0].1).sum(); let t: u64 = (0..p.lod_err.len()).map(|l| p.lod_tris[l] * p.vis[l][0].1 as u64).sum(); (n, t, p.name.as_str()) }).collect();
@@ -1110,7 +1146,7 @@ impl Renderer {
                 }
                 // Pass order is PASSES (render graph): each pass has a name and GPU time slot. For a new pass, add a name to Pass and a branch here
                 for pass in PASSES { match pass {
-                    Pass::Shadow => { if let Some((sv, size, _, _, h2)) = &sc.shadow { crate::passes::shadow::record(&mut enc, sc, sv, *size, *h2 > 0.0, &self.shadow_pipe, tw(Pass::Shadow)); } }
+                    Pass::Shadow => { let sun = sc.shadow.as_ref().map(|(_, size, _, _, h2)| (*size, *h2 > 0.0)); if sun.is_some() || sc.spots > 0 { crate::passes::shadow::record(&mut enc, sc, sun, &self.shadow_pipe, (&self.spot_pipe, &self.spot_bg), tw(Pass::Shadow)); } }
                     Pass::GrassBake => {
                         if let Some(g) = &mut self.grass { g.prepare(&self.queue, v.view_proj, v.eye, self.water[0], [self.water[1], self.water[2]]); let ts = if g.needs_bake() { tw(Pass::GrassBake) } else { None }; g.bake(&self.queue, &mut enc, &sc.frame_bg, ts); }
                     }
@@ -1219,9 +1255,17 @@ impl Renderer {
 }
 
 /// Copy scene light values (Env) into frame values. shadow = shadows on (sun_col.w)
+/// Grow the visible-instance buffer and scratch to hold `n` entries (between frames only)
+fn grow_vis(device: &wgpu::Device, sc: &mut SceneGpu, n: usize) {
+    if (n * 80) as u64 > sc.vis_buf.size() {
+        sc.vis_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("vis"), size: (n * 80) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    }
+    if sc.scratch.capacity() < n { sc.scratch.reserve(n - sc.scratch.len()); }
+}
+
 /// Fill the frame's light slots. With more lights than slots, keep those giving the most light at the camera
 /// (intensity / distance², lights whose range does not reach the camera's surroundings count less)
-fn pick_lights(fu: &mut FrameU, lights: &[crate::scene::Light], pick: &mut Vec<(f32, u32)>, eye: Vec3) {
+fn pick_lights(fu: &mut FrameU, lights: &[crate::scene::Light], pick: &mut Vec<(f32, u32)>, eye: Vec3, spot_t: u32, shadows: bool) -> u32 {
     pick.clear();
     for (k, l) in lights.iter().enumerate() {
         if l.range <= 0.0 || l.intensity <= 0.0 { continue; }
@@ -1231,6 +1275,9 @@ fn pick_lights(fu: &mut FrameU, lights: &[crate::scene::Light], pick: &mut Vec<(
         pick.push((lum * reach * reach / (1.0 + d * d), k as u32));
     }
     if pick.len() > MAX_LIGHTS { pick.select_nth_unstable_by(MAX_LIGHTS - 1, |a, b| b.0.total_cmp(&a.0)); pick.truncate(MAX_LIGHTS); }
+    // Brightest first, so shadow tiles go to the lights that matter most
+    pick.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    let mut slots = 0u32;
     for (j, &(_, k)) in pick.iter().enumerate() {
         let l = &lights[k as usize];
         let c = [l.color[0] * l.intensity, l.color[1] * l.intensity, l.color[2] * l.intensity];
@@ -1238,9 +1285,20 @@ fn pick_lights(fu: &mut FrameU, lights: &[crate::scene::Light], pick: &mut Vec<(
             Some(s) => { let d = Vec3::from(s.dir).normalize_or(Vec3::NEG_Z); let o = s.outer.clamp(1e-3, 3.1); (d, o.cos(), s.inner.clamp(0.0, o - 1e-3).cos()) }
             None => (Vec3::NEG_Z, -2.0, 1.0),
         };
-        fu.lights[j] = [[l.pos[0], l.pos[1], l.pos[2], l.range], [dir.x, dir.y, dir.z, co], [c[0], c[1], c[2], ci]];
+        let mut sh = [-1.0, 0.0, 0.0, 0.0];
+        if let (true, true, Some(s)) = (shadows && l.shadow && (slots as usize) < SPOT_SHADOWS, spot_t > 1, l.spot) {
+            // Shadow camera: perspective over the cone (clipped to 150°), near 5 cm, far = range. sh = (tile, world size of one texel at 1 m)
+            let fov = (2.0 * s.outer.clamp(1e-3, 3.1) + 0.05).min(2.62);
+            let up = if dir.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z };
+            let vp = Mat4::perspective_rh(fov, 1.0, 0.05, l.range.max(0.1)) * Mat4::look_to_rh(Vec3::from(l.pos), dir, up);
+            fu.spot_vp[slots as usize] = vp.to_cols_array_2d();
+            sh = [slots as f32, 2.0 * (fov * 0.5).tan() / spot_t as f32, 0.0, 0.0];
+            slots += 1;
+        }
+        fu.lights[j] = [[l.pos[0], l.pos[1], l.pos[2], l.range], [dir.x, dir.y, dir.z, co], [c[0], c[1], c[2], ci], sh];
     }
     fu.nlight[0] = pick.len() as f32;
+    slots
 }
 
 fn light_u(fu: &mut FrameU, e: &Env, shadow: bool) {
@@ -1265,7 +1323,7 @@ mod light_tests {
         let mut ls: Vec<Light> = (0..n).map(|k| Light { pos: [k as f32 * 5.0, 0.0, 0.0], ..Default::default() }).collect();
         ls.push(Light { pos: [5000.0, 0.0, 0.0], intensity: 1e9, range: 10000.0, ..Default::default() });
         ls.push(Light { pos: [1.0, 0.0, 0.0], intensity: 0.0, ..Default::default() }); // off: never drawn
-        pick_lights(&mut fu, &ls, &mut pick, Vec3::ZERO);
+        pick_lights(&mut fu, &ls, &mut pick, Vec3::ZERO, 1, false);
         assert_eq!(fu.nlight[0] as usize, MAX_LIGHTS);
         let xs: Vec<f32> = (0..MAX_LIGHTS).map(|j| fu.lights[j][0][0]).collect();
         assert!(xs.contains(&5000.0), "the far but very bright light is kept");
@@ -1273,10 +1331,10 @@ mod light_tests {
         assert!(!xs.contains(&((n - 1) as f32 * 5.0)), "the farthest equal light is dropped");
         assert!(fu.lights.iter().take(MAX_LIGHTS).all(|l| l[2][0] > 0.0), "a light with zero intensity is not drawn");
         // Point light: cone marker; spot: cosines of the angles
-        pick_lights(&mut fu, &[Light { spot: Some(crate::scene::Spot { dir: [0.0, 2.0, 0.0], inner: 0.2, outer: 0.4 }), ..Default::default() }], &mut pick, Vec3::ZERO);
+        pick_lights(&mut fu, &[Light { spot: Some(crate::scene::Spot { dir: [0.0, 2.0, 0.0], inner: 0.2, outer: 0.4 }), ..Default::default() }], &mut pick, Vec3::ZERO, 1, false);
         assert_eq!(fu.nlight[0], 1.0);
         assert!((fu.lights[0][1][1] - 1.0).abs() < 1e-6 && (fu.lights[0][1][3] - 0.4f32.cos()).abs() < 1e-6 && (fu.lights[0][2][3] - 0.2f32.cos()).abs() < 1e-6);
-        pick_lights(&mut fu, &[Light::default()], &mut pick, Vec3::ZERO);
+        pick_lights(&mut fu, &[Light::default()], &mut pick, Vec3::ZERO, 1, false);
         assert_eq!(fu.lights[0][1][3], -2.0);
     }
 }

@@ -2,7 +2,7 @@
 diagnostic(off, derivative_uniformity);
 // Draw shader. No tone mapping; the sRGB surface does the output conversion.
 // Indoor: no sun or sky light; baked illuminance (floor map -> detail map -> spatial grid) x luminaire color x Lambert (1/π) + emission.
-// Both: up to 128 dynamic point/spot lights per frame (dyn_lights), no shadows. Every pixel loops over all of them (no culling yet).
+// Both: up to 128 dynamic point/spot lights per frame (dyn_lights), up to 4 spots with shadow maps (atlas row below the sun cascades). Every pixel loops over all of them (no culling yet).
 // Outdoor: sun (shadow map, follows the camera) + hemisphere light, Lambert (1/π) + emission, fog (exponential is 1 − exp(−σ distance), linear is smoothstep).
 struct Frame {
   view_proj: mat4x4<f32>,
@@ -35,9 +35,12 @@ struct Frame {
   shadow_px2: vec4<f32>,   // (normal bias m, depth bias, cascade count, 0)
   lights: array<LightU, 128>, // dynamic lights (scene::Light), first nlight.x are used
   nlight: vec4<f32>,
+  spot_vp: array<mat4x4<f32>, 4>, // spot shadow cameras
+  atlas: vec4<f32>,  // (sun cell w / W, sun cell h / H, spot tile w / W, spot tile h / H)
+  atlas2: vec4<f32>, // (spot row top / H, 1 / tile, 0, 0)
 };
 // pos.w = range [m]; dir = unit spot direction, w = cos(outer) (-2 for a point light); col = colour x intensity, w = cos(inner)
-struct LightU { pos: vec4<f32>, dir: vec4<f32>, col: vec4<f32> };
+struct LightU { pos: vec4<f32>, dir: vec4<f32>, col: vec4<f32>, sh: vec4<f32> }; // sh = (shadow tile or -1, texel world size at 1 m, 0, 0)
 struct Mat {
   base: vec4<f32>,
   emissive: vec4<f32>, // w = metalness
@@ -290,7 +293,7 @@ fn shadow_pcf(uv: vec2<f32>, d: f32, c: f32, nc: f32) -> f32 {
   var s = 0.0;
   for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
     let u = uv + vec2<f32>(f32(x), f32(y)) * t;
-    s += textureSampleCompareLevel(t_shadow, s_cmp, vec2<f32>((c + u.x) / nc, u.y), d);
+    s += textureSampleCompareLevel(t_shadow, s_cmp, vec2<f32>((c + u.x) * fr.atlas.x, u.y * fr.atlas.y), d);
   } }
   return s / 9.0;
 }
@@ -433,6 +436,22 @@ fn surface(b: vec4<f32>, uv0: vec2<f32>, lp: vec3<f32>, ln: vec3<f32>, vo: vec3<
   return base;
 }
 
+/// Spot shadow: 3×3 comparison average in this light's atlas tile. texel = world size of one shadow texel at p (normal offset)
+fn spot_shadow(k: i32, p: vec3<f32>, n: vec3<f32>, texel: f32) -> f32 {
+  let q = fr.spot_vp[k] * vec4<f32>(p + n * texel * 1.5, 1.0);
+  if (q.w <= 0.0) { return 1.0; }
+  let c = q.xyz / q.w;
+  let uv = vec2<f32>(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
+  let m = 1.5 * fr.atlas2.y;
+  if (any(uv < vec2<f32>(m)) || any(uv > vec2<f32>(1.0 - m)) || c.z > 1.0) { return 1.0; }
+  var s = 0.0;
+  for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
+    let u = uv + vec2<f32>(f32(x), f32(y)) * fr.atlas2.y;
+    s += textureSampleCompareLevel(t_shadow, s_cmp, vec2<f32>((f32(k) + u.x) * fr.atlas.z, fr.atlas2.x + u.y * fr.atlas.w), c.z);
+  } }
+  return s / 9.0;
+}
+
 /// Light arriving from the dynamic lights on a surface at p with normal n (same scale as sun_col x n·l).
 /// Inverse-square falloff with a smooth window to zero at range (as three.js), spot cone by smoothstep
 fn dyn_lights(n: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
@@ -447,7 +466,11 @@ fn dyn_lights(n: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
     let L = v * inverseSqrt(d2);
     var cone = 1.0;
     if (l.dir.w > -1.5) { cone = smoothstep(l.dir.w, l.col.w, dot(-L, l.dir.xyz)); }
-    e += l.col.rgb * (max(dot(n, L), 0.0) * cone * w * w / d2);
+    let ndl = max(dot(n, L), 0.0);
+    if (cone * ndl <= 0.0) { continue; }
+    var vis = 1.0;
+    if (l.sh.x >= 0.0) { vis = spot_shadow(i32(l.sh.x), p, n, sqrt(d2) * l.sh.y); }
+    e += l.col.rgb * (ndl * cone * vis * w * w / d2);
   }
   return e;
 }
@@ -507,6 +530,12 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
 
 // Shadow map: depth only, from the sun direction
 struct ShOut { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> };
+@group(0) @binding(20) var<uniform> spot_cam: mat4x4<f32>;
+@vertex
+fn vs_spot_shadow(v: VIn) -> ShOut {
+  let m = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+  var o: ShOut; o.clip = spot_cam * (m * vec4<f32>(v.pos, 1.0)); o.uv = v.uv; return o;
+}
 @vertex
 fn vs_shadow(v: VIn) -> ShOut {
   let m = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
