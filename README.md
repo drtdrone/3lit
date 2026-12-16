@@ -79,6 +79,7 @@ All scenes are built in code; no asset files are needed.
 | `water_grass` | A lake and a river, with grass near the camera (`set_grass`) |
 | `glass_heat` | Extension shader reading the scene copy: glass refraction and heat haze |
 | `shader_ext` | A custom striped material and ground grid via a shader extension |
+| `lights` | Coloured point lights and a sweeping flashlight at dusk (`set_lights`) |
 | `overlay_ui` | 2D overlay with a live frame-time graph |
 
 ![examples](docs/examples.jpg)
@@ -87,8 +88,8 @@ All scenes are built in code; no asset files are needed.
 
 | Module | Contents |
 |---|---|
-| `render::Renderer` | `new_window`, `start_window` (build on a worker thread), `new_headless`; `set_scene`, `clear_scene`, `frame`, `resize`, `set_scale`; part handles (`part`, `update_instances`, `update_instance_colors`, `add_part`, `remove_part`); streaming groups (`add_group`, `add_group_urgent`, `remove_group`, `group_state`, `set_upload_budget`); `set_lighting`, `set_clouds`, `set_grass`, `set_scene_copy`; `draw_stats`, `gpu_pass` |
-| `scene` | `Scene`, `Part`, `Prim`, `Vertex`, `Material`, `Image`, `Env` (sun, sky, fog, shadows), `CloudNoise`, `GrassField`, `ImpBake` |
+| `render::Renderer` | `new_window`, `start_window` (build on a worker thread), `new_headless`; `set_scene`, `clear_scene`, `frame`, `resize`, `set_scale`; part handles (`part`, `update_instances`, `update_instance_colors`, `add_part`, `remove_part`); streaming groups (`add_group`, `add_group_urgent`, `remove_group`, `group_state`, `set_upload_budget`); `set_lighting`, `set_lights`, `set_clouds`, `set_grass`, `set_scene_copy`; `draw_stats`, `gpu_pass` |
+| `scene` | `Scene`, `Part`, `Prim`, `Vertex`, `Material`, `Image`, `Env` (sun, sky, fog, shadows), `Light` and `Spot` (dynamic point and spot lights), `CloudNoise`, `GrassField`, `ImpBake` |
 | `options` | `Options` (vsync, latency, quality, resolution scale, backends), `Tune` (feature switches; defaults are the normal behaviour), `Diag` (diagnostics, all off by default) |
 | `overlay` | `Frame`, `Vertex`, `Draw`, `TexId`, `TexWrite` |
 | `ext` | `ShaderExt`, `ExtBinding`, `ExtData`: shader extensions (contract in `src/ext.rs`) |
@@ -121,7 +122,9 @@ These keep tile-based GPUs (Apple) fast and cost nothing on desktop GPUs:
 
 3lit is young and its API will change. Known gaps:
 
-- Indoor scenes need pre-baked lighting (`Scene::bake`); there is no dynamic indoor light yet.
+- Dynamic point and spot lights (up to 128 drawn per frame) cast no shadows yet, water ignores them,
+  and every pixel loops over all of them (no clustered culling yet), so keep the count small.
+- Indoor scenes still take their main light from pre-baked lighting (`Scene::bake`).
 - Water has no large ocean waves or shore foam yet.
 - No model file loader (glTF and others): you convert into `Scene` yourself.
 

@@ -40,6 +40,21 @@ pub struct Prim { pub verts: Vec<Vertex>, pub idx: Vec<u32>, pub mat: Material }
 /// (when upload time matters, as for cell groups, build them beforehand with lod::build on the loader thread; this then becomes false)
 pub struct Part { pub name: String, pub prims: Vec<Prim>, pub instances: Vec<Mat4>, pub icol: Option<Vec<[f32; 3]>>, pub lods: Vec<(f32, Vec<Vec<u32>>)>, pub lod_auto: bool }
 
+/// Dynamic point or spot light, set every frame with `Renderer::set_lights`.
+/// `color` is linear and `intensity` uses the same scale as `Env::sun`: at 1 m a light of intensity 1 lights a facing
+/// surface as much as a sun of strength 1. Light falls off with the square of distance and fades to zero at `range` [m].
+/// Lights add to the sun and sky outdoors and to baked light indoors. No shadows yet. Every lit pixel loops over all drawn lights:
+/// use them for moving or switchable lights; keep fixed ceiling lights baked
+#[derive(Clone, Copy, Debug)]
+pub struct Light { pub pos: [f32; 3], pub color: [f32; 3], pub intensity: f32, pub range: f32, pub spot: Option<Spot> }
+/// Spot cone: `dir` points where the light shines (ENU, need not be unit length), `outer` is the half angle where light ends,
+/// `inner` the half angle where it starts to fade [rad]
+#[derive(Clone, Copy, Debug)]
+pub struct Spot { pub dir: [f32; 3], pub inner: f32, pub outer: f32 }
+impl Default for Light {
+    fn default() -> Self { Self { pos: [0.0; 3], color: [1.0; 3], intensity: 10.0, range: 20.0, spot: None } }
+}
+
 /// Outdoor light, sky, fog. Colors are linear; light colors include intensity. Directions are ENU
 #[derive(Clone)]
 pub struct Env {

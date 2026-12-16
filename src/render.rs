@@ -25,7 +25,10 @@ pub(crate) struct FrameU {
     zenith: [f32; 4], horizon: [f32; 4], sun_disc: [f32; 4], cloud: [f32; 4], macro_lo: [f32; 4], macro_hi: [f32; 4],
     shadow_vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4], shadow_px: [f32; 4], water: [f32; 4], water2: [f32; 4],
     shadow_vp2: [[f32; 4]; 4], shadow_px2: [f32; 4],
+    lights: [[[f32; 4]; 3]; MAX_LIGHTS], nlight: [f32; 4],
 }
+/// Dynamic lights drawn per frame (the nearest and brightest when more are set). Every pixel loops over all drawn lights, so cost grows with the count
+pub const MAX_LIGHTS: usize = 128;
 /// Per-scene (shader) extension resources
 enum ExtRes { Buf(wgpu::Buffer), Tex(wgpu::TextureView) }
 
@@ -145,6 +148,8 @@ pub struct Renderer {
     lod_px: f32,
     tune: Tune,
     diag: Diag,
+    /// Dynamic lights from set_lights and the per-frame selection scratch (no allocation in frame)
+    lights: Vec<crate::scene::Light>, light_pick: Vec<(f32, u32)>,
     /// Alpha-cut material depth pre-pass
     cut_pre: bool,
     px_cull: bool,
@@ -551,7 +556,7 @@ impl Renderer {
         let grab = opt.tune.scene_copy;
         let tg = make_targets(&device, format, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white: { let t = device.create_texture_with_data(&queue, &wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some("white"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }, wgpu::util::TextureDataOrder::LayerMajor, &[255, 255, 255, 255]); t.create_view(&Default::default()) }, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), sky_pipe, shadow_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), light_pick: Vec::new(), auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, scale, dpr, rsize })
     }
 
     /// Upload an sRGB texture; mipmaps are generated on the GPU (mipmaps, anisotropy 8). Does not copy rgba
@@ -984,6 +989,12 @@ impl Renderer {
         if let Some(sc) = &mut self.scene { sc.bundles = None; } // scene copy bind group (group 2) changes
     }
     /// Change sun, sky and fog values (time of day, weather). Does not re-upload the scene; shadow on/off, size and cascades keep their set_scene values
+    /// Set the dynamic point and spot lights (replaces the previous set; an empty slice turns them off).
+    /// Any number may be set; each frame the MAX_LIGHTS with the most light at the camera are drawn
+    pub fn set_lights(&mut self, lights: &[crate::scene::Light]) {
+        self.lights.clear(); self.lights.extend_from_slice(lights);
+        if self.light_pick.capacity() < lights.len() { self.light_pick.reserve(lights.len() - self.light_pick.len()); }
+    }
     pub fn set_lighting(&mut self, e: &Env) {
         if let Some(sc) = &mut self.scene { let on = sc.frame_u.sun_col[3] > 0.5; light_u(&mut sc.frame_u, e, on); }
     }
@@ -1036,6 +1047,7 @@ impl Renderer {
                 sc.frame_u.inv_vp = (v.view_proj.as_dmat4() * glam::DMat4::from_translation(v.eye.as_dvec3())).inverse().as_mat4().to_cols_array_2d();
                 sc.frame_u.cam = [v.eye.x, v.eye.y, v.eye.z, 1.0];
                 sc.frame_u.cam_fwd = [v.fwd.x, v.fwd.y, v.fwd.z, 0.0];
+                pick_lights(&mut sc.frame_u, &self.lights, &mut self.light_pick, v.eye);
                 if let Some((_, size, half, far, half2)) = &sc.shadow {
                     // Shadow box follows the camera, snapped to shadow texels (prevents shimmering)
                     let l = Vec3::from_slice(&sc.frame_u.sun_dir[..3]).normalize();
@@ -1207,10 +1219,64 @@ impl Renderer {
 }
 
 /// Copy scene light values (Env) into frame values. shadow = shadows on (sun_col.w)
+/// Fill the frame's light slots. With more lights than slots, keep those giving the most light at the camera
+/// (intensity / distance², lights whose range does not reach the camera's surroundings count less)
+fn pick_lights(fu: &mut FrameU, lights: &[crate::scene::Light], pick: &mut Vec<(f32, u32)>, eye: Vec3) {
+    pick.clear();
+    for (k, l) in lights.iter().enumerate() {
+        if l.range <= 0.0 || l.intensity <= 0.0 { continue; }
+        let d = (Vec3::from(l.pos) - eye).length();
+        let lum = l.intensity * (0.2126 * l.color[0] + 0.7152 * l.color[1] + 0.0722 * l.color[2]);
+        let reach = if d > l.range { l.range / d } else { 1.0 };
+        pick.push((lum * reach * reach / (1.0 + d * d), k as u32));
+    }
+    if pick.len() > MAX_LIGHTS { pick.select_nth_unstable_by(MAX_LIGHTS - 1, |a, b| b.0.total_cmp(&a.0)); pick.truncate(MAX_LIGHTS); }
+    for (j, &(_, k)) in pick.iter().enumerate() {
+        let l = &lights[k as usize];
+        let c = [l.color[0] * l.intensity, l.color[1] * l.intensity, l.color[2] * l.intensity];
+        let (dir, co, ci) = match l.spot {
+            Some(s) => { let d = Vec3::from(s.dir).normalize_or(Vec3::NEG_Z); let o = s.outer.clamp(1e-3, 3.1); (d, o.cos(), s.inner.clamp(0.0, o - 1e-3).cos()) }
+            None => (Vec3::NEG_Z, -2.0, 1.0),
+        };
+        fu.lights[j] = [[l.pos[0], l.pos[1], l.pos[2], l.range], [dir.x, dir.y, dir.z, co], [c[0], c[1], c[2], ci]];
+    }
+    fu.nlight[0] = pick.len() as f32;
+}
+
 fn light_u(fu: &mut FrameU, e: &Env, shadow: bool) {
     let v4 = |a: [f32; 3], w: f32| [a[0], a[1], a[2], w];
     fu.sun_dir = v4(e.sun_dir, 1.0); fu.sun_col = v4(e.sun, if shadow { 1.0 } else { 0.0 });
     fu.hemi_sky = v4(e.hemi_sky, 0.0); fu.hemi_gnd = v4(e.hemi_ground, 0.0);
     fu.fog = [e.fog_mode as f32, e.fog_a, e.fog_b, 0.0]; fu.fog_col = v4(e.fog, 0.0);
     fu.zenith = v4(e.zenith, 0.0); fu.horizon = v4(e.horizon, 0.0); fu.sun_disc = v4(e.sun_disc, e.sun_visible); fu.cloud = v4(e.cloud, e.veil);
+}
+
+#[cfg(test)]
+mod light_tests {
+    use super::*;
+    use crate::scene::Light;
+
+    #[test]
+    fn keeps_the_brightest_nearest_lights() {
+        let mut fu: FrameU = bytemuck::Zeroable::zeroed();
+        let mut pick = Vec::with_capacity(64);
+        // More equal lights than slots in a row east of the camera, plus one bright light far away
+        let n = MAX_LIGHTS + 24;
+        let mut ls: Vec<Light> = (0..n).map(|k| Light { pos: [k as f32 * 5.0, 0.0, 0.0], ..Default::default() }).collect();
+        ls.push(Light { pos: [5000.0, 0.0, 0.0], intensity: 1e9, range: 10000.0, ..Default::default() });
+        ls.push(Light { pos: [1.0, 0.0, 0.0], intensity: 0.0, ..Default::default() }); // off: never drawn
+        pick_lights(&mut fu, &ls, &mut pick, Vec3::ZERO);
+        assert_eq!(fu.nlight[0] as usize, MAX_LIGHTS);
+        let xs: Vec<f32> = (0..MAX_LIGHTS).map(|j| fu.lights[j][0][0]).collect();
+        assert!(xs.contains(&5000.0), "the far but very bright light is kept");
+        assert!(xs.contains(&0.0) && xs.contains(&5.0), "the nearest lights are kept");
+        assert!(!xs.contains(&((n - 1) as f32 * 5.0)), "the farthest equal light is dropped");
+        assert!(fu.lights.iter().take(MAX_LIGHTS).all(|l| l[2][0] > 0.0), "a light with zero intensity is not drawn");
+        // Point light: cone marker; spot: cosines of the angles
+        pick_lights(&mut fu, &[Light { spot: Some(crate::scene::Spot { dir: [0.0, 2.0, 0.0], inner: 0.2, outer: 0.4 }), ..Default::default() }], &mut pick, Vec3::ZERO);
+        assert_eq!(fu.nlight[0], 1.0);
+        assert!((fu.lights[0][1][1] - 1.0).abs() < 1e-6 && (fu.lights[0][1][3] - 0.4f32.cos()).abs() < 1e-6 && (fu.lights[0][2][3] - 0.2f32.cos()).abs() < 1e-6);
+        pick_lights(&mut fu, &[Light::default()], &mut pick, Vec3::ZERO);
+        assert_eq!(fu.lights[0][1][3], -2.0);
+    }
 }

@@ -6,7 +6,7 @@
 use glam::{Mat4, Quat, Vec3};
 use std::path::PathBuf;
 use trilit::render::{Options, Renderer, View};
-use trilit::scene::{Env, Material, Part, Scene, Vertex};
+use trilit::scene::{Env, Light, Material, Part, Scene, Spot, Vertex};
 
 const W: u32 = 640;
 const H: u32 = 360;
@@ -61,15 +61,34 @@ fn fog_blend() -> (Scene, View) {
     (sc, view(Vec3::new(0.0, -6.0, 5.0), Vec3::new(0.0, 40.0, 4.0)))
 }
 
+/// Dusk yard lit by two point lights and a spot light (dynamic lights)
+fn lights() -> (Scene, View, Vec<Light>) {
+    let mut sc = Scene::default();
+    let (cv, ci) = cube();
+    sc.parts.push(Part::new("ground", cv.clone(), ci.clone(), Material { base: [0.55, 0.54, 0.5, 1.0], ..Default::default() }, vec![Mat4::from_scale_rotation_translation(Vec3::new(200.0, 200.0, 0.2), Quat::IDENTITY, Vec3::new(0.0, 0.0, -0.1))]));
+    let cols: Vec<Mat4> = (0..9).map(|k| Mat4::from_scale_rotation_translation(Vec3::new(0.8, 0.8, 3.0), Quat::IDENTITY, Vec3::new((k % 3) as f32 * 4.0 - 4.0, (k / 3) as f32 * 4.0, 1.5))).collect();
+    sc.parts.push(Part::new("columns", cv, ci, Material { base: [0.85, 0.82, 0.77, 1.0], ..Default::default() }, cols));
+    let d = Vec3::new(-0.6, 0.7, 0.05).normalize();
+    sc.env = Some(Env { sun_dir: d.into(), sun: [0.05, 0.04, 0.03], hemi_sky: [0.03, 0.04, 0.08], hemi_ground: [0.01; 3], shadow: false,
+        zenith: [0.01, 0.015, 0.04], horizon: [0.08, 0.06, 0.08], sun_disc: [0.3; 3], ..Env::default() });
+    let ls = vec![
+        Light { pos: [-2.0, 2.0, 1.0], color: [1.0, 0.5, 0.2], intensity: 10.0, range: 10.0, spot: None },
+        Light { pos: [2.0, 6.0, 1.0], color: [0.3, 0.6, 1.0], intensity: 10.0, range: 10.0, spot: None },
+        Light { pos: [0.0, -6.0, 1.7], color: [1.0, 0.95, 0.85], intensity: 200.0, range: 30.0, spot: Some(Spot { dir: [0.3, 1.0, -0.3], inner: 0.12, outer: 0.3 }) },
+    ];
+    (sc, view(Vec3::new(-6.0, -12.0, 7.0), Vec3::new(0.0, 3.0, 0.5)), ls)
+}
+
 /// One renderer at a time: test threads run in parallel, and opening two devices at once crashed the Windows software GPU (WARP)
 static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn check(name: &str, (sc, v): (Scene, View)) {
+fn check(name: &str, (sc, v): (Scene, View), lights: &[Light]) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
     let out = std::env::temp_dir().join(format!("trilit_golden_{name}.png"));
     let mut r = Renderer::new_headless((W, H), &Options::default()).expect("renderer");
     r.set_scene(&sc);
+    r.set_lights(lights);
     for k in 0..8 { r.frame(Some(&v), None, (k == 7).then_some(out.as_path())).expect("frame"); }
     let got = image::open(&out).expect("read shot").to_rgba8();
     let reference = dir.join(format!("{name}.png"));
@@ -94,7 +113,10 @@ fn check(name: &str, (sc, v): (Scene, View)) {
 }
 
 #[test]
-fn golden_boxes() { check("boxes", boxes()); }
+fn golden_boxes() { check("boxes", boxes(), &[]); }
 
 #[test]
-fn golden_fog_blend() { check("fog_blend", fog_blend()); }
+fn golden_fog_blend() { check("fog_blend", fog_blend(), &[]); }
+
+#[test]
+fn golden_lights() { let (sc, v, ls) = lights(); check("lights", (sc, v), &ls); }

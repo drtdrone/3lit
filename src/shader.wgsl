@@ -2,6 +2,7 @@
 diagnostic(off, derivative_uniformity);
 // Draw shader. No tone mapping; the sRGB surface does the output conversion.
 // Indoor: no sun or sky light; baked illuminance (floor map -> detail map -> spatial grid) x luminaire color x Lambert (1/π) + emission.
+// Both: up to 128 dynamic point/spot lights per frame (dyn_lights), no shadows. Every pixel loops over all of them (no culling yet).
 // Outdoor: sun (shadow map, follows the camera) + hemisphere light, Lambert (1/π) + emission, fog (exponential is 1 − exp(−σ distance), linear is smoothstep).
 struct Frame {
   view_proj: mat4x4<f32>,
@@ -32,7 +33,11 @@ struct Frame {
   water2: vec4<f32>,    // x = capillary ripple slope variance (capillaryVar), y = river time s
   shadow_vp2: mat4x4<f32>, // far shadow cascade
   shadow_px2: vec4<f32>,   // (normal bias m, depth bias, cascade count, 0)
+  lights: array<LightU, 128>, // dynamic lights (scene::Light), first nlight.x are used
+  nlight: vec4<f32>,
 };
+// pos.w = range [m]; dir = unit spot direction, w = cos(outer) (-2 for a point light); col = colour x intensity, w = cos(inner)
+struct LightU { pos: vec4<f32>, dir: vec4<f32>, col: vec4<f32> };
 struct Mat {
   base: vec4<f32>,
   emissive: vec4<f32>, // w = metalness
@@ -408,7 +413,7 @@ fn shade_in(i: VOutI, ff: bool) -> vec4<f32> {
   if (!ff) { n = -n; }
   let base = surface(mat.base, i.uv, i.lp, i.ln, i.vo);
   let irr = indoor_irr(i.wpos, n);
-  return vec4<f32>(base.rgb * (1.0 - mat.emissive.w) * irr * fr.lamp.rgb * 0.31830988618 + mat.emissive.rgb, base.a);
+  return vec4<f32>(base.rgb * (1.0 - mat.emissive.w) * (irr * fr.lamp.rgb + dyn_lights(n, i.wpos)) * 0.31830988618 + mat.emissive.rgb, base.a);
 }
 
 /// Material color x texture. Texture coordinates: UV for UV textures; for image surfaces, three-direction projection in part coordinates (top and bottom faces = (x, −z), vertical faces = (horizontal, height))
@@ -428,12 +433,31 @@ fn surface(b: vec4<f32>, uv0: vec2<f32>, lp: vec3<f32>, ln: vec3<f32>, vo: vec3<
   return base;
 }
 
-// Sun (shadow map) + hemisphere light, Lambert
+/// Light arriving from the dynamic lights on a surface at p with normal n (same scale as sun_col x n·l).
+/// Inverse-square falloff with a smooth window to zero at range (as three.js), spot cone by smoothstep
+fn dyn_lights(n: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
+  var e = vec3<f32>(0.0);
+  let k = u32(fr.nlight.x);
+  for (var j = 0u; j < k; j++) {
+    let l = fr.lights[j];
+    let v = l.pos.xyz - p;
+    let d2 = max(dot(v, v), 1e-4);
+    let w = clamp(1.0 - (d2 * d2) / (l.pos.w * l.pos.w * l.pos.w * l.pos.w), 0.0, 1.0);
+    if (w <= 0.0) { continue; }
+    let L = v * inverseSqrt(d2);
+    var cone = 1.0;
+    if (l.dir.w > -1.5) { cone = smoothstep(l.dir.w, l.col.w, dot(-L, l.dir.xyz)); }
+    e += l.col.rgb * (max(dot(n, L), 0.0) * cone * w * w / d2);
+  }
+  return e;
+}
+
+// Sun (shadow map) + hemisphere light + dynamic lights, Lambert
 fn sunlit(d: vec3<f32>, n: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
   let ndl = max(dot(n, fr.sun_dir.xyz), 0.0);
   let sh = select(1.0, shadow_at(p, n), ndl > 0.0);
   let hemi = mix(fr.hemi_gnd.rgb, fr.hemi_sky.rgb, n.z * 0.5 + 0.5);
-  return d * (fr.sun_col.rgb * ndl * sh + hemi) * 0.31830988618;
+  return d * (fr.sun_col.rgb * ndl * sh + hemi + dyn_lights(n, p)) * 0.31830988618;
 }
 
 fn shade(i: VOut, ff: bool) -> vec4<f32> {
