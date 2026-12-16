@@ -125,9 +125,9 @@ fn golden_fog_blend() { check("fog_blend", fog_blend(), &[]); }
 fn golden_particles_each(r: &mut Renderer, k: u32, ids: &mut Option<(trilit::particles::ParticlesId, trilit::particles::ParticlesId)>) {
     use trilit::particles::{Forces, Look, Spawn};
     let (spray, glow) = *ids.get_or_insert_with(|| {
-        (r.add_particles(4096, Look { size: [0.1, 0.16], color: [[0.85, 0.9, 0.95, 0.6], [0.85, 0.9, 0.95, 0.3]], stretch: 0.04, lit: 1.0, additive: false },
+        (r.add_particles(4096, Look { size: [0.1, 0.16], color: [[0.85, 0.9, 0.95, 0.6], [0.85, 0.9, 0.95, 0.3]], stretch: 0.04, lit: 1.0, additive: false, soft: 0.0, refract: 0.0 },
             Forces { drag: 0.2, floor: Some((0.0, 0.0)), ..Forces::default() }),
-         r.add_particles(1024, Look { size: [0.25, 0.05], color: [[3.0, 1.2, 0.3, 1.0], [1.0, 0.2, 0.05, 0.2]], stretch: 0.0, lit: 0.0, additive: true },
+         r.add_particles(1024, Look { size: [0.25, 0.05], color: [[3.0, 1.2, 0.3, 1.0], [1.0, 0.2, 0.05, 0.2]], stretch: 0.0, lit: 0.0, additive: true, soft: 0.0, refract: 0.0 },
             Forces { accel: [0.0, 0.0, 1.0], wind: [1.0, 0.0, 0.0], drag: 1.0, floor: None }))
     });
     // A jet emitted over the 8 frames (so it draws an arc) and a glow fountain, in a fixed pattern
@@ -138,6 +138,20 @@ fn golden_particles_each(r: &mut Renderer, k: u32, ids: &mut Option<(trilit::par
         Spawn { pos: [-13.0 + 0.3 * a.cos(), -10.0 + 0.3 * a.sin(), 0.3], vel: [0.4 * a.cos(), 0.4 * a.sin(), 1.0 + 2.0 * f], life: 0.5 + 1.5 * f, size: 0.6 + 0.8 * f } }).collect();
     r.emit_particles(glow, &g);
     r.advance_particles(1.0 / 10.0);
+}
+
+/// Clear water drops (refraction through the scene copy, sky reflection, sun glints) floating in front of the boxes
+#[test]
+fn golden_particles_refract() {
+    use trilit::particles::{Forces, Look, Spawn};
+    check_with("particles_refract", boxes(), &[], |r, k| {
+        if k > 0 { return; }
+        r.set_scene_copy(true);
+        let id = r.add_particles(64, Look { size: [0.9, 0.9], color: [[0.92, 0.96, 1.0, 1.0]; 2], lit: 1.0, refract: 1.0, ..Look::default() },
+            Forces { accel: [0.0; 3], ..Forces::default() });
+        let s: Vec<Spawn> = (0..48).map(|i| Spawn { pos: [-14.0 + (i % 8) as f32 * 1.4, -9.0 + (i / 8) as f32 * 0.9, 0.8 + (i / 8) as f32 * 0.5], vel: [0.0; 3], life: 10.0, size: 0.6 + 0.08 * (i % 5) as f32 }).collect();
+        r.emit_particles(id, &s);
+    });
 }
 
 #[test]

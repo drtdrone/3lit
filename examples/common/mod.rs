@@ -48,7 +48,7 @@ pub fn args() -> Args {
             "--size" => if let Some((w, h)) = it.next().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))) { a.size = (w, h) },
             other if !other.starts_with("--") && a.file.is_none() => a.file = Some(PathBuf::from(other)),
             "--bench" => a.bench = it.next().and_then(|v| v.parse().ok()),
-            "--scale" => { it.next(); } // read by the examples that use it
+            "--scale" | "--sun" => { it.next(); } // read by the examples that use them
             other => eprintln!("unknown argument: {other}"),
         }
     }
@@ -99,7 +99,8 @@ impl Bench {
         let p95 = self.gaps[self.gaps.len() * 95 / 100];
         let passes: Vec<String> = trilit::render::PASSES.iter().enumerate().filter(|(k, _)| self.gpu_n[*k] > 0)
             .map(|(k, p)| format!("{} {:.3}", p.name(), self.gpu[k] / self.gpu_n[k] as f32)).collect();
-        println!("bench: {} frames, mean {mean:.3} ms ({:.1} fps), p95 {p95:.3} ms | GPU ms: {} | {}", self.gaps.len(), 1e3 / mean, passes.join(", "), r.info);
+        let (rw, rh) = r.render_size();
+        println!("bench: {} frames, mean {mean:.3} ms ({:.1} fps), p95 {p95:.3} ms | GPU ms: {} | scene {rw}x{rh} | {}", self.gaps.len(), 1e3 / mean, passes.join(", "), r.info);
         true
     }
 }

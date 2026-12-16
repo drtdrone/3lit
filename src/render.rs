@@ -503,8 +503,9 @@ impl Renderer {
         let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("frame"), entries: &[
             ubo_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT), tex_entry(1, wgpu::TextureViewDimension::D2), tex_entry(2, wgpu::TextureViewDimension::D3), tex_entry(3, wgpu::TextureViewDimension::D3), smp_entry(4),
             tex_entry(5, wgpu::TextureViewDimension::D2), raw_entry(6), raw_entry(7),
-            wgpu::BindGroupLayoutEntry { binding: 8, visibility: fv, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
-            wgpu::BindGroupLayoutEntry { binding: 9, visibility: fv, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison), count: None },
+            // Shadow map and its sampler: also read in the vertex stage (sunlight per particle)
+            wgpu::BindGroupLayoutEntry { binding: 8, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+            wgpu::BindGroupLayoutEntry { binding: 9, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison), count: None },
             tex_entry(10, wgpu::TextureViewDimension::D2),
             ].into_iter().chain(ext_bind.iter().enumerate().map(|(k, b)| { let n = crate::ext::EXT_BINDING0 + k as u32; match b {
                 crate::ext::ExtBinding::Uniform { .. } => ubo_entry(n, fv), crate::ext::ExtBinding::Texture { filterable: true } => tex_entry(n, wgpu::TextureViewDimension::D2),
@@ -1021,10 +1022,14 @@ impl Renderer {
     /// Any number may be set; each frame the MAX_LIGHTS with the most light at the camera are drawn
     /// Adds a GPU particle system of `capacity` slots (spawns beyond it overwrite the oldest). Systems outlive scenes
     pub fn add_particles(&mut self, capacity: u32, look: crate::particles::Look, forces: crate::particles::Forces) -> crate::particles::ParticlesId {
-        self.particles.add(&self.device, &self.frame_bgl, &self.shader_src, self.kit.format, self.kit.msaa, DEPTH, capacity, look, forces)
+        self.particles.add(&self.device, &self.queue, &self.frame_bgl, &self.grab_bgl, &self.shader_src, self.kit.format, self.kit.msaa, DEPTH, capacity, look, forces)
     }
-    /// Spawns particles (written to the GPU now, moving from the next frame)
-    pub fn emit_particles(&mut self, id: crate::particles::ParticlesId, spawns: &[crate::particles::Spawn]) { self.particles.emit(&self.queue, id, spawns); }
+    /// Spawns particles (taken in at the next frame)
+    pub fn emit_particles(&mut self, id: crate::particles::ParticlesId, spawns: &[crate::particles::Spawn]) { self.particles.emit(id, spawns); }
+    /// Collision planes of a system (walls, facades; up to particles::MAX_PLANES with the floor)
+    pub fn set_particle_planes(&mut self, id: crate::particles::ParticlesId, planes: &[crate::particles::Plane]) { self.particles.set_planes(id, planes); }
+    /// Splash thrown into another system where this system's particles hit planes marked `splash`
+    pub fn set_particle_splash(&mut self, id: crate::particles::ParticlesId, splash: Option<crate::particles::Splash>) { self.particles.set_splash(id, splash); }
     pub fn set_particle_look(&mut self, id: crate::particles::ParticlesId, look: crate::particles::Look) { self.particles.set_look(id, look); }
     pub fn set_particle_forces(&mut self, id: crate::particles::ParticlesId, forces: crate::particles::Forces) { self.particles.set_forces(id, forces); }
     pub fn remove_particles(&mut self, id: crate::particles::ParticlesId) { self.particles.remove(id); }
@@ -1188,7 +1193,7 @@ impl Renderer {
                             cl.march(&self.device, &self.queue, &mut enc, tw(Pass::CloudMarch), crs, f.view_proj, f.inv_vp, f.cam, f.sun_dir, f.sun_col, f.hemi_sky, fog_sigma, wind);
                         }
                     }
-                    Pass::Particles => { self.particles.prepare_draw(&self.queue); self.particles.simulate(&self.queue, &mut enc, twc(Pass::Particles)); }
+                    Pass::Particles => { self.particles.simulate(&self.device, &self.queue, &mut enc, twc(Pass::Particles)); }
                     Pass::Scene => {
                         // Scene target: (with MSAA, multisample → resolve) scene image (off when drawn smaller, otherwise the surface)
                         // Diagnostics (NATIVE_BENCH=n): draw the scene pass n times to keep the GPU busy and time only the last (background windows lower clocks and make values unstable)

@@ -92,5 +92,5 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
         cur = usize::MAX;
     }
     for i in 0..sc.blend_order.len() { let di = sc.blend_order[i]; draw(&mut rp, di, &mut cur); }
-    if let Some(p) = r.particles { p.draw(&mut rp); }
+    if let Some(p) = r.particles { p.draw(&mut rp, r.scene_bg); }
 }

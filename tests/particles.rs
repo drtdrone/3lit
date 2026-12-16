@@ -3,7 +3,7 @@
 //!   cargo test --release --test particles
 use glam::{Mat4, Vec3};
 use std::sync::Mutex;
-use trilit::particles::{Forces, Look, Spawn};
+use trilit::particles::{Forces, Look, ParticlesId, Plane, Spawn, Splash};
 use trilit::render::{Options, Renderer, View};
 use trilit::scene::{Env, Material, Part, Scene, Vertex};
 
@@ -30,23 +30,29 @@ fn scene() -> Scene {
 }
 
 /// Renders `frames` frames after one spawn and returns the centroid of red pixels (None if none)
-fn glow_after(spawn: Spawn, forces: Forces, frames: u32) -> Option<(f32, f32)> {
+fn glow_after(spawn: Spawn, forces: Forces, frames: u32) -> Option<(f32, f32)> { glow_with(spawn, forces, frames, |_, _, _| {}).0 }
+
+/// Same, with `setup(renderer, red system, green system)` before the spawn; also returns the number of green pixels
+fn glow_with(spawn: Spawn, forces: Forces, frames: u32, setup: impl FnOnce(&mut Renderer, ParticlesId, ParticlesId)) -> (Option<(f32, f32)>, usize) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let out = std::env::temp_dir().join(format!("trilit_particles_{}.png", std::process::id()));
     let mut r = Renderer::new_headless((W, H), &Options::default()).expect("renderer");
     r.set_scene(&scene());
-    let look = Look { size: [0.4, 0.4], color: [[30.0, 0.0, 0.0, 1.0], [30.0, 0.0, 0.0, 1.0]], stretch: 0.0, lit: 0.0, additive: true };
+    let look = Look { size: [0.4, 0.4], color: [[30.0, 0.0, 0.0, 1.0], [30.0, 0.0, 0.0, 1.0]], stretch: 0.0, lit: 0.0, additive: true, soft: 0.0, refract: 0.0 };
     let id = r.add_particles(16, look, forces);
+    let green = r.add_particles(256, Look { color: [[0.0, 30.0, 0.0, 1.0], [0.0, 30.0, 0.0, 1.0]], ..look }, Forces { accel: [0.0; 3], ..Forces::default() });
+    setup(&mut r, id, green);
     let v = view();
     r.frame(Some(&v), None, None).expect("frame");
     r.emit_particles(id, &[spawn]);
     for k in 0..frames { r.advance_particles(DT); r.frame(Some(&v), None, (k + 1 == frames).then_some(out.as_path())).expect("frame"); }
     let img = image::open(&out).expect("shot").to_rgba8();
-    let (mut sx, mut sy, mut n) = (0.0, 0.0, 0.0);
+    let (mut sx, mut sy, mut n, mut g) = (0.0, 0.0, 0.0, 0);
     for (x, y, p) in img.enumerate_pixels() {
         if p[0] > 150 && p[1] < 80 { sx += x as f32; sy += y as f32; n += 1.0; }
+        if p[1] > 150 && p[0] < 80 { g += 1; }
     }
-    (n > 0.0).then(|| (sx / n, sy / n))
+    ((n > 0.0).then(|| (sx / n, sy / n)), g)
 }
 
 fn project(p: Vec3) -> (f32, f32) {
@@ -93,4 +99,41 @@ fn floor_bounce() {
     let f = Forces { floor: Some((0.0, 1.0)), ..Forces::default() };
     let p = glow_after(Spawn { pos: [0.0, 0.0, 2.0], vel: [0.0; 3], life: 5.0, size: 1.0 }, f, 120).expect("bouncing particle drawn");
     assert!(p.1 <= project(Vec3::new(0.0, 0.0, 0.0)).1 + 2.0, "bouncing particle went below the floor");
+}
+
+/// A wall at x = 2 facing −x, 2 m wide (y) and 2 m tall around z = 3
+fn wall(bounce: f32, splash: bool) -> Plane {
+    Plane { point: [2.0, 0.0, 3.0], normal: [-1.0, 0.0, 0.0], bounce, friction: 0.0, rect: Some(([0.0, 1.0, 0.0], 1.0, 1.0)), splash }
+}
+const NO_G: Forces = Forces { accel: [0.0; 3], wind: [0.0; 3], drag: 0.0, floor: None };
+
+#[test]
+fn wall_kills_inside_its_rectangle_only() {
+    let hit = Spawn { pos: [0.0, 0.0, 3.0], vel: [4.0, 0.0, 0.0], life: 5.0, size: 1.0 };
+    let (p, _) = glow_with(hit, NO_G, 60, |r, id, _| r.set_particle_planes(id, &[wall(0.0, false)]));
+    assert!(p.is_none(), "a particle flying into the wall must vanish");
+    // Passing beside the rectangle (y = 1.5) it flies on to x = 4
+    let miss = Spawn { pos: [0.0, 1.5, 3.0], vel: [4.0, 0.0, 0.0], life: 5.0, size: 1.0 };
+    let (p, _) = glow_with(miss, NO_G, 60, |r, id, _| r.set_particle_planes(id, &[wall(0.0, false)]));
+    near(p, Vec3::new(4.0, 1.5, 3.0), "beside the wall");
+}
+
+#[test]
+fn wall_bounce_reflects() {
+    // 4 m/s toward the wall 2 m away, full bounce: after 1 s it is back at x = 0 (0.5 s each way)
+    let s = Spawn { pos: [0.0, 0.0, 3.0], vel: [4.0, 0.0, 0.0], life: 5.0, size: 1.0 };
+    let (p, _) = glow_with(s, NO_G, 60, |r, id, _| r.set_particle_planes(id, &[wall(1.0, false)]));
+    near(p, Vec3::new(0.0, 0.0, 3.0), "bounced");
+}
+
+#[test]
+fn splash_spawns_into_the_target() {
+    let s = Spawn { pos: [0.0, 0.0, 3.0], vel: [4.0, 0.0, 0.0], life: 5.0, size: 1.0 };
+    let splash = |into| Splash { into, count: 8, speed: 0.5, spread: 0.6, chance: 1.0, life: [3.0, 3.0], size: [1.0, 1.0] };
+    let (p, g) = glow_with(s, NO_G, 60, |r, id, green| { r.set_particle_planes(id, &[wall(0.0, true)]); r.set_particle_splash(id, Some(splash(green))); });
+    assert!(p.is_none(), "the hitting particle must vanish");
+    assert!(g > 50, "splash particles must be drawn ({g} green pixels)");
+    // Without the splash flag on the plane nothing is thrown
+    let (_, g) = glow_with(s, NO_G, 60, |r, id, green| { r.set_particle_planes(id, &[wall(0.0, false)]); r.set_particle_splash(id, Some(splash(green))); });
+    assert_eq!(g, 0, "a plane without splash must not throw particles");
 }

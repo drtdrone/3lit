@@ -19,7 +19,7 @@ and for dense indoor scenes, at high frame rates.
 - Streaming: groups of parts upload over several frames within a time budget, nearest first
 - Tree rendering: leaves, bark, and octahedral impostors baked on the GPU
 - Water (lake and river shading with flow, foam and sun glints), near-camera grass, volumetric clouds
-- GPU particles: a compute pass moves them (gravity, drag toward the wind, a floor plane), camera-facing or velocity-stretched quads draw them
+- GPU particles: a compute pass moves them (gravity, drag toward the wind, up to 8 collision planes or rectangles, splashes spawned on the GPU into another system), camera-facing or velocity-stretched quads draw only the live ones; soft edges against surfaces, clear water drops that refract the scene behind them, reflect the sky and catch sun glints and rainbow colours
 - Shader extensions: append your own WGSL material, ground and surface hooks
 - Optional copy of the opaque scene for refraction and heat-haze materials
 - 2D overlay layer for any UI library (positions, colours and textures per frame)
@@ -81,7 +81,7 @@ All scenes are built in code; no asset files are needed.
 | `glass_heat` | Extension shader reading the scene copy: glass refraction and heat haze |
 | `shader_ext` | A custom striped material and ground grid via a shader extension |
 | `lights` | Coloured point lights and a sweeping flashlight with shadows at dusk (`set_lights`) |
-| `particles` | A water jet with landing mist and drifting sparks (`add_particles`, `emit_particles`) |
+| `particles` | A clear water jet against a glass wall: refraction, wall splash into drops, floor splash into mist (`--sun behind` for the rainbow side) |
 | `gltf_view` | Opens a `.glb` / `.gltf` file (or the bundled demo) and orbits it, with its lights (`trilit::gltf`) |
 | `overlay_ui` | 2D overlay with a live frame-time graph |
 
@@ -94,10 +94,10 @@ the frame time and the GPU time of each pass.
 
 | Module | Contents |
 |---|---|
-| `render::Renderer` | `new_window`, `start_window` (build on a worker thread), `new_headless`; `set_scene`, `clear_scene`, `frame`, `resize`, `set_scale`; part handles (`part`, `update_instances`, `update_instance_colors`, `add_part`, `remove_part`); streaming groups (`add_group`, `add_group_urgent`, `remove_group`, `group_state`, `set_upload_budget`); `set_lighting`, `set_lights`, `set_clouds`, `set_grass`, `set_scene_copy`; particles (`add_particles`, `emit_particles`, `advance_particles`, `set_particle_look`, `set_particle_forces`, `remove_particles`); `draw_stats`, `gpu_pass` |
+| `render::Renderer` | `new_window`, `start_window` (build on a worker thread), `new_headless`; `set_scene`, `clear_scene`, `frame`, `resize`, `set_scale`; part handles (`part`, `update_instances`, `update_instance_colors`, `add_part`, `remove_part`); streaming groups (`add_group`, `add_group_urgent`, `remove_group`, `group_state`, `set_upload_budget`); `set_lighting`, `set_lights`, `set_clouds`, `set_grass`, `set_scene_copy`; particles (`add_particles`, `emit_particles`, `advance_particles`, `set_particle_look`, `set_particle_forces`, `set_particle_planes`, `set_particle_splash`, `remove_particles`); `draw_stats`, `gpu_pass` |
 | `scene` | `Scene`, `Part`, `Prim`, `Vertex`, `Material`, `Image`, `Env` (sun, sky, fog, shadows), `Light` and `Spot` (dynamic point and spot lights), `CloudNoise`, `GrassField`, `ImpBake` |
 | `options` | `Options` (vsync, latency, quality, resolution scale, backends), `Tune` (feature switches; defaults are the normal behaviour), `Diag` (diagnostics, all off by default) |
-| `particles` | `Spawn`, `Look` (size, colour, stretch, lit, additive), `Forces` (acceleration, wind, drag, floor), `ParticlesId` |
+| `particles` | `Spawn`, `Look` (size, colour, stretch, lit, additive, soft, refract), `Forces` (acceleration, wind, drag, floor), `Plane` (point, normal, bounce, friction, optional rectangle, splash), `Splash` (target system, count, speed, spread, chance, life, size), `MAX_PLANES`, `ParticlesId` |
 | `overlay` | `Frame`, `Vertex`, `Draw`, `TexId`, `TexWrite` |
 | `ext` | `ShaderExt`, `ExtBinding`, `ExtData`: shader extensions (contract in `src/ext.rs`) |
 | `world` | `PartId`, `PartDesc`, `GroupId`, `GroupDesc`, `GroupState`, `HIDDEN` |
@@ -149,6 +149,23 @@ renderer.advance_particles(dt);
 
 Spawns beyond the capacity overwrite the oldest particles. Systems outlive `set_scene`.
 
+Collisions and splashes run on the GPU. A plane kills (bounce 0) or bounces the particles that cross it
+from the front; with a rectangle it only catches inside it. A plane marked `splash` throws new
+particles into another system, in a cone around the reflected direction:
+
+```rust
+renderer.set_particle_planes(jet, &[Plane { point: wall_point, normal: [-1.0, 0.0, 0.0], bounce: 0.0,
+    friction: 0.0, rect: Some(([0.0, 0.0, 1.0], 12.0, 3.0)), splash: true }]);
+renderer.set_particle_splash(jet, Some(Splash { into: drops, count: 3, speed: 0.3, spread: 0.9,
+    chance: 0.8, life: [0.8, 2.0], size: [0.6, 1.4] }));
+```
+
+`Look::soft` fades particles where they meet surfaces. `Look::refract` turns them into clear water
+drops: they bend the scene behind them, reflect the sky at grazing angles and catch the sun
+(front reflection, light through the drop, and one internal reflection split into three colours, which
+gives the rainbow near 42° when the sun is behind the camera). Both read the scene copy, so call
+`set_scene_copy(true)` once.
+
 ## Design rules
 
 These keep tile-based GPUs (Apple) fast and cost nothing on desktop GPUs:
@@ -171,8 +188,8 @@ These keep tile-based GPUs (Apple) fast and cost nothing on desktop GPUs:
 - Indoor scenes still take their main light from pre-baked lighting (`Scene::bake`).
 - Water has no large ocean waves or shore foam yet.
 - The glTF loader reads the general material only (no normal maps, no roughness) and no animation.
-- Particles collide with one floor plane only, cannot spawn other particles on the GPU, are not sorted
-  and are not softened where they meet surfaces. Dead slots still cost a little vertex work.
+- Particles are not sorted, collide with planes only (not with meshes), and large overlapping
+  mist is limited by blending at full resolution.
 
 ## Screenshots
 
