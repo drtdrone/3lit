@@ -75,6 +75,7 @@ All scenes are built in code; no asset files are needed.
 | `sky_fog` | Sky and fog through a day cycle (`set_lighting`) |
 | `shadows` | Near and far shadow cascades with a moving sun |
 | `instancing` | 20 000 cubes with per-instance colour |
+| `instance_alpha` | Instances fading on their own: blended discs (alpha multiplies) and alpha-cut blades (per-pixel dither) |
 | `streaming` | Tiles uploaded nearest first and dropped out of range (`add_group`, `remove_group`) |
 | `lod_impostor` | 6000 trees that switch to baked impostors in the distance |
 | `water_grass` | A lake and a river, with grass near the camera (`set_grass`) |
@@ -94,7 +95,7 @@ the frame time and the GPU time of each pass.
 
 | Module | Contents |
 |---|---|
-| `render::Renderer` | `new_window`, `start_window` (build on a worker thread), `new_headless`; `set_scene`, `clear_scene`, `frame`, `resize`, `set_scale`; part handles (`part`, `update_instances`, `update_instance_colors`, `add_part`, `remove_part`); streaming groups (`add_group`, `add_group_urgent`, `remove_group`, `group_state`, `set_upload_budget`); `set_lighting`, `set_lights`, `set_clouds`, `set_grass`, `set_scene_copy`; particles (`add_particles`, `emit_particles`, `advance_particles`, `set_particle_look`, `set_particle_forces`, `set_particle_planes`, `set_particle_splash`, `remove_particles`); `draw_stats`, `gpu_pass` |
+| `render::Renderer` | `new_window`, `start_window` (build on a worker thread), `new_headless`; `set_scene`, `clear_scene`, `frame`, `resize`, `set_scale`; part handles (`part`, `update_instances`, `update_instance_colors`, `update_instance_alpha` (fades blended, alpha-cut and alpha-to-coverage materials; below 0.5 no shadow), `add_part`, `remove_part`); streaming groups (`add_group`, `add_group_urgent`, `remove_group`, `group_state`, `set_upload_budget`); `set_lighting`, `set_lights`, `set_clouds`, `set_grass`, `set_scene_copy`; particles (`add_particles`, `emit_particles`, `advance_particles`, `set_particle_look`, `set_particle_forces`, `set_particle_planes`, `set_particle_splash`, `remove_particles`); `draw_stats`, `gpu_pass` |
 | `scene` | `Scene`, `Part`, `Prim`, `Vertex`, `Material`, `Image`, `Env` (sun, sky, fog, shadows), `Light` and `Spot` (dynamic point and spot lights), `CloudNoise`, `GrassField`, `ImpBake` |
 | `options` | `Options` (vsync, latency, quality, resolution scale, backends), `Tune` (feature switches; defaults are the normal behaviour), `Diag` (diagnostics, all off by default) |
 | `particles` | `Spawn`, `Look` (size, colour, stretch, lit, additive, soft, refract), `Forces` (acceleration, wind, linear drag, quadratic drag, floor, optional `Breakup`), `Breakup` (distance flown, drag share before it, sideways kick), `Plane` (point, normal, bounce, friction, optional rectangle, splash), `Splash` (target system, mean count, speed share, spread, reflected or along the surface, speed off the surface, start radius, life, size; `Splash::new`), `MAX_PLANES`, `MAX_SPLASH`, `ParticlesId` |

@@ -154,6 +154,69 @@ fn golden_particles_refract() {
     });
 }
 
+/// Instance alpha: three rows of six boxes fading 1 → 0 left to right — blended (alpha multiplies), alpha-cut (per-pixel dither),
+/// opaque (ignored) — over a striped ground so the blended row shows what is behind it
+fn fades() -> (Scene, View) {
+    let mut sc = Scene::default();
+    let (cv, ci) = cube();
+    let stripes: Vec<Mat4> = (0..12).map(|k| Mat4::from_scale_rotation_translation(Vec3::new(1.0, 30.0, 0.2), Quat::IDENTITY, Vec3::new(k as f32 * 2.0 - 11.0, 4.0, -0.05))).collect();
+    sc.parts.push(Part::new("ground", cv.clone(), ci.clone(), Material { base: [0.3, 0.32, 0.3, 1.0], ..Default::default() }, vec![Mat4::from_scale_rotation_translation(Vec3::new(80.0, 80.0, 0.2), Quat::IDENTITY, Vec3::new(0.0, 0.0, -0.1))]));
+    sc.parts.push(Part::new("stripes", cv.clone(), ci.clone(), Material { base: [0.9, 0.9, 0.85, 1.0], ..Default::default() }, stripes));
+    let row = |y: f32| (0..6).map(|k| Mat4::from_scale_rotation_translation(Vec3::new(1.6, 1.6, 1.6), Quat::IDENTITY, Vec3::new(k as f32 * 2.4 - 6.0, y, 0.9))).collect::<Vec<_>>();
+    sc.parts.push(Part::new("blended", cv.clone(), ci.clone(), Material { base: [0.95, 0.45, 0.1, 1.0], blend: true, ..Default::default() }, row(0.0)));
+    sc.parts.push(Part::new("cut", cv.clone(), ci.clone(), Material { base: [0.2, 0.55, 0.95, 1.0], cut: 0.5, ..Default::default() }, row(4.0)));
+    sc.parts.push(Part::new("opaque", cv, ci, Material { base: [0.35, 0.8, 0.3, 1.0], ..Default::default() }, row(8.0)));
+    (sc, view(Vec3::new(0.0, -10.0, 9.0), Vec3::new(0.0, 4.0, 0.0)))
+}
+const FADE: [f32; 6] = [1.0, 0.8, 0.6, 0.4, 0.2, 0.0];
+fn fades_each(r: &mut Renderer, k: u32) {
+    if k > 0 { return; }
+    for name in ["blended", "cut", "opaque"] { let id = r.part(name).expect("part"); r.update_instance_alpha(id, 0, &FADE); }
+}
+
+#[test]
+fn golden_instance_alpha() { check_with("instance_alpha", fades(), &[], fades_each); }
+
+/// Mean of (colour channel − the strongest other channel) in a 9x9 window around each box of a row (projected box centres)
+fn row_strength(img: &image::RgbaImage, v: &View, y: f32, ch: usize) -> Vec<f32> {
+    (0..6).map(|k| {
+        let c = v.view_proj * glam::Vec4::new(k as f32 * 2.4 - 6.0, y, 1.7, 1.0);
+        let (sx, sy) = (((c.x / c.w) * 0.5 + 0.5) * W as f32, (0.5 - (c.y / c.w) * 0.5) * H as f32);
+        let mut sum = 0.0;
+        for dy in -4..=4 { for dx in -4..=4 {
+            let p = img.get_pixel((sx as i32 + dx) as u32, (sy as i32 + dy) as u32);
+            let o = (0..3).filter(|&i| i != ch).map(|i| p[i] as f32).fold(0.0, f32::max);
+            sum += p[ch] as f32 - o;
+        } }
+        sum / 81.0
+    }).collect()
+}
+
+/// Instance alpha on blended, alpha-cut and alpha-to-coverage (MSAA) materials: what shows of each box falls with its alpha
+/// and is gone at 0; opaque boxes ignore it
+#[test]
+fn instance_alpha_fades() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for a2c in [false, true] {
+        let mut o = Options::default();
+        o.tune.msaa = Some(a2c); o.diag.alpha_to_coverage = a2c;
+        let (sc, v) = fades();
+        let mut r = Renderer::new_headless((W, H), &o).expect("renderer");
+        r.set_scene(&sc);
+        let out = std::env::temp_dir().join(format!("trilit_instance_alpha_{a2c}.png"));
+        for k in 0..8 { fades_each(&mut r, k); r.frame(Some(&v), None, (k == 7).then_some(out.as_path())).expect("frame"); }
+        let img = image::open(&out).expect("shot").to_rgba8();
+        let (blend, cut, opaque) = (row_strength(&img, &v, 0.0, 0), row_strength(&img, &v, 4.0, 2), row_strength(&img, &v, 8.0, 1));
+        eprintln!("a2c {a2c}: blended {blend:.0?} cut {cut:.0?} opaque {opaque:.0?}");
+        for (name, row) in [("blended", &blend), ("cut", &cut)] {
+            assert!(row[0] > 40.0 && row[5] < 0.15 * row[0], "{name} (a2c {a2c}): full box shows, alpha 0 is gone: {row:.0?}");
+            assert!(row.windows(2).all(|w| w[1] <= w[0] + 0.08 * row[0]), "{name} (a2c {a2c}): fades with alpha: {row:.0?}");
+            assert!(row[2] > 0.25 * row[0] && row[2] < 0.9 * row[0], "{name} (a2c {a2c}): alpha 0.6 is partly there: {row:.0?}");
+        }
+        assert!(opaque.iter().all(|x| (x - opaque[0]).abs() < 0.2 * opaque[0]), "opaque ignores alpha: {opaque:.0?}");
+    }
+}
+
 #[test]
 fn golden_particles() { let mut ids = None; check_with("particles", boxes(), &[], |r, k| golden_particles_each(r, k, &mut ids)); }
 

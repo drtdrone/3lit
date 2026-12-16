@@ -959,6 +959,16 @@ impl Renderer {
         for (k, c) in cols.iter().enumerate() { if let Some(d) = p.data.get_mut(o + k) { d[16] = c[0]; d[17] = c[1]; d[18] = c[2]; } }
         p.moving = true;
     }
+    /// Change only instance alpha offset.. (1 = as uploaded). Fades standard-material instances: blended materials multiply their alpha,
+    /// alpha-cut materials dither it per pixel, alpha-to-coverage materials scale their coverage; opaque materials ignore it.
+    /// Below 0.5 the instance stops casting shadows. Only the changed range is packed into the next frame's upload
+    pub fn update_instance_alpha(&mut self, id: PartId, offset: u32, alpha: &[f32]) {
+        let Some(sc) = &mut self.scene else { return };
+        let Some(p) = sc.parts.get_mut(id.idx as usize).filter(|p| p.gen == id.gen && id.gen != 0) else { return };
+        let o = offset as usize;
+        for (k, a) in alpha.iter().enumerate() { if let Some(d) = p.data.get_mut(o + k) { d[19] = a.clamp(0.0, 1.0); } }
+        p.moving = true;
+    }
     /// Change the instance count (parts that borrow instances per cell on a shared mesh: cell forests). Added instances are hidden (zero-scale matrix). Mesh and material are unchanged;
     /// only the instance array and visible-instance buffer are reallocated, so call it rarely and outside a frame (allocates)
     pub fn set_instance_count(&mut self, id: PartId, n: u32) {

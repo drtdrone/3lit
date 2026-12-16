@@ -220,7 +220,8 @@ fn vs(v: VIn) -> VOut {
   o.wpos = w.xyz;
   o.nrm = (m * vec4<f32>(v.nrm, 0.0)).xyz; // no object scale (objects are assumed to have rotation and translation only)
   o.uv = v.uv;
-  o.col = v.col * vec4<f32>(v.icol.rgb, 1.0);
+  // Instance alpha (icol.a) fades standard-material instances: multiplies alpha on blended materials, dithers alpha-cut ones, scales coverage under alpha-to-coverage
+  o.col = v.col * vec4<f32>(v.icol.rgb, select(1.0, v.icol.a, mmode() < 0.5));
   if (mmode() > 2.5 && mmode() < 3.5) {
     // heightmap terrain: vertex color = (color outside grass, grass fraction), uv.x = large mountain shadow (blended in at 140-200 m outside the shadow map). Grass pattern tile is 10 m
     let f = 1.0 - 0.5 * v.uv.x * smoothstep(140.0, 200.0, distance(w.xyz, fr.cam.xyz));
@@ -364,7 +365,7 @@ fn fs_cut_pre(i: VOut) -> @location(0) vec4<f32> {
     return vec4<f32>(0.0);
   }
   let a = surface(mat.base * i.col, i.uv, i.lp, i.ln, i.vo).a;
-  if (leaf_alpha(i, a) < mat.flags.w) { discard; }
+  if (leaf_alpha(i, a / fade(i)) < mat.flags.w || faded(i)) { discard; }
   if (mmode() > 0.5 && mmode() < 2.5 && swap_noise(i.clip.xy) >= i.vo.x) { discard; }
   return vec4<f32>(0.0);
 }
@@ -382,18 +383,21 @@ fn fs_cut(i: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
     return vec4<f32>(fog_mix(sunlit(t.rgb, normalize(i.nrm), i.wpos), i.wpos), 1.0);
   }
   let c = shade(i, ff);
-  if (leaf_alpha(i, c.a) < mat.flags.w) { discard; }
+  if (leaf_alpha(i, c.a / fade(i)) < mat.flags.w || faded(i)) { discard; }
   if (mmode() > 0.5 && mmode() < 2.5 && swap_noise(i.clip.xy) >= i.vo.x) { discard; }
   return c;
 }
 
+// Instance fade of a standard material (vertex alpha x instance alpha; 1 for other kinds). Alpha-cut materials dither it per pixel
+fn fade(i: VOut) -> f32 { if (mmode() < 0.5) { return max(i.col.a, 1e-4); } return 1.0; }
+fn faded(i: VOut) -> bool { return mmode() < 0.5 && i.col.a < 1.0 && swap_noise(i.clip.xy) >= i.col.a; }
 // Under MSAA instead of alpha cut: sharpen alpha to a one-pixel-wide ramp around the threshold for sample coverage (same form as alpha-to-coverage).
 // No discard, so Apple GPU hidden surface removal is less disrupted
 fn a2c(a: f32) -> f32 { return clamp((a - mat.flags.w) / max(fwidth(a), 1e-4) + 0.5, 0.0, 1.0); }
 @fragment
 fn fs_a2c(i: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
   let c = shade(i, ff);
-  return vec4<f32>(c.rgb, a2c(leaf_alpha(i, c.a)));
+  return vec4<f32>(c.rgb, a2c(leaf_alpha(i, c.a / fade(i))) * fade(i));
 }
 
 @fragment
@@ -534,12 +538,18 @@ struct ShOut { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> };
 @vertex
 fn vs_spot_shadow(v: VIn) -> ShOut {
   let m = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
-  var o: ShOut; o.clip = spot_cam * (m * vec4<f32>(v.pos, 1.0)); o.uv = v.uv; return o;
+  var o: ShOut; o.clip = spot_cam * (m * vec4<f32>(v.pos, 1.0)); o.uv = v.uv;
+  if (faded_out(v)) { o.clip = vec4<f32>(0.0, 0.0, -2.0, 1.0); }
+  return o;
 }
+// Instances faded below half alpha stop casting shadows (a shadow map has no partial cover)
+fn faded_out(v: VIn) -> bool { return mmode() < 0.5 && v.icol.a < 0.5; }
 @vertex
 fn vs_shadow(v: VIn) -> ShOut {
   let m = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
-  var o: ShOut; o.clip = fr.shadow_vp * (m * vec4<f32>(v.pos, 1.0)); o.uv = v.uv; return o;
+  var o: ShOut; o.clip = fr.shadow_vp * (m * vec4<f32>(v.pos, 1.0)); o.uv = v.uv;
+  if (faded_out(v)) { o.clip = vec4<f32>(0.0, 0.0, -2.0, 1.0); }
+  return o;
 }
 @fragment
 fn fs_shadow(i: ShOut) {
