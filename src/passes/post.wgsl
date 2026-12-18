@@ -1,0 +1,140 @@
+// Post-processing shaders:
+// 1. MSAA 4x depth resolve (reverse-Z max depth) so set_scene_copy(true) works with MSAA enabled.
+// 2. HDR bloom extract + separable Gaussian blur (quarter-res ping-pong).
+// 3. Final composite: bloom add, exposure, tone mapping (None / Reinhard / ACES / AgX), and optional FXAA.
+
+struct VOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_full(@builtin(vertex_index) k: u32) -> VOut {
+  let q = vec2<f32>(f32((k << 1u) & 2u), f32(k & 2u));
+  var o: VOut;
+  o.pos = vec4<f32>(q * 2.0 - 1.0, 0.0, 1.0);
+  o.uv = vec2<f32>(q.x, 1.0 - q.y);
+  return o;
+}
+
+// --- MSAA 4x depth resolve (group 0 binding 0 = texture_depth_multisampled_2d) ---
+@group(0) @binding(0) var t_ms_depth: texture_depth_multisampled_2d;
+
+@fragment
+fn fs_depth_resolve(i: VOut) -> @builtin(frag_depth) f32 {
+  let px = vec2<i32>(i.pos.xy);
+  let d0 = textureLoad(t_ms_depth, px, 0);
+  let d1 = textureLoad(t_ms_depth, px, 1);
+  let d2 = textureLoad(t_ms_depth, px, 2);
+  let d3 = textureLoad(t_ms_depth, px, 3);
+  // Reverse-Z: larger depth is nearer; max preserves the nearest opaque surface without background bleed.
+  return max(max(d0, d1), max(d2, d3));
+}
+
+// --- Post-processing uniforms & textures ---
+struct PostU {
+  p0: vec4<f32>, // (exposure, bloom_strength, bloom_threshold, tone_map: 0 none, 1 reinhard, 2 aces, 3 agx)
+  p1: vec4<f32>, // (fxaa_on, inv_w, inv_h, blur_dir_x)
+  p2: vec4<f32>, // (blur_dir_y, 0, 0, 0)
+};
+
+@group(0) @binding(0) var t_src: texture_2d<f32>;
+@group(0) @binding(1) var s_lin: sampler;
+@group(0) @binding(2) var t_bloom: texture_2d<f32>;
+@group(0) @binding(3) var<uniform> pu: PostU;
+
+fn luma(c: vec3<f32>) -> f32 {
+  return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+@fragment
+fn fs_bloom_extract(i: VOut) -> @location(0) vec4<f32> {
+  let c = max(textureSampleLevel(t_src, s_lin, i.uv, 0.0).rgb, vec3<f32>(0.0));
+  let br = max(c.r, max(c.g, c.b));
+  let thresh = pu.p0.z;
+  let soft = clamp((br - thresh + 0.25) / 0.5, 0.0, 1.0);
+  let contrib = max(br - thresh, 0.0) + soft * soft * 0.125;
+  let w = contrib / max(br, 1e-4);
+  return vec4<f32>(c * w, 1.0);
+}
+
+@fragment
+fn fs_bloom_blur(i: VOut) -> @location(0) vec4<f32> {
+  let dir = vec2<f32>(pu.p1.w, pu.p2.x) * vec2<f32>(pu.p1.y, pu.p1.z);
+  var acc = textureSampleLevel(t_src, s_lin, i.uv, 0.0).rgb * 0.227027;
+  acc += (textureSampleLevel(t_src, s_lin, i.uv + dir * 1.384615, 0.0).rgb + textureSampleLevel(t_src, s_lin, i.uv - dir * 1.384615, 0.0).rgb) * 0.316216;
+  acc += (textureSampleLevel(t_src, s_lin, i.uv + dir * 3.230769, 0.0).rgb + textureSampleLevel(t_src, s_lin, i.uv - dir * 3.230769, 0.0).rgb) * 0.070270;
+  return vec4<f32>(acc, 1.0);
+}
+
+fn tonemap(x: vec3<f32>, mode: f32) -> vec3<f32> {
+  let c = max(x, vec3<f32>(0.0));
+  if (mode < 0.5) { return c; }
+  if (mode < 1.5) {
+    // Reinhard
+    return c / (vec3<f32>(1.0) + c);
+  }
+  if (mode < 2.5) {
+    // ACES Filmic (Narkowicz)
+    return clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+  }
+  // AgX-inspired neutral filmic curve (preserves hue under bright saturation)
+  let inset = mat3x3<f32>(
+    vec3<f32>(0.842479, 0.042328, 0.042376),
+    vec3<f32>(0.078434, 0.878469, 0.078434),
+    vec3<f32>(0.079224, 0.079166, 0.879143),
+  );
+  let outset = mat3x3<f32>(
+    vec3<f32>(1.196879, -0.052897, -0.052972),
+    vec3<f32>(-0.098021, 1.151903, -0.098043),
+    vec3<f32>(-0.099030, -0.098961, 1.151074),
+  );
+  var v = max(inset * c, vec3<f32>(1e-6));
+  v = clamp((log2(v) + 12.47393) / 16.5, vec3<f32>(0.0), vec3<f32>(1.0));
+  let v2 = v * v;
+  let v4 = v2 * v2;
+  v = 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;
+  return clamp(outset * v, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn grade_at(uv: vec2<f32>) -> vec3<f32> {
+  var c = textureSampleLevel(t_src, s_lin, uv, 0.0).rgb;
+  if (pu.p0.y > 0.0) {
+    c += textureSampleLevel(t_bloom, s_lin, uv, 0.0).rgb * pu.p0.y;
+  }
+  return tonemap(c * pu.p0.x, pu.p0.w);
+}
+
+@fragment
+fn fs_composite(i: VOut) -> @location(0) vec4<f32> {
+  let center = grade_at(i.uv);
+  if (pu.p1.x < 0.5) {
+    return vec4<f32>(center, 1.0);
+  }
+  // FXAA 3.11 style luma-directed edge anti-aliasing
+  let d = vec2<f32>(pu.p1.y, pu.p1.z);
+  let nw = grade_at(i.uv + vec2<f32>(-d.x, -d.y));
+  let ne = grade_at(i.uv + vec2<f32>( d.x, -d.y));
+  let sw = grade_at(i.uv + vec2<f32>(-d.x,  d.y));
+  let se = grade_at(i.uv + vec2<f32>( d.x,  d.y));
+  let l_m  = luma(center);
+  let l_nw = luma(nw);
+  let l_ne = luma(ne);
+  let l_sw = luma(sw);
+  let l_se = luma(se);
+  let l_min = min(l_m, min(min(l_nw, l_ne), min(l_sw, l_se)));
+  let l_max = max(l_m, max(max(l_nw, l_ne), max(l_sw, l_se)));
+  if (l_max - l_min < max(0.0312, l_max * 0.125)) {
+    return vec4<f32>(center, 1.0);
+  }
+  var dir = vec2<f32>(-((l_nw + l_ne) - (l_sw + l_se)), (l_nw + l_sw) - (l_ne + l_se));
+  let dir_reduce = max((l_nw + l_ne + l_sw + l_se) * 0.03125, 1.0 / 128.0);
+  let rcp = 1.0 / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
+  dir = clamp(dir * rcp, vec2<f32>(-8.0), vec2<f32>(8.0)) * d;
+
+  let rgb_a = 0.5 * (grade_at(i.uv + dir * (1.0 / 3.0 - 0.5)) + grade_at(i.uv + dir * (2.0 / 3.0 - 0.5)));
+  let rgb_b = rgb_a * 0.5 + 0.25 * (grade_at(i.uv + dir * -0.5) + grade_at(i.uv + dir * 0.5));
+  let l_b = luma(rgb_b);
+  let out_c = select(rgb_b, rgb_a, l_b < l_min || l_b > l_max);
+  return vec4<f32>(out_c, 1.0);
+}

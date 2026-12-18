@@ -4,6 +4,7 @@ pub(crate) mod impostor;
 pub(crate) mod mip;
 pub(crate) mod bundle;
 pub(crate) mod lights;
+pub(crate) mod post;
 pub(crate) mod scene;
 pub(crate) mod shadow;
 

@@ -51,12 +51,56 @@ pub struct Tune {
     pub particle_sort: bool,
     /// Depth-buffer scene collision for particle systems with `Forces::depth_collision != 0`
     pub particle_depth_collision: bool,
+    /// Post-processing settings (HDR bloom, tone mapping, FXAA). All off by default for 100% backward compatibility
+    pub post: Post,
+}
+
+/// Post-processing tone mapping operator.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ToneMap {
+    /// No tone mapping (linear values pass straight to the sRGB surface)
+    #[default]
+    None,
+    /// Reinhard luminance compression
+    Reinhard,
+    /// ACES Filmic (Narkowicz approximation)
+    Aces,
+    /// AgX-inspired neutral filmic curve
+    Agx,
+}
+
+/// Post-processing pipeline settings (all off by default).
+/// Enabling any option routes the scene through an HDR `Rgba16Float` target and runs Bloom -> ToneMap -> FXAA in the Blit pass.
+#[derive(Clone, Copy, Debug)]
+pub struct Post {
+    pub tone_map: ToneMap,
+    /// Linear exposure multiplier before tone mapping (default 1.0)
+    pub exposure: f32,
+    /// Bloom intensity (0.0 = off, typical 0.05..0.3)
+    pub bloom: f32,
+    /// Linear HDR brightness threshold where bloom starts (default 1.0)
+    pub bloom_threshold: f32,
+    /// Fast Approximate Anti-Aliasing (FXAA) on the final display output
+    pub fxaa: bool,
+}
+
+impl Default for Post {
+    fn default() -> Self {
+        Self { tone_map: ToneMap::None, exposure: 1.0, bloom: 0.0, bloom_threshold: 1.0, fxaa: false }
+    }
+}
+
+impl Post {
+    /// True when any post-processing stage is enabled.
+    pub fn active(&self) -> bool {
+        self.tone_map != ToneMap::None || (self.exposure - 1.0).abs() > 1e-4 || self.bloom > 0.0 || self.fxaa
+    }
 }
 
 impl Default for Tune {
     fn default() -> Self {
         Tune { cull: true, cut_pre: true, px_cull: true, lod: true, lod_px: 0.5, lod_normal_weight: 0.3, material_pipelines: true, blend: true, shadows: true,
-            msaa: None, shadow_size: None, macro_layers: None, uncapped: true, late_acquire: false, scene_copy: false, cloud_taa: true, bundles: false, light_clusters: true, pbr: true, skinning: true, particle_sort: true, particle_depth_collision: true }
+            msaa: None, shadow_size: None, macro_layers: None, uncapped: true, late_acquire: false, scene_copy: false, cloud_taa: true, bundles: false, light_clusters: true, pbr: true, skinning: true, particle_sort: true, particle_depth_collision: true, post: Post::default() }
     }
 }
 

@@ -117,7 +117,7 @@ pub(crate) struct Draw { pub(crate) vb: wgpu::Buffer, pub(crate) lods: Vec<(wgpu
     /// Blends in display space (Material::display): drawn in the display pass, not in blend_order
     pub(crate) disp: bool }
 
-pub use crate::options::{Diag, Options, Tune};
+pub use crate::options::{Diag, Options, Post, ToneMap, Tune};
 
 /// Camera passed each frame (ENU). focus = shadow box center (usually the followed target)
 pub struct View { pub view_proj: Mat4, pub eye: Vec3, pub fwd: Vec3, pub focus: Vec3, pub fov_y: f32 }
@@ -241,6 +241,10 @@ pub struct Renderer {
     pub lat: Vec<f32>,
     lat_n: u32,
     timer: Option<GpuTimer>,
+    /// Post-processing & MSAA depth resolve pass (passes/post.rs)
+    post: crate::passes::post::PostPass,
+    /// Scene draw target format (Rgba16Float when HDR post-processing is enabled at startup, else surface format)
+    scene_fmt: wgpu::TextureFormat,
     /// Resolution scale (0.5~1), device scale (Retina 2), scene draw size
     scale: f32,
     dpr: f32,
@@ -256,7 +260,7 @@ struct Targets { ms: Option<wgpu::TextureView>,
     grab: Option<GrabTex>,
     /// group(2) scene copy (when off, a 1-pixel empty texture)
     scene_bg: wgpu::BindGroup }
-struct GrabTex { color: wgpu::Texture, depth: wgpu::Texture, color_copy: wgpu::Texture, depth_copy: wgpu::Texture, depth_copy_v: wgpu::TextureView }
+struct GrabTex { color: wgpu::Texture, depth: wgpu::Texture, color_copy: wgpu::Texture, depth_copy: wgpu::Texture, depth_copy_v: wgpu::TextureView, msaa_depth_bg: Option<wgpu::BindGroup> }
 
 /// What is needed to build scene pipelines (per-material pipelines are added at scene upload)
 #[derive(Clone)]
@@ -302,9 +306,8 @@ fn make_pipe(device: &wgpu::Device, kit: &PipeKit, k: usize, consts: &[(&str, f6
         }
 
 #[allow(clippy::too_many_arguments)]
-/// grab = scene copy (only without MSAA): draw the scene to a single-sample image (off) so it can be copied, and output depth too
-fn make_targets(device: &wgpu::Device, format: wgpu::TextureFormat, out_size: (u32, u32), rs: (u32, u32), msaa: u32, bgl: &wgpu::BindGroupLayout, smp: &wgpu::Sampler, late: bool, grab_bgl: &wgpu::BindGroupLayout, grab: bool) -> Targets {
-    let grab = grab && msaa == 1;
+/// grab = scene copy (works with or without MSAA): draw the scene to an offscreen single-sample (or MSAA-resolved) image so color and depth can be copied for refraction/soft particles
+fn make_targets(device: &wgpu::Device, out_format: wgpu::TextureFormat, format: wgpu::TextureFormat, out_size: (u32, u32), rs: (u32, u32), msaa: u32, bgl: &wgpu::BindGroupLayout, smp: &wgpu::Sampler, late: bool, grab_bgl: &wgpu::BindGroupLayout, grab: bool, post_on: bool, post: &crate::passes::post::PostPass) -> Targets {
     let size = wgpu::Extent3d { width: rs.0, height: rs.1, depth_or_array_layers: 1 };
     // Colour targets also get a non-sRGB view format (display-space blending pass, Material::display)
     let vf = [format.remove_srgb_suffix()];
@@ -314,11 +317,13 @@ fn make_targets(device: &wgpu::Device, format: wgpu::TextureFormat, out_size: (u
     let (cs, tb) = (wgpu::TextureUsages::COPY_SRC, wgpu::TextureUsages::TEXTURE_BINDING);
     let ms_t = (msaa > 1).then(|| tex(format, "msaa", msaa, ra, size));
     let (ms, ms_u) = (ms_t.as_ref().map(|t| t.create_view(&Default::default())), ms_t.as_ref().map(unorm_view));
-    let depth_tex = tex(DEPTH, "depth", msaa, if grab { ra | cs } else { ra }, size);
+    let depth_usage = if grab { if msaa > 1 { ra | tb } else { ra | cs } } else { ra };
+    let depth_tex = tex(DEPTH, "depth", msaa, depth_usage, size);
     let depth = depth_tex.create_view(&Default::default());
     let mut off_tex = None;
     let mut off_u = None;
-    let off = (late || rs != out_size || grab).then(|| {
+    let need_off = late || rs != out_size || grab || post_on || format != out_format;
+    let off = need_off.then(|| {
         let t = tex(format, "scene", 1, if grab { ra | tb | cs } else { ra | tb }, size);
         let v = t.create_view(&Default::default());
         off_u = Some(unorm_view(&t));
@@ -329,12 +334,13 @@ fn make_targets(device: &wgpu::Device, format: wgpu::TextureFormat, out_size: (u
     });
     let csize = if grab { size } else { wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 } };
     let cd = wgpu::TextureUsages::COPY_DST;
-    let (color_copy, depth_copy) = (tex(format, "scene-copy", 1, tb | cd, csize), tex(DEPTH, "scene-depth-copy", 1, tb | cd, csize));
+    let (color_copy, depth_copy) = (tex(format, "scene-copy", 1, tb | cd, csize), tex(DEPTH, "scene-depth-copy", 1, if grab && msaa > 1 { tb | cd | ra } else { tb | cd }, csize));
     let depth_copy_v = depth_copy.create_view(&Default::default());
     let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("scene-copy"), layout: grab_bgl, entries: &[
         wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&color_copy.create_view(&Default::default())) },
         wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&depth_copy_v) }] });
-    let grab = grab.then(|| GrabTex { color: off_tex.expect("scene copy texture"), depth: depth_tex, color_copy, depth_copy, depth_copy_v });
+    let msaa_depth_bg = (grab && msaa > 1).then(|| post.make_depth_resolve_bg(device, &depth));
+    let grab = grab.then(|| GrabTex { color: off_tex.expect("scene copy texture"), depth: depth_tex, color_copy, depth_copy, depth_copy_v, msaa_depth_bg });
     Targets { ms, ms_u, off_u, depth, off, grab, scene_bg }
 }
 /// Non-sRGB view of an sRGB colour target: blending on it happens on the stored (display) values
@@ -533,6 +539,7 @@ impl Renderer {
     fn build(adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue, target: Target, tinfo: String, opt: &Options, desc: Option<Desc>, progress: Option<&Progress>) -> Result<Self, crate::Error> {
         let desc = desc.unwrap_or(Desc { format: target.format(), size: target.size(), dpr: target.dpr(), late: target.late() });
         let format = desc.format;
+        let scene_fmt = if opt.tune.post.active() { wgpu::TextureFormat::Rgba16Float } else { format };
         if let Some(p) = progress { p.set(Stage::Shaders, 14 + 3); }
         let ai = adapter.get_info();
         let mut quality = crate::quality::pick(&opt.quality, &ai.name);
@@ -591,7 +598,7 @@ impl Renderer {
         let sky_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sky"), layout: Some(&layout),
             vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_sky"), compilation_options: Default::default(), buffers: &[] },
-            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_sky"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_sky"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: scene_fmt, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
             primitive: Default::default(),
             depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
             multisample: wgpu::MultisampleState { count: msaa, ..Default::default() }, multiview_mask: None, cache: None,
@@ -629,7 +636,7 @@ impl Renderer {
             wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &spot_buf, offset: 0, size: wgpu::BufferSize::new(64) }) },
             wgpu::BindGroupEntry { binding: 23, resource: joint_buf.as_entire_binding() },
         ] });
-        let kit = PipeKit { shader, layout, format, msaa, a2c: opt.diag.alpha_to_coverage };
+        let kit = PipeKit { shader, layout, format: scene_fmt, msaa, a2c: opt.diag.alpha_to_coverage };
         let none: [(&str, f64); 0] = [];
         // Build the 14 base pipelines concurrently: DX12 FXC takes 4~5 s each, so building them in sequence takes over 1 minute to first frame (measured on Windows)
         let pipes = std::thread::scope(|sc| {
@@ -662,9 +669,10 @@ impl Renderer {
         let white = mk_1x1("white", wgpu::TextureFormat::Rgba8UnormSrgb, &[255, 255, 255, 255]);
         let white_lin = mk_1x1("white-lin", wgpu::TextureFormat::Rgba8Unorm, &[255, 255, 255, 255]);
         let flat_nrm = mk_1x1("flat-nrm", wgpu::TextureFormat::Rgba8Unorm, &[128, 128, 255, 255]);
-        let tg = make_targets(&device, format, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab);
+        let post = crate::passes::post::PostPass::new(&device, &queue, format, DEPTH);
+        let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.post.active(), &post);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, scene_fmt, scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -708,14 +716,14 @@ impl Renderer {
     pub fn set_grass(&mut self, field: Option<&crate::scene::GrassField>) {
         let outdoor = self.scene.as_ref().is_some_and(|s| s.outdoor);
         let msaa = if self.quality.msaa { MSAA } else { 1 };
-        self.grass = match (outdoor, field) { (true, Some(f)) => crate::grass::Grass::new(&self.device, &self.queue, f, self.quality.name, &self.frame_bgl, self.target.format(), msaa, DEPTH, &self.shader_src), _ => None };
+        self.grass = match (outdoor, field) { (true, Some(f)) => crate::grass::Grass::new(&self.device, &self.queue, f, self.quality.name, &self.frame_bgl, self.scene_fmt, msaa, DEPTH, &self.shader_src), _ => None };
         if self.diag.verbose { println!("grass: {}", if self.grass.is_some() { "on" } else { "off" }); }
     }
     /// Enable volumetric clouds (after scene upload). Disabled if there is no noise (None, coverage 0), quality tier low, or indoor
     pub fn set_clouds(&mut self, noise: Option<&crate::scene::CloudNoise>) {
         let outdoor = self.scene.as_ref().is_some_and(|s| s.outdoor);
         let msaa = if self.quality.msaa { MSAA } else { 1 };
-        self.clouds = match (outdoor, noise) { (true, Some(n)) => crate::clouds::Clouds::new(&self.device, &self.queue, n, self.quality.name, self.target.format(), msaa, DEPTH, self.tune.cloud_taa), _ => None };
+        self.clouds = match (outdoor, noise) { (true, Some(n)) => crate::clouds::Clouds::new(&self.device, &self.queue, n, self.quality.name, self.scene_fmt, msaa, DEPTH, self.tune.cloud_taa), _ => None };
         if self.diag.verbose { println!("volumetric clouds: {}", if self.clouds.is_some() { "on" } else { "off" }); }
     }
 
@@ -1235,7 +1243,7 @@ impl Renderer {
     fn retarget(&mut self) {
         let (w, h) = self.target.size();
         self.rsize = crate::quality::render_size(w, h, self.dpr, &self.quality, self.scale);
-        self.tg = make_targets(&self.device, self.target.format(), (w, h), self.rsize, if self.quality.msaa { MSAA } else { 1 }, &self.blit_bgl, &self.s_lin, self.target.late(), &self.grab_bgl, self.grab);
+        self.tg = make_targets(&self.device, self.target.format(), self.scene_fmt, (w, h), self.rsize, if self.quality.msaa { MSAA } else { 1 }, &self.blit_bgl, &self.s_lin, self.target.late(), &self.grab_bgl, self.grab, self.tune.post.active(), &self.post);
         self.particles.invalidate_sim_bg();
         if let Some(sc) = &mut self.scene { sc.bundles = None; } // scene copy bind group (group 2) changes
     }
@@ -1277,8 +1285,14 @@ impl Renderer {
         if let Some(sc) = &mut self.scene { let on = sc.frame_u.sun_col[3] > 0.5; light_u(&mut sc.frame_u, e, on); }
     }
     /// Toggle scene copy after opaque: when on, blended materials can read group(2) color and depth copies (water refraction and thickness, heat haze).
-    /// Not enabled at quality tiers that use MSAA. When off, the pass is not split, so it costs nothing
+    /// Works both with and without MSAA (resolving MSAA depth when MSAA is active). When off, the pass is not split, so it costs nothing
     pub fn set_scene_copy(&mut self, on: bool) { if self.grab != on { self.grab = on; self.retarget(); } }
+    /// Update post-processing settings (tone mapping, exposure, bloom, FXAA) at runtime
+    pub fn set_post(&mut self, post: Post) {
+        let was = self.tune.post.active();
+        self.tune.post = post;
+        if was != post.active() { self.retarget(); }
+    }
     /// Scene copy is actually enabled
     pub fn scene_copy(&self) -> bool { self.tg.grab.is_some() }
     /// Scene draw size (resolution scale and quality tier cap applied)
@@ -1390,7 +1404,7 @@ impl Renderer {
                 if self.tune.bundles && self.device.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE) {
                     if sc.bundles.is_none() {
                         let s = crate::passes::bundle::Spec { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, sky: &self.sky_pipe, cut_pre: self.cut_pre, scene_bg: &self.tg.scene_bg,
-                            color: self.target.format(), depth: DEPTH, msaa: if self.quality.msaa { MSAA } else { 1 }, shadow_pipe: &self.shadow_pipe };
+                            color: self.scene_fmt, depth: DEPTH, msaa: if self.quality.msaa { MSAA } else { 1 }, shadow_pipe: &self.shadow_pipe };
                         sc.bundles = Some(crate::passes::bundle::Bundles::build(&self.device, sc, &s));
                     }
                     if let Some(mut b) = sc.bundles.take() { b.fill(&self.queue, sc); sc.bundles = Some(b); }
@@ -1437,12 +1451,12 @@ impl Renderer {
                             match &self.tg.ms_u { Some(m) => (m.clone(), Some(single_u)), None => (single_u, None) }
                         });
                         let res = crate::passes::scene::Res { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, disp_pipes: &self.disp_pipes, disp_target: disp_u.as_ref().map(|(c, r)| (c, r.as_ref())), sky: &self.sky_pipe, grass: self.grass.as_ref(), clouds: self.clouds.as_ref(), cut_pre: self.cut_pre, scene_bg: &self.tg.scene_bg, particles: (!self.particles.is_empty()).then_some(&self.particles) };
-                        let grab = self.tg.grab.as_ref().map(|g| crate::passes::scene::Grab { color: &g.color, depth: &g.depth, color_copy: &g.color_copy, depth_copy: &g.depth_copy });
+                        let grab = self.tg.grab.as_ref().map(|g| crate::passes::scene::Grab { color: &g.color, depth: &g.depth, color_copy: &g.color_copy, depth_copy: &g.depth_copy, msaa_resolve: g.msaa_depth_bg.as_ref().map(|bg| (&self.post, bg, &g.depth_copy_v)) });
                         crate::passes::scene::record(&mut enc, sc, &res, (cv, rv, st), &self.tg.depth, clear, if rep + 1 == reps { tw(Pass::Scene) } else { None }, grab);
                         }
                     }
                     Pass::Blit => {
-                        if let (Some((_, bg)), true) = (&self.tg.off, present) {
+                        if let (Some((off_v, bg)), true) = (&self.tg.off, present) {
                             if tex.is_none() {
                                 let done = std::mem::replace(&mut enc, self.device.create_command_encoder(&Default::default()));
                                 self.queue.submit(Some(done.finish()));
@@ -1452,10 +1466,14 @@ impl Renderer {
                                 tex = Some(t);
                             }
                             let out = &tex.as_ref().expect("surface").view;
-                            let mut bp = enc.begin_render_pass(&wgpu::RenderPassDescriptor { multiview_mask: None, label: Some("blit"),
-                                color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None, view: out, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
-                                depth_stencil_attachment: None, timestamp_writes: tw(Pass::Blit), occlusion_query_set: None });
-                            bp.set_pipeline(&self.blit_pipe); bp.set_bind_group(0, bg, &[]); bp.draw(0..3, 0..1);
+                            if self.tune.post.active() {
+                                self.post.record(&self.device, &self.queue, &mut enc, off_v, out, &self.s_lin, self.rsize, self.tune.post, tw(Pass::Blit));
+                            } else {
+                                let mut bp = enc.begin_render_pass(&wgpu::RenderPassDescriptor { multiview_mask: None, label: Some("blit"),
+                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None, view: out, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                                    depth_stencil_attachment: None, timestamp_writes: tw(Pass::Blit), occlusion_query_set: None });
+                                bp.set_pipeline(&self.blit_pipe); bp.set_bind_group(0, bg, &[]); bp.draw(0..3, 0..1);
+                            }
                         }
                     }
                 } }

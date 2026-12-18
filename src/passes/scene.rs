@@ -28,10 +28,16 @@ pub(crate) fn pick<'a>(pipes: &'a [wgpu::RenderPipeline], spec: &'a [wgpu::Rende
     dv.unwrap_or(match d.pso { Some(i) => &spec[i], None => &pipes[d.pipe + poff] })
 }
 
-/// Scene copy: drawn target (single-sample color, depth) -> copy
-pub(crate) struct Grab<'a> { pub color: &'a wgpu::Texture, pub depth: &'a wgpu::Texture, pub color_copy: &'a wgpu::Texture, pub depth_copy: &'a wgpu::Texture }
+/// Scene copy: drawn target (single-sample resolved color, depth) -> copy (supports MSAA via depth resolve pass)
+pub(crate) struct Grab<'a> {
+    pub color: &'a wgpu::Texture,
+    pub depth: &'a wgpu::Texture,
+    pub color_copy: &'a wgpu::Texture,
+    pub depth_copy: &'a wgpu::Texture,
+    pub msaa_resolve: Option<(&'a crate::passes::post::PostPass, &'a wgpu::BindGroup, &'a wgpu::TextureView)>,
+}
 
-/// color = (target, resolve target, store op): with MSAA, resolve the multisample target into a single-sample target. grab disables MSAA (blocked at creation)
+/// color = (target, resolve target, store op): with MSAA, resolve the multisample target into a single-sample target
 pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res, color: (&wgpu::TextureView, Option<&wgpu::TextureView>, wgpu::StoreOp), depth: &wgpu::TextureView, clear: [f64; 3], ts: Option<wgpu::RenderPassTimestampWrites>, grab: Option<Grab>) {
     let (cv, rv, st) = color;
     // A display pass follows: keep colour and depth for it
@@ -40,10 +46,11 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
     let begin = |enc: &mut wgpu::CommandEncoder, first: bool, ts: Option<wgpu::RenderPassTimestampWrites>| {
         let cl = if first { wgpu::LoadOp::Clear(wgpu::Color { r: clear[0], g: clear[1], b: clear[2], a: 1.0 }) } else { wgpu::LoadOp::Load };
         let dl = if first { wgpu::LoadOp::Clear(0.0) } else { wgpu::LoadOp::Load };
+        let cs = if first && grab.is_some() { wgpu::StoreOp::Store } else { st };
         let ds = if (first && grab.is_some()) || disp { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
         enc.begin_render_pass(&wgpu::RenderPassDescriptor { multiview_mask: None,
             label: Some(if first { "scene" } else { "scene-after-grab" }),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None, view: cv, resolve_target: rv, ops: wgpu::Operations { load: cl, store: st } })],
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None, view: cv, resolve_target: rv, ops: wgpu::Operations { load: cl, store: cs } })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: depth, depth_ops: Some(wgpu::Operations { load: dl, store: ds }), stencil_ops: None }),
             timestamp_writes: ts, occlusion_query_set: None,
         }).forget_lifetime()
@@ -103,7 +110,11 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
         drop(rp);
         let ext = g.color.size();
         enc.copy_texture_to_texture(g.color.as_image_copy(), g.color_copy.as_image_copy(), ext);
-        enc.copy_texture_to_texture(g.depth.as_image_copy(), g.depth_copy.as_image_copy(), ext);
+        if let Some((post, bg, dst)) = g.msaa_resolve {
+            post.resolve_depth(enc, bg, dst);
+        } else {
+            enc.copy_texture_to_texture(g.depth.as_image_copy(), g.depth_copy.as_image_copy(), ext);
+        }
         rp = begin(enc, false, ts_b);
         rp.set_bind_group(0, &sc.frame_bg, &[]);
         rp.set_bind_group(2, r.scene_bg, &[]);
