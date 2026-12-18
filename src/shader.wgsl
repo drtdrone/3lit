@@ -2,7 +2,7 @@
 diagnostic(off, derivative_uniformity);
 // Draw shader. No tone mapping; the sRGB surface does the output conversion.
 // Indoor: no sun or sky light; baked illuminance (floor map -> detail map -> spatial grid) x luminaire color x Lambert (1/π) + emission.
-// Both: up to 128 dynamic point/spot lights per frame (dyn_lights), up to 4 spots with shadow maps (atlas row below the sun cascades). Every pixel loops over all of them (no culling yet).
+// Both: up to 128 dynamic point/spot lights per frame (dyn_lights), culled per 16×9×24 frustum cluster (passes/lights.rs), up to 4 spots with shadow maps (atlas row below the sun cascades).
 // Outdoor: sun (shadow map, follows the camera) + hemisphere light, Lambert (1/π) + emission, fog (exponential is 1 − exp(−σ distance), linear is smoothstep).
 struct Frame {
   view_proj: mat4x4<f32>,
@@ -34,7 +34,7 @@ struct Frame {
   shadow_vp2: mat4x4<f32>, // far shadow cascade
   shadow_px2: vec4<f32>,   // (normal bias m, depth bias, cascade count, 0)
   lights: array<LightU, 128>, // dynamic lights (scene::Light), first nlight.x are used
-  nlight: vec4<f32>,
+  nlight: vec4<f32>,          // (count, cluster z_near, cluster 1/ln(z_far/z_near), clustered enabled)
   spot_vp: array<mat4x4<f32>, 4>, // spot shadow cameras
   atlas: vec4<f32>,  // (sun cell w / W, sun cell h / H, spot tile w / W, spot tile h / H)
   atlas2: vec4<f32>, // (spot row top / H, 1 / tile, 0, 0)
@@ -65,6 +65,13 @@ struct Mat {
 @group(1) @binding(2) var s_rep: sampler;
 @group(0) @binding(8) var t_shadow: texture_depth_2d;
 @group(0) @binding(9) var s_cmp: sampler_comparison;
+@group(0) @binding(21) var<storage, read> cluster_counts: array<u32>;
+@group(0) @binding(22) var<storage, read> cluster_indices: array<u32>;
+
+const CLUSTER_X: u32 = 16u;
+const CLUSTER_Y: u32 = 9u;
+const CLUSTER_Z: u32 = 24u;
+const MAX_PER_CLUSTER: u32 = 64u;
 
 struct VIn {
   @location(0) pos: vec3<f32>,
@@ -509,26 +516,105 @@ fn spot_shadow(k: i32, p: vec3<f32>, n: vec3<f32>, texel: f32) -> f32 {
   return s / 9.0;
 }
 
+/// Locate the 3D frustum cluster index for world position p, or -1 if outside the view frustum.
+fn cluster_id_at(p: vec3<f32>) -> i32 {
+  let q = fr.view_proj * vec4<f32>(p, 1.0);
+  if (q.w <= 1e-5) { return -1; }
+  let ndc = q.xy / q.w;
+  if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0) { return -1; }
+  let z = dot(p - fr.cam.xyz, fr.cam_fwd.xyz);
+  if (z < 0.0) { return -1; }
+  let cx = u32(clamp(floor((ndc.x * 0.5 + 0.5) * f32(CLUSTER_X)), 0.0, f32(CLUSTER_X - 1u)));
+  let cy = u32(clamp(floor((ndc.y * 0.5 + 0.5) * f32(CLUSTER_Y)), 0.0, f32(CLUSTER_Y - 1u)));
+  var cz = 0u;
+  if (z > fr.nlight.y) {
+    let t = log(z / fr.nlight.y) * fr.nlight.z;
+    cz = u32(clamp(floor(t * f32(CLUSTER_Z)), 0.0, f32(CLUSTER_Z - 1u)));
+  }
+  return i32(cx + cy * CLUSTER_X + cz * (CLUSTER_X * CLUSTER_Y));
+}
+
+fn eval_dyn_light(j: u32, n: vec3<f32>, p: vec3<f32>, recv: bool) -> vec3<f32> {
+  let l = fr.lights[j];
+  let v = l.pos.xyz - p;
+  let d2 = max(dot(v, v), 1e-4);
+  let w = clamp(1.0 - (d2 * d2) / (l.pos.w * l.pos.w * l.pos.w * l.pos.w), 0.0, 1.0);
+  if (w <= 0.0) { return vec3<f32>(0.0); }
+  let L = v * inverseSqrt(d2);
+  var cone = 1.0;
+  if (l.dir.w > -1.5) { cone = smoothstep(l.dir.w, l.col.w, dot(-L, l.dir.xyz)); }
+  let ndl = max(dot(n, L), 0.0);
+  if (cone * ndl <= 0.0) { return vec3<f32>(0.0); }
+  var vis = 1.0;
+  if (recv && l.sh.x >= 0.0) { vis = spot_shadow(i32(l.sh.x), p, n, sqrt(d2) * l.sh.y); }
+  return l.col.rgb * (ndl * cone * vis * w * w / d2);
+}
+
 /// Light arriving from the dynamic lights on a surface at p with normal n (same scale as sun_col x n·l).
-/// Inverse-square falloff with a smooth window to zero at range (as three.js), spot cone by smoothstep
+/// Inverse-square falloff with a smooth window to zero at range (as three.js), spot cone by smoothstep.
+/// Uses the 16×9×24 cluster table when active, falling back to a linear scan if disabled or outside the frustum.
 fn dyn_lights(n: vec3<f32>, p: vec3<f32>) -> vec3<f32> { return dyn_lights_r(n, p, true); }
 fn dyn_lights_r(n: vec3<f32>, p: vec3<f32>, recv: bool) -> vec3<f32> {
-  var e = vec3<f32>(0.0);
   let k = u32(fr.nlight.x);
+  if (k == 0u) { return vec3<f32>(0.0); }
+  var e = vec3<f32>(0.0);
+  if (fr.nlight.w > 0.5) {
+    let cid = cluster_id_at(p);
+    if (cid >= 0) {
+      let base = u32(cid) * MAX_PER_CLUSTER;
+      let cnt = cluster_counts[u32(cid)];
+      for (var m = 0u; m < cnt; m++) {
+        e += eval_dyn_light(cluster_indices[base + m], n, p, recv);
+      }
+      return e;
+    }
+  }
   for (var j = 0u; j < k; j++) {
-    let l = fr.lights[j];
-    let v = l.pos.xyz - p;
-    let d2 = max(dot(v, v), 1e-4);
-    let w = clamp(1.0 - (d2 * d2) / (l.pos.w * l.pos.w * l.pos.w * l.pos.w), 0.0, 1.0);
-    if (w <= 0.0) { continue; }
-    let L = v * inverseSqrt(d2);
-    var cone = 1.0;
-    if (l.dir.w > -1.5) { cone = smoothstep(l.dir.w, l.col.w, dot(-L, l.dir.xyz)); }
-    let ndl = max(dot(n, L), 0.0);
-    if (cone * ndl <= 0.0) { continue; }
-    var vis = 1.0;
-    if (recv && l.sh.x >= 0.0) { vis = spot_shadow(i32(l.sh.x), p, n, sqrt(d2) * l.sh.y); }
-    e += l.col.rgb * (ndl * cone * vis * w * w / d2);
+    e += eval_dyn_light(j, n, p, recv);
+  }
+  return e;
+}
+
+fn eval_water_spec(j: u32, nW: vec3<f32>, V: vec3<f32>, p: vec3<f32>, ndv: f32, a2: f32) -> vec3<f32> {
+  let l = fr.lights[j];
+  let v = l.pos.xyz - p;
+  let d2 = max(dot(v, v), 1e-4);
+  let w = clamp(1.0 - (d2 * d2) / (l.pos.w * l.pos.w * l.pos.w * l.pos.w), 0.0, 1.0);
+  if (w <= 0.0) { return vec3<f32>(0.0); }
+  let L = v * inverseSqrt(d2);
+  var cone = 1.0;
+  if (l.dir.w > -1.5) { cone = smoothstep(l.dir.w, l.col.w, dot(-L, l.dir.xyz)); }
+  let ndl = max(dot(nW, L), 0.0);
+  if (cone * ndl <= 0.0) { return vec3<f32>(0.0); }
+  var vis_sh = 1.0;
+  if (l.sh.x >= 0.0) { vis_sh = spot_shadow(i32(l.sh.x), p, vec3<f32>(0.0, 0.0, 1.0), sqrt(d2) * l.sh.y); }
+  let H = normalize(L + V);
+  let ndh = max(dot(nW, H), 0.0);
+  let dd = ndh * ndh * (a2 - 1.0) + 1.0;
+  let D = a2 / (3.14159265 * dd * dd);
+  let F = 0.02 + 0.98 * pow(1.0 - max(dot(V, H), 0.0), 5.0);
+  let vis = 0.5 / max(ndl * sqrt(ndv * ndv * (1.0 - a2) + a2) + ndv * sqrt(ndl * ndl * (1.0 - a2) + a2), 1e-5);
+  return l.col.rgb * (ndl * cone * vis_sh * w * w / d2) * D * F * vis;
+}
+
+/// Dynamic light GGX specular glint on water, using the same cluster lookup as dyn_lights.
+fn water_dyn_spec(nW: vec3<f32>, V: vec3<f32>, p: vec3<f32>, ndv: f32, a2: f32) -> vec3<f32> {
+  let k = u32(fr.nlight.x);
+  if (k == 0u) { return vec3<f32>(0.0); }
+  var e = vec3<f32>(0.0);
+  if (fr.nlight.w > 0.5) {
+    let cid = cluster_id_at(p);
+    if (cid >= 0) {
+      let base = u32(cid) * MAX_PER_CLUSTER;
+      let cnt = cluster_counts[u32(cid)];
+      for (var m = 0u; m < cnt; m++) {
+        e += eval_water_spec(cluster_indices[base + m], nW, V, p, ndv, a2);
+      }
+      return e;
+    }
+  }
+  for (var j = 0u; j < k; j++) {
+    e += eval_water_spec(j, nW, V, p, ndv, a2);
   }
   return e;
 }
@@ -691,6 +777,7 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
   let F = 0.02 + 0.98 * pow(1.0 - max(dot(V, H), 0.0), 5.0);
   let vis = 0.5 / max(ndl * sqrt(ndv * ndv * (1.0 - a2) + a2) + ndv * sqrt(ndl * ndl * (1.0 - a2) + a2), 1e-5);
   if (ndl > 0.0 && ff) { c += fr.sun_col.rgb * ndl * shadow_at(i.wpos, vec3<f32>(0.0, 0.0, 1.0)) * D * F * vis; }
+  if (ff) { c += water_dyn_spec(nW, V, i.wpos, ndv, a2); }
   // sky reflection
   let rW = reflect(-V, nW);
   c = mix(c, mix(fr.horizon.rgb, fr.zenith.rgb, pow(clamp(rW.z, 0.0, 1.0), 0.5)), fres);
@@ -704,7 +791,7 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
     let fp = vec2<f32>(dot(p, fd), dot(p, vec2<f32>(-fd.y, fd.x)));
     let streak = smoothstep(0.6, 0.92, vnoise(vec2<f32>(fp.y * 1.8, (fp.x - sp * t) * 0.07)) * 0.75 + vnoise(vec2<f32>(fp.y * 5.0, (fp.x - sp * t) * 0.2)) * 0.25) * smoothstep(0.4, 1.5, sp) * (0.3 + 0.7 * i.col.w);
     f = clamp(max(f, streak * 0.45), 0.0, 1.0);
-    c = mix(c, vec3<f32>(0.93) * (fr.sun_col.rgb * max(Ls.z, 0.0) + fr.hemi_sky.rgb) * 0.31830988618 * 1.4, f);
+    c = mix(c, vec3<f32>(0.93) * (fr.sun_col.rgb * max(Ls.z, 0.0) + fr.hemi_sky.rgb + dyn_lights_r(vec3<f32>(0.0, 0.0, 1.0), i.wpos, true)) * 0.31830988618 * 1.4, f);
     let body = 1.0 - exp(-max(depth, 0.0) * (0.4 + 2.5 * mat.imp.w));
     a = smoothstep(0.0, 0.08, depth) * max(max(body, fres), f);
   } else {

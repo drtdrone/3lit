@@ -41,12 +41,14 @@ pub struct Tune {
     /// Draw opaque and shadow passes with render bundles + indirect arguments (passes/bundle.rs). Disabled if the device does not support INDIRECT_FIRST_INSTANCE.
     /// Off by default: on wgpu 24 Metal the bundles are re-encoded every frame and invisible draws are also run, so CPU cost is higher (see the measurement at the top of bundle.rs)
     pub bundles: bool,
+    /// Clustered Forward+ compute light culling (off = per-pixel linear loop over all active lights, for A/B comparison)
+    pub light_clusters: bool,
 }
 
 impl Default for Tune {
     fn default() -> Self {
         Tune { cull: true, cut_pre: true, px_cull: true, lod: true, lod_px: 0.5, lod_normal_weight: 0.3, material_pipelines: true, blend: true, shadows: true,
-            msaa: None, shadow_size: None, macro_layers: None, uncapped: true, late_acquire: false, scene_copy: false, cloud_taa: true, bundles: false }
+            msaa: None, shadow_size: None, macro_layers: None, uncapped: true, late_acquire: false, scene_copy: false, cloud_taa: true, bundles: false, light_clusters: true }
     }
 }
 

@@ -33,7 +33,7 @@ pub(crate) struct FrameU {
 pub const SPOT_SHADOWS: usize = 4;
 /// Culling views: main, sun near, sun far, then one per spot shadow
 pub(crate) const VIEWS: usize = 3 + SPOT_SHADOWS;
-/// Dynamic lights drawn per frame (the nearest and brightest when more are set). Every pixel loops over all drawn lights, so cost grows with the count
+/// Dynamic lights drawn per frame (the nearest and brightest when more are set). Culled per 3D frustum cluster in `passes::lights`
 pub const MAX_LIGHTS: usize = 128;
 /// Per-scene (shader) extension resources
 enum ExtRes { Buf(wgpu::Buffer), Tex(wgpu::TextureView) }
@@ -111,6 +111,7 @@ pub(crate) struct SceneGpu {
     pub(crate) frame_u: FrameU,
     pub(crate) frame_buf: wgpu::Buffer,
     pub(crate) frame_bg: wgpu::BindGroup,
+    pub(crate) cull_bg: wgpu::BindGroup,
     pub(crate) shadow_bg: wgpu::BindGroup,
     pub(crate) parts: Vec<PartGpu>,
     pub(crate) vis_buf: wgpu::Buffer,
@@ -178,6 +179,8 @@ pub struct Renderer {
     lights: Vec<crate::scene::Light>, light_pick: Vec<(f32, u32)>,
     /// Spot shadow pass: pipeline, per-tile camera buffer (256-byte slots, dynamic offset) and its bind group; spot_req = some light asks for shadows
     spot_pipe: wgpu::RenderPipeline, spot_buf: wgpu::Buffer, spot_bg: wgpu::BindGroup, spot_req: bool,
+    /// Clustered Forward+ compute light culling pass and cluster tables (bound at group 0 bindings 21-22)
+    light_culler: crate::passes::lights::LightCuller,
     /// Alpha-cut material depth pre-pass
     cut_pre: bool,
     px_cull: bool,
@@ -526,6 +529,7 @@ impl Renderer {
         let tex_entry = |b, dim| wgpu::BindGroupLayoutEntry { binding: b, visibility: fv, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: dim, multisampled: false }, count: None };
         let raw_entry = |b| wgpu::BindGroupLayoutEntry { binding: b, visibility: fv, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None };
         let ubo_entry = |b, vis| wgpu::BindGroupLayoutEntry { binding: b, visibility: vis, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None };
+        let ro_storage_entry = |b| wgpu::BindGroupLayoutEntry { binding: b, visibility: fv, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None };
         let smp_entry = |b| wgpu::BindGroupLayoutEntry { binding: b, visibility: fv, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None };
         let ext_bind: Vec<crate::ext::ExtBinding> = opt.ext.as_ref().map(|e| e.bindings.clone()).unwrap_or_default();
         let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("frame"), entries: &[
@@ -535,6 +539,7 @@ impl Renderer {
             wgpu::BindGroupLayoutEntry { binding: 8, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
             wgpu::BindGroupLayoutEntry { binding: 9, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison), count: None },
             tex_entry(10, wgpu::TextureViewDimension::D2),
+            ro_storage_entry(21), ro_storage_entry(22),
             ].into_iter().chain(ext_bind.iter().enumerate().map(|(k, b)| { let n = crate::ext::EXT_BINDING0 + k as u32; match b {
                 crate::ext::ExtBinding::Uniform { .. } => ubo_entry(n, fv), crate::ext::ExtBinding::Texture { filterable: true } => tex_entry(n, wgpu::TextureViewDimension::D2),
                 crate::ext::ExtBinding::Texture { filterable: false } => raw_entry(n) } })).collect::<Vec<_>>() });
@@ -610,9 +615,10 @@ impl Renderer {
         let (tw, th) = desc.size;
         let rsize = crate::quality::render_size(tw, th, dpr, &quality, scale);
         let grab = opt.tune.scene_copy;
+        let light_culler = crate::passes::lights::LightCuller::new(&device);
         let tg = make_targets(&device, format, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white: { let t = device.create_texture_with_data(&queue, &wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some("white"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }, wgpu::util::TextureDataOrder::LayerMajor, &[255, 255, 255, 255]); t.create_view(&Default::default()) }, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, light_culler, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, scale, dpr, rsize })
     }
 
     /// Upload an sRGB texture; mipmaps are generated on the GPU (mipmaps, anisotropy 8). Does not copy rgba
@@ -738,7 +744,10 @@ impl Renderer {
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.s_lin) }, wgpu::BindGroupEntry { binding: 5, resource: tv(&det_v) },
             wgpu::BindGroupEntry { binding: 6, resource: tv(&meta_v) }, wgpu::BindGroupEntry { binding: 7, resource: tv(&idx_v) },
             wgpu::BindGroupEntry { binding: 8, resource: tv(&sh_view) }, wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Sampler(&self.s_cmp) },
-            wgpu::BindGroupEntry { binding: 10, resource: tv(&macro_v) }].into_iter().chain(ext_res.iter().enumerate().map(|(k, r)| wgpu::BindGroupEntry { binding: crate::ext::EXT_BINDING0 + k as u32, resource: match r { ExtRes::Buf(b) => b.as_entire_binding(), ExtRes::Tex(t) => tv(t) } })).collect::<Vec<_>>() });
+            wgpu::BindGroupEntry { binding: 10, resource: tv(&macro_v) },
+            wgpu::BindGroupEntry { binding: 21, resource: self.light_culler.counts_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 22, resource: self.light_culler.indices_buf.as_entire_binding() }].into_iter().chain(ext_res.iter().enumerate().map(|(k, r)| wgpu::BindGroupEntry { binding: crate::ext::EXT_BINDING0 + k as u32, resource: match r { ExtRes::Buf(b) => b.as_entire_binding(), ExtRes::Tex(t) => tv(t) } })).collect::<Vec<_>>() });
+        let cull_bg = self.light_culler.make_bg(&self.device, &frame_buf);
         let shadow_bgl = self.shadow_pipe.get_bind_group_layout(0);
         let frame_buf2 = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("frame2"), size: std::mem::size_of::<FrameU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let shadow_bg2 = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &shadow_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buf2.as_entire_binding() }] });
@@ -788,7 +797,7 @@ impl Renderer {
         let views = if self.spot_req { VIEWS } else { 3 };
         let vis_buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("vis"), size: (total.max(1) * views * 80) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let scratch = Vec::with_capacity(total * views);
-        self.scene = Some(SceneGpu { frame_u: fu, frame_buf, frame_bg, shadow_bg, frame_buf2, shadow_bg2, parts, vis_buf, scratch, draws, blend_order, disp_order, outdoor: scene.env.is_some(), atlas, spot_t, spot_y: sh_size, spots: 0, shadow, bundles: None });
+        self.scene = Some(SceneGpu { frame_u: fu, frame_buf, frame_bg, cull_bg, shadow_bg, frame_buf2, shadow_bg2, parts, vis_buf, scratch, draws, blend_order, disp_order, outdoor: scene.env.is_some(), atlas, spot_t, spot_y: sh_size, spots: 0, shadow, bundles: None });
         t0.elapsed().as_secs_f64() * 1e3
     }
 
@@ -1187,7 +1196,7 @@ impl Renderer {
                 sc.frame_u.inv_vp = (v.view_proj.as_dmat4() * glam::DMat4::from_translation(v.eye.as_dvec3())).inverse().as_mat4().to_cols_array_2d();
                 sc.frame_u.cam = [v.eye.x, v.eye.y, v.eye.z, 1.0];
                 sc.frame_u.cam_fwd = [v.fwd.x, v.fwd.y, v.fwd.z, 0.0];
-                sc.spots = pick_lights(&mut sc.frame_u, &self.lights, &mut self.light_pick, v.eye, sc.spot_t, self.tune.shadows && self.spot_req);
+                sc.spots = pick_lights(&mut sc.frame_u, &self.lights, &mut self.light_pick, v.eye, sc.spot_t, self.tune.shadows && self.spot_req, self.tune.light_clusters);
                 for k in 0..sc.spots as usize { self.queue.write_buffer(&self.spot_buf, 256 * k as u64, bytemuck::cast_slice(&sc.frame_u.spot_vp[k])); }
                 if let Some((_, size, half, far, half2)) = &sc.shadow {
                     // Shadow box follows the camera, snapped to shadow texels (prevents shimmering)
@@ -1278,6 +1287,7 @@ impl Renderer {
                         }
                     }
                     Pass::Particles => { self.particles.simulate(&self.device, &self.queue, &mut enc, twc(Pass::Particles)); }
+                    Pass::LightCull => { if sc.frame_u.nlight[3] > 0.5 { self.light_culler.cull(&mut enc, &sc.cull_bg, twc(Pass::LightCull)); } }
                     Pass::Scene => {
                         // Scene target: (with MSAA, multisample → resolve) scene image (off when drawn smaller, otherwise the surface)
                         // Diagnostics (NATIVE_BENCH=n): draw the scene pass n times to keep the GPU busy and time only the last (background windows lower clocks and make values unstable)
@@ -1380,7 +1390,7 @@ fn grow_vis(device: &wgpu::Device, sc: &mut SceneGpu, n: usize) {
 
 /// Fill the frame's light slots. With more lights than slots, keep those giving the most light at the camera
 /// (intensity / distance², lights whose range does not reach the camera's surroundings count less)
-fn pick_lights(fu: &mut FrameU, lights: &[crate::scene::Light], pick: &mut Vec<(f32, u32)>, eye: Vec3, spot_t: u32, shadows: bool) -> u32 {
+fn pick_lights(fu: &mut FrameU, lights: &[crate::scene::Light], pick: &mut Vec<(f32, u32)>, eye: Vec3, spot_t: u32, shadows: bool, clustered: bool) -> u32 {
     pick.clear();
     for (k, l) in lights.iter().enumerate() {
         if l.range <= 0.0 || l.intensity <= 0.0 { continue; }
@@ -1393,8 +1403,10 @@ fn pick_lights(fu: &mut FrameU, lights: &[crate::scene::Light], pick: &mut Vec<(
     // Brightest first, so shadow tiles go to the lights that matter most
     pick.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
     let mut slots = 0u32;
+    let mut max_reach = 0.0f32;
     for (j, &(_, k)) in pick.iter().enumerate() {
         let l = &lights[k as usize];
+        max_reach = max_reach.max((Vec3::from(l.pos) - eye).length() + l.range);
         let c = [l.color[0] * l.intensity, l.color[1] * l.intensity, l.color[2] * l.intensity];
         let (dir, co, ci) = match l.spot {
             Some(s) => { let d = Vec3::from(s.dir).normalize_or(Vec3::NEG_Z); let o = s.outer.clamp(1e-3, 3.1); (d, o.cos(), s.inner.clamp(0.0, o - 1e-3).cos()) }
@@ -1412,7 +1424,8 @@ fn pick_lights(fu: &mut FrameU, lights: &[crate::scene::Light], pick: &mut Vec<(
         }
         fu.lights[j] = [[l.pos[0], l.pos[1], l.pos[2], l.range], [dir.x, dir.y, dir.z, co], [c[0], c[1], c[2], ci], sh];
     }
-    fu.nlight[0] = pick.len() as f32;
+    let (z_near, inv_log_ratio) = crate::passes::lights::depth_params(max_reach);
+    fu.nlight = [pick.len() as f32, z_near, inv_log_ratio, if clustered && !pick.is_empty() { 1.0 } else { 0.0 }];
     slots
 }
 
@@ -1438,18 +1451,20 @@ mod light_tests {
         let mut ls: Vec<Light> = (0..n).map(|k| Light { pos: [k as f32 * 5.0, 0.0, 0.0], ..Default::default() }).collect();
         ls.push(Light { pos: [5000.0, 0.0, 0.0], intensity: 1e9, range: 10000.0, ..Default::default() });
         ls.push(Light { pos: [1.0, 0.0, 0.0], intensity: 0.0, ..Default::default() }); // off: never drawn
-        pick_lights(&mut fu, &ls, &mut pick, Vec3::ZERO, 1, false);
+        pick_lights(&mut fu, &ls, &mut pick, Vec3::ZERO, 1, false, true);
         assert_eq!(fu.nlight[0] as usize, MAX_LIGHTS);
+        assert_eq!(fu.nlight[3], 1.0);
         let xs: Vec<f32> = (0..MAX_LIGHTS).map(|j| fu.lights[j][0][0]).collect();
         assert!(xs.contains(&5000.0), "the far but very bright light is kept");
         assert!(xs.contains(&0.0) && xs.contains(&5.0), "the nearest lights are kept");
         assert!(!xs.contains(&((n - 1) as f32 * 5.0)), "the farthest equal light is dropped");
         assert!(fu.lights.iter().take(MAX_LIGHTS).all(|l| l[2][0] > 0.0), "a light with zero intensity is not drawn");
         // Point light: cone marker; spot: cosines of the angles
-        pick_lights(&mut fu, &[Light { spot: Some(crate::scene::Spot { dir: [0.0, 2.0, 0.0], inner: 0.2, outer: 0.4 }), ..Default::default() }], &mut pick, Vec3::ZERO, 1, false);
+        pick_lights(&mut fu, &[Light { spot: Some(crate::scene::Spot { dir: [0.0, 2.0, 0.0], inner: 0.2, outer: 0.4 }), ..Default::default() }], &mut pick, Vec3::ZERO, 1, false, true);
         assert_eq!(fu.nlight[0], 1.0);
         assert!((fu.lights[0][1][1] - 1.0).abs() < 1e-6 && (fu.lights[0][1][3] - 0.4f32.cos()).abs() < 1e-6 && (fu.lights[0][2][3] - 0.2f32.cos()).abs() < 1e-6);
-        pick_lights(&mut fu, &[Light::default()], &mut pick, Vec3::ZERO, 1, false);
+        pick_lights(&mut fu, &[Light::default()], &mut pick, Vec3::ZERO, 1, false, false);
         assert_eq!(fu.lights[0][1][3], -2.0);
+        assert_eq!(fu.nlight[3], 0.0);
     }
 }
