@@ -47,12 +47,16 @@ pub struct Tune {
     pub pbr: bool,
     /// GPU skeletal skinning in vertex shaders (off = draw skinned meshes in bind pose)
     pub skinning: bool,
+    /// GPU bitonic depth sorting for particle systems with `Look::sort = true`
+    pub particle_sort: bool,
+    /// Depth-buffer scene collision for particle systems with `Forces::depth_collision != 0`
+    pub particle_depth_collision: bool,
 }
 
 impl Default for Tune {
     fn default() -> Self {
         Tune { cull: true, cut_pre: true, px_cull: true, lod: true, lod_px: 0.5, lod_normal_weight: 0.3, material_pipelines: true, blend: true, shadows: true,
-            msaa: None, shadow_size: None, macro_layers: None, uncapped: true, late_acquire: false, scene_copy: false, cloud_taa: true, bundles: false, light_clusters: true, pbr: true, skinning: true }
+            msaa: None, shadow_size: None, macro_layers: None, uncapped: true, late_acquire: false, scene_copy: false, cloud_taa: true, bundles: false, light_clusters: true, pbr: true, skinning: true, particle_sort: true, particle_depth_collision: true }
     }
 }
 

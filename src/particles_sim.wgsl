@@ -9,8 +9,11 @@ struct PartU {
   c0: vec4<f32>, c1: vec4<f32>,
   look2: vec4<f32>,  // drawing: x soft fade distance
   cnt: vec4<f32>,    // plane count, splash plane mask, frame seed, inbox count
-  misc: vec4<f32>,   // capacity, splash target count, 0, 0
+  misc: vec4<f32>,   // capacity, splash target count, sort n_pow2, 0
   quad: vec4<f32>,   // quadratic drag k, breakup distance (0 = none), drag share before breakup, sideways kick at breakup
+  cam: vec4<f32>,    // camera eye position xyz (for back-to-front depth sorting)
+  dcol: vec4<f32>,   // x = depth-buffer collision (>0 bounce, <0 kill, 0 off), y = prev_vp valid (0/1)
+  prev_vp: mat4x4<f32>, // previous frame view_proj for scene depth-buffer collision
   // per splash target: (count, cone half-angle, along-surface share, start disc radius), (speed share min, max, off-surface speed min, max),
   // (life min, max, size min, max), (target capacity, 0, 0, 0)
   splash: array<vec4<f32>, 12>,
@@ -28,6 +31,8 @@ struct PartU {
 @group(0) @binding(8) var<storage, read_write> child1_ctl: array<atomic<u32>, 8>;
 @group(0) @binding(9) var<storage, read_write> child2: array<Particle>;
 @group(0) @binding(10) var<storage, read_write> child2_ctl: array<atomic<u32>, 8>;
+@group(0) @binding(11) var t_prev_depth: texture_depth_2d;
+@group(1) @binding(0) var<uniform> sort_p: vec4<u32>; // (j, k, 0, 0) for bitonic sort stage
 
 @compute @workgroup_size(64)
 fn inject(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -129,6 +134,32 @@ fn step(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     break;
   }
+  // Scene depth-buffer collision against previous frame's opaque depth (requires set_scene_copy(true))
+  if (pu.dcol.y > 0.5 && pu.dcol.x != 0.0 && q.p0.w < q.p1.w) {
+    let dim = textureDimensions(t_prev_depth);
+    if (dim.x > 1u) {
+      let qc = pu.prev_vp * vec4<f32>(p, 1.0);
+      if (qc.w > 0.05) {
+        let ndc = qc.xyz / qc.w;
+        let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        if (all(uv > vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0))) {
+          let px = clamp(vec2<i32>(uv * vec2<f32>(dim)), vec2<i32>(0), vec2<i32>(dim) - vec2<i32>(1));
+          let sz = textureLoad(t_prev_depth, px, 0);
+          let qo = pu.prev_vp * vec4<f32>(p_old, 1.0);
+          let oz = select(1.0, qo.z / max(qo.w, 1e-4), qo.w > 0.05);
+          // Reverse-Z: larger depth is closer to the camera. Hit when crossing behind scene surface sz.
+          if (sz > 0.0 && ndc.z < sz && oz >= sz - 0.05) {
+            if (pu.dcol.x > 0.0) {
+              v = -v * pu.dcol.x;
+              p = p_old;
+            } else {
+              q.p0.w = q.p1.w;
+            }
+          }
+        }
+      }
+    }
+  }
   q.p0 = vec4<f32>(p, min(q.p0.w + dt, q.p1.w));
   q.p1 = vec4<f32>(v, q.p1.w);
   parts[i] = q;
@@ -141,4 +172,43 @@ fn compact(@builtin(global_invocation_id) id: vec3<u32>) {
   let q = parts[i];
   if (q.p0.w >= q.p1.w) { return; }
   alive[atomicAdd(&ctl[1], 1u)] = i;
+}
+
+const DEAD_SLOT: u32 = 0xFFFFFFFFu;
+
+fn sort_key(idx: u32) -> f32 {
+  if (idx == DEAD_SLOT) { return -1.0; }
+  let d = parts[idx].p0.xyz - pu.cam.xyz;
+  return dot(d, d);
+}
+
+@compute @workgroup_size(64)
+fn sort_init(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = id.x;
+  let n = u32(pu.misc.z);
+  if (i >= n) { return; }
+  let live = atomicLoad(&ctl[1]);
+  if (i >= live) { alive[i] = DEAD_SLOT; }
+}
+
+@compute @workgroup_size(64)
+fn sort_step(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = id.x;
+  let n = u32(pu.misc.z);
+  if (i >= n) { return; }
+  let j = sort_p.x;
+  let k = sort_p.y;
+  let ixj = i ^ j;
+  if (ixj > i && ixj < n) {
+    let a = alive[i];
+    let b = alive[ixj];
+    let da = sort_key(a);
+    let db = sort_key(b);
+    // Final merge (k == n) has (i & k) == 0 -> descending (far-to-near back-to-front).
+    let asc = (i & k) != 0u;
+    if ((asc && da > db) || (!asc && da < db)) {
+      alive[i] = b;
+      alive[ixj] = a;
+    }
+  }
 }

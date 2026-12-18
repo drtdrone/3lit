@@ -139,8 +139,12 @@ struct Slot { p0: [f32; 4], p1: [f32; 4], p2: [f32; 4] }
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct PartU {
     accel: [f32; 4], wind: [f32; 4], size: [f32; 4], c0: [f32; 4], c1: [f32; 4], look2: [f32; 4],
-    cnt: [f32; 4], misc: [f32; 4], quad: [f32; 4], splash: [[f32; 4]; MAX_SPLASH * 4], planes: [[f32; 4]; MAX_PLANES * 4],
+    cnt: [f32; 4], misc: [f32; 4], quad: [f32; 4], cam: [f32; 4], dcol: [f32; 4], prev_vp: [[f32; 4]; 4],
+    splash: [[f32; 4]; MAX_SPLASH * 4], planes: [[f32; 4]; MAX_PLANES * 4],
 }
+
+/// Max power-of-two capacity supported by GPU bitonic sort (65536 = 16 stages, 136 compare-swap passes)
+const MAX_SORT_CAP: u32 = 1 << 16;
 
 /// ctl buffer: indirect draw arguments (vertex count 4, instance count, first vertex, first instance), spawn head, 3 spare
 const CTL_INIT: [u32; 8] = [4, 0, 0, 0, 0, 0, 0, 0];
@@ -150,6 +154,8 @@ pub(crate) struct System {
     cap: u32,
     look: Look,
     forces: Forces,
+    sort: bool,
+    depth_collision: f32,
     planes: Vec<Plane>,
     splash: Vec<Splash>,
     buf: wgpu::Buffer,
@@ -170,12 +176,18 @@ pub(crate) struct Kit {
     inject: wgpu::ComputePipeline,
     step: wgpu::ComputePipeline,
     compact: wgpu::ComputePipeline,
+    sort_init: wgpu::ComputePipeline,
+    sort_step: wgpu::ComputePipeline,
     sim_bgl: wgpu::BindGroupLayout,
+    sort_bg: wgpu::BindGroup,
+    _sort_buf: wgpu::Buffer,
     draw_bgl: wgpu::BindGroupLayout,
     alpha: wgpu::RenderPipeline,
     add: wgpu::RenderPipeline,
     /// Bound in place of missing splash targets
     no_child: (wgpu::Buffer, wgpu::Buffer),
+    /// 1x1 dummy depth texture when scene_copy is off
+    dummy_depth: wgpu::TextureView,
 }
 
 #[derive(Default)]
@@ -210,13 +222,14 @@ impl Particles {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let ctl = storage(device, "particles-ctl", 32, wgpu::BufferUsages::INDIRECT);
         queue.write_buffer(&ctl, 0, bytemuck::cast_slice(&CTL_INIT));
-        let alive = storage(device, "particles-alive", cap as u64 * 4, wgpu::BufferUsages::empty());
+        let alive_cap = cap.next_power_of_two().min(MAX_SORT_CAP).max(cap);
+        let alive = storage(device, "particles-alive", alive_cap as u64 * 4, wgpu::BufferUsages::empty());
         let inbox = storage(device, "particles-inbox", 256 * slot, wgpu::BufferUsages::empty());
         let draw_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("particles-draw"), layout: &kit.draw_bgl, entries: &[
             wgpu::BindGroupEntry { binding: 30, resource: buf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 31, resource: ubo.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 32, resource: alive.as_entire_binding() }] });
         let id = self.next_id; self.next_id += 1;
-        self.sys.push(System { id, cap, look, forces, planes: Vec::new(), splash: Vec::new(), buf, ubo, ctl, alive, stage: Vec::new(), inbox, sim_bg: None, draw_bg, dt: 0.0 });
+        self.sys.push(System { id, cap, look, forces, sort: false, depth_collision: 0.0, planes: Vec::new(), splash: Vec::new(), buf, ubo, ctl, alive, stage: Vec::new(), inbox, sim_bg: None, draw_bg, dt: 0.0 });
         ParticlesId(id)
     }
 
@@ -230,6 +243,8 @@ impl Particles {
 
     pub fn set_look(&mut self, id: ParticlesId, look: Look) { if let Some(s) = self.get(id) { s.look = look; } }
     pub fn set_forces(&mut self, id: ParticlesId, f: Forces) { if let Some(s) = self.get(id) { s.forces = f; } }
+    pub fn set_sort(&mut self, id: ParticlesId, sort: bool) { if let Some(s) = self.get(id) { s.sort = sort; } }
+    pub fn set_depth_collision(&mut self, id: ParticlesId, restitution: f32) { if let Some(s) = self.get(id) { s.depth_collision = restitution; } }
     /// Planes beyond MAX_PLANES (the floor counts) are ignored
     pub fn set_planes(&mut self, id: ParticlesId, planes: &[Plane]) { if let Some(s) = self.get(id) { s.planes.clear(); s.planes.extend_from_slice(planes); } }
     /// Up to MAX_SPLASH targets; a system cannot splash into itself (ignored)
@@ -256,12 +271,21 @@ impl Particles {
         for s in &mut self.sys { s.dt = (s.dt + dt).min(MAX_FRAME); }
     }
 
-    fn uniform(&self, s: &System, dt: f32, inbox: u32) -> PartU {
+    /// Invalidate cached simulation bind groups (call when the scene-copy depth texture changes)
+    pub fn invalidate_sim_bg(&mut self) {
+        for s in &mut self.sys { s.sim_bg = None; }
+    }
+
+    fn uniform(&self, s: &System, dt: f32, inbox: u32, eye: glam::Vec3, prev_vp: Option<glam::Mat4>, dcol_on: bool) -> PartU {
         let (f, l) = (&s.forces, &s.look);
+        let sort_n = s.cap.next_power_of_two().min(MAX_SORT_CAP);
         let mut u = PartU { accel: [f.accel[0], f.accel[1], f.accel[2], dt], wind: [f.wind[0], f.wind[1], f.wind[2], f.drag],
             size: [l.size[0], l.size[1], l.stretch, l.lit], c0: l.color[0], c1: l.color[1], look2: [l.soft.max(0.0), l.refract.max(0.0), 0.0, 0.0],
-            cnt: [0.0, 0.0, (self.frame % (1 << 20)) as f32, inbox as f32], misc: [s.cap as f32, 0.0, 0.0, 0.0],
+            cnt: [0.0, 0.0, (self.frame % (1 << 20)) as f32, inbox as f32], misc: [s.cap as f32, 0.0, sort_n as f32, 0.0],
             quad: f.breakup.map_or([f.drag_quad.max(0.0), 0.0, 1.0, 0.0], |b| [f.drag_quad.max(0.0), b.distance.max(0.0), b.before.max(0.0), b.kick.max(0.0)]),
+            cam: [eye.x, eye.y, eye.z, 0.0],
+            dcol: [if dcol_on { s.depth_collision } else { 0.0 }, if prev_vp.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0],
+            prev_vp: prev_vp.unwrap_or(glam::Mat4::IDENTITY).to_cols_array_2d(),
             splash: [[0.0; 4]; MAX_SPLASH * 4], planes: [[0.0; 4]; MAX_PLANES * 4] };
         let floor = f.floor.map(|(h, b)| Plane { point: [0.0, 0.0, h], normal: [0.0, 0.0, 1.0], bounce: b, friction: 0.4, rect: None, splash: false });
         let (mut n, mut mask) = (0usize, 0u32);
@@ -293,8 +317,10 @@ impl Particles {
     }
 
     /// Compute pass: takes in queued spawns, steps every system by its pending time (sub-steps of at most MAX_STEP),
-    /// lists the live slots for drawing. Runs every frame (also while paused, so new spawns show)
-    pub fn simulate(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, ts: Option<wgpu::ComputePassTimestampWrites>) {
+    /// lists the live slots for drawing, and optionally runs GPU bitonic back-to-front depth sort.
+    #[allow(clippy::too_many_arguments)]
+    pub fn simulate(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, ts: Option<wgpu::ComputePassTimestampWrites>,
+                    eye: glam::Vec3, prev_vp: Option<glam::Mat4>, prev_depth: Option<&wgpu::TextureView>, sort_on: bool, dcol_on: bool) {
         let Some(kit) = &self.kit else { return };
         if self.sys.is_empty() { return; }
         self.frame = self.frame.wrapping_add(1);
@@ -303,7 +329,7 @@ impl Particles {
         for k in 0..self.sys.len() {
             let n_in = self.sys[k].stage.len() as u32;
             let steps = if self.sys[k].dt > 0.0 { (self.sys[k].dt / MAX_STEP).ceil().max(1.0) } else { 1.0 };
-            let u = self.uniform(&self.sys[k], self.sys[k].dt / steps, n_in);
+            let u = self.uniform(&self.sys[k], self.sys[k].dt / steps, n_in, eye, prev_vp, dcol_on);
             let s = &mut self.sys[k];
             if n_in as u64 * slot > s.inbox.size() {
                 s.inbox = storage(device, "particles-inbox", (n_in as u64).next_power_of_two() * slot, wgpu::BufferUsages::empty());
@@ -313,6 +339,7 @@ impl Particles {
             queue.write_buffer(&s.ubo, 0, bytemuck::bytes_of(&u));
             queue.write_buffer(&s.ctl, 4, bytemuck::bytes_of(&0u32)); // live count, refilled by compact
         }
+        let depth_v = prev_depth.unwrap_or(&kit.dummy_depth);
         for k in 0..self.sys.len() {
             if self.sys[k].sim_bg.is_some() { continue; }
             let s = &self.sys[k];
@@ -320,8 +347,20 @@ impl Particles {
             let mut child = [(&kit.no_child.0, &kit.no_child.1); MAX_SPLASH];
             for (j, c) in s.splash.iter().filter_map(|sp| self.sys.iter().find(|c| c.id == sp.into.0)).enumerate() { child[j] = (&c.buf, &c.ctl); }
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("particles-sim"), layout: &kit.sim_bgl,
-                entries: &[(0, &s.buf), (1, &s.ubo), (2, &s.ctl), (3, &s.inbox), (4, &s.alive), (5, child[0].0), (6, child[0].1), (7, child[1].0), (8, child[1].1), (9, child[2].0), (10, child[2].1)]
-                    .map(|(n, b)| wgpu::BindGroupEntry { binding: n, resource: b.as_entire_binding() }) });
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: s.buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: s.ubo.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: s.ctl.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: s.inbox.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: s.alive.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: child[0].0.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: child[0].1.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: child[1].0.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: child[1].1.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 9, resource: child[2].0.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 10, resource: child[2].1.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(depth_v) },
+                ] });
             self.sys[k].sim_bg = Some(bg);
         }
         let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("particles"), timestamp_writes: ts });
@@ -336,6 +375,28 @@ impl Particles {
             }
             cp.set_pipeline(&kit.compact);
             cp.dispatch_workgroups(groups, 1, 1);
+            if s.sort && sort_on && s.cap <= MAX_SORT_CAP {
+                let n = s.cap.next_power_of_two();
+                if n >= 2 {
+                    let sg = n.div_ceil(64);
+                    cp.set_bind_group(1, &kit.sort_bg, &[0]);
+                    cp.set_pipeline(&kit.sort_init);
+                    cp.dispatch_workgroups(sg, 1, 1);
+                    cp.set_pipeline(&kit.sort_step);
+                    let mut idx = 0u32;
+                    let mut k = 2u32;
+                    while k <= n {
+                        let mut j = k >> 1;
+                        while j > 0 {
+                            cp.set_bind_group(1, &kit.sort_bg, &[idx * 256]);
+                            cp.dispatch_workgroups(sg, 1, 1);
+                            idx += 1;
+                            j >>= 1;
+                        }
+                        k <<= 1;
+                    }
+                }
+            }
             s.stage.clear();
             s.dt = 0.0;
         }
@@ -366,13 +427,35 @@ impl Kit {
         let c = wgpu::ShaderStages::COMPUTE;
         let sim_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("particles-sim"),
             entries: &[buf_entry(0, c, false), ubo_entry(1, c), buf_entry(2, c, false), buf_entry(3, c, true), buf_entry(4, c, false),
-                buf_entry(5, c, false), buf_entry(6, c, false), buf_entry(7, c, false), buf_entry(8, c, false), buf_entry(9, c, false), buf_entry(10, c, false)] });
+                buf_entry(5, c, false), buf_entry(6, c, false), buf_entry(7, c, false), buf_entry(8, c, false), buf_entry(9, c, false), buf_entry(10, c, false),
+                wgpu::BindGroupLayoutEntry { binding: 11, visibility: c, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None }] });
+        let sort_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("particles-sort"),
+            entries: &[wgpu::BindGroupLayoutEntry { binding: 0, visibility: c, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(16) }, count: None }] });
         let draw_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("particles-draw"),
             entries: &[buf_entry(30, wgpu::ShaderStages::VERTEX, true), ubo_entry(31, wgpu::ShaderStages::VERTEX_FRAGMENT), buf_entry(32, wgpu::ShaderStages::VERTEX, true)] });
         let sim_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("particles-sim"), source: wgpu::ShaderSource::Wgsl(include_str!("particles_sim.wgsl").into()) });
         let sim_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&sim_bgl)], immediate_size: 0 });
-        let cpipe = |entry: &str| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: Some(&sim_layout), module: &sim_mod,
+        let sort_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&sim_bgl), Some(&sort_bgl)], immediate_size: 0 });
+        let cpipe = |entry: &str, lo: &wgpu::PipelineLayout| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: Some(lo), module: &sim_mod,
             entry_point: Some(entry), compilation_options: Default::default(), cache: None });
+        // Pre-populate all (j, k) bitonic sort stage uniforms (256-byte aligned dynamic slots) up to MAX_SORT_CAP
+        let mut sort_data = Vec::<u8>::new();
+        let mut k = 2u32;
+        while k <= MAX_SORT_CAP {
+            let mut j = k >> 1;
+            while j > 0 {
+                let mut slot = [0u8; 256];
+                slot[..16].copy_from_slice(bytemuck::cast_slice(&[j, k, 0u32, 0u32]));
+                sort_data.extend_from_slice(&slot);
+                j >>= 1;
+            }
+            k <<= 1;
+        }
+        let sort_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("particles-sort-params"), size: sort_data.len() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        queue.write_buffer(&sort_buf, 0, &sort_data);
+        let sort_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("particles-sort"), layout: &sort_bgl, entries: &[wgpu::BindGroupEntry { binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &sort_buf, offset: 0, size: wgpu::BufferSize::new(16) }) }] });
+        let dummy_depth = device.create_texture(&wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some("particles-dummy-depth"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Depth32Float, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[] }).create_view(&Default::default());
         let src = format!("{shader_src}\n{}", include_str!("particles.wgsl"));
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("particles"), source: wgpu::ShaderSource::Wgsl(src.into()) });
         // group(2) is left to shader extensions (they may declare scene-copy bindings there); the particle shader reads the copy at group(3)
@@ -389,6 +472,8 @@ impl Kit {
         let no_child = (storage(device, "particles-none", std::mem::size_of::<Slot>() as u64, wgpu::BufferUsages::empty()), storage(device, "particles-none-ctl", 32, wgpu::BufferUsages::empty()));
         queue.write_buffer(&no_child.1, 0, bytemuck::cast_slice(&CTL_INIT));
         Kit { alpha: pipe(wgpu::BlendState::ALPHA_BLENDING, "particles-alpha"), add: pipe(add, "particles-add"),
-            inject: cpipe("inject"), step: cpipe("step"), compact: cpipe("compact"), sim_bgl, draw_bgl, no_child }
+            inject: cpipe("inject", &sim_layout), step: cpipe("step", &sim_layout), compact: cpipe("compact", &sim_layout),
+            sort_init: cpipe("sort_init", &sort_layout), sort_step: cpipe("sort_step", &sort_layout),
+            sim_bgl, sort_bg, _sort_buf: sort_buf, draw_bgl, no_child, dummy_depth }
     }
 }

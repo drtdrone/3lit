@@ -228,6 +228,8 @@ pub struct Renderer {
     grass: Option<crate::grass::Grass>,
     /// GPU particle systems (src/particles.rs), independent of the scene
     particles: crate::particles::Particles,
+    /// Previous frame's main camera view-projection (for particle scene depth-buffer collision)
+    prev_vp: Option<Mat4>,
     /// Water shader values: (time s, wind x, wind y \[m/s, ENU\]) — set by the caller every frame
     pub water: [f32; 3],
     /// Cloud drift \[m\]: mean wind x 2 accumulated over frame time. (accumulated drift, smoothed wind, previous time)
@@ -254,7 +256,7 @@ struct Targets { ms: Option<wgpu::TextureView>,
     grab: Option<GrabTex>,
     /// group(2) scene copy (when off, a 1-pixel empty texture)
     scene_bg: wgpu::BindGroup }
-struct GrabTex { color: wgpu::Texture, depth: wgpu::Texture, color_copy: wgpu::Texture, depth_copy: wgpu::Texture }
+struct GrabTex { color: wgpu::Texture, depth: wgpu::Texture, color_copy: wgpu::Texture, depth_copy: wgpu::Texture, depth_copy_v: wgpu::TextureView }
 
 /// What is needed to build scene pipelines (per-material pipelines are added at scene upload)
 #[derive(Clone)]
@@ -328,10 +330,11 @@ fn make_targets(device: &wgpu::Device, format: wgpu::TextureFormat, out_size: (u
     let csize = if grab { size } else { wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 } };
     let cd = wgpu::TextureUsages::COPY_DST;
     let (color_copy, depth_copy) = (tex(format, "scene-copy", 1, tb | cd, csize), tex(DEPTH, "scene-depth-copy", 1, tb | cd, csize));
+    let depth_copy_v = depth_copy.create_view(&Default::default());
     let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("scene-copy"), layout: grab_bgl, entries: &[
         wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&color_copy.create_view(&Default::default())) },
-        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&depth_copy.create_view(&Default::default())) }] });
-    let grab = grab.then(|| GrabTex { color: off_tex.expect("scene copy texture"), depth: depth_tex, color_copy, depth_copy });
+        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&depth_copy_v) }] });
+    let grab = grab.then(|| GrabTex { color: off_tex.expect("scene copy texture"), depth: depth_tex, color_copy, depth_copy, depth_copy_v });
     Targets { ms, ms_u, off_u, depth, off, grab, scene_bg }
 }
 /// Non-sRGB view of an sRGB colour target: blending on it happens on the stored (display) values
@@ -661,7 +664,7 @@ impl Renderer {
         let flat_nrm = mk_1x1("flat-nrm", wgpu::TextureFormat::Rgba8Unorm, &[128, 128, 255, 255]);
         let tg = make_targets(&device, format, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -1233,6 +1236,7 @@ impl Renderer {
         let (w, h) = self.target.size();
         self.rsize = crate::quality::render_size(w, h, self.dpr, &self.quality, self.scale);
         self.tg = make_targets(&self.device, self.target.format(), (w, h), self.rsize, if self.quality.msaa { MSAA } else { 1 }, &self.blit_bgl, &self.s_lin, self.target.late(), &self.grab_bgl, self.grab);
+        self.particles.invalidate_sim_bg();
         if let Some(sc) = &mut self.scene { sc.bundles = None; } // scene copy bind group (group 2) changes
     }
     /// Change sun, sky and fog values (time of day, weather). Does not re-upload the scene; shadow on/off, size and cascades keep their set_scene values
@@ -1250,6 +1254,10 @@ impl Renderer {
     pub fn set_particle_splash(&mut self, id: crate::particles::ParticlesId, splash: &[crate::particles::Splash]) { self.particles.set_splash(id, splash); }
     pub fn set_particle_look(&mut self, id: crate::particles::ParticlesId, look: crate::particles::Look) { self.particles.set_look(id, look); }
     pub fn set_particle_forces(&mut self, id: crate::particles::ParticlesId, forces: crate::particles::Forces) { self.particles.set_forces(id, forces); }
+    /// Enable GPU bitonic back-to-front depth sorting for a particle system (prevents popping on dense alpha-blended smoke/mist)
+    pub fn set_particle_sort(&mut self, id: crate::particles::ParticlesId, sort: bool) { self.particles.set_sort(id, sort); }
+    /// Enable scene depth-buffer collision for a particle system (requires `set_scene_copy(true)`): 0 = off, >0 = bounce restitution, <0 = kill on hit
+    pub fn set_particle_depth_collision(&mut self, id: crate::particles::ParticlesId, restitution: f32) { self.particles.set_depth_collision(id, restitution); }
     pub fn remove_particles(&mut self, id: crate::particles::ParticlesId) { self.particles.remove(id); }
     /// Moves every particle system forward by dt \[s\] in the next frame (call once per frame; pauses longer than 0.25 s are skipped)
     pub fn advance_particles(&mut self, dt: f32) { self.particles.advance(dt); }
@@ -1411,7 +1419,10 @@ impl Renderer {
                             cl.march(&self.device, &self.queue, &mut enc, tw(Pass::CloudMarch), crs, f.view_proj, f.inv_vp, f.cam, f.sun_dir, f.sun_col, f.hemi_sky, fog_sigma, wind);
                         }
                     }
-                    Pass::Particles => { self.particles.simulate(&self.device, &self.queue, &mut enc, twc(Pass::Particles)); }
+                    Pass::Particles => {
+                        let dv = self.tg.grab.as_ref().map(|g| &g.depth_copy_v);
+                        self.particles.simulate(&self.device, &self.queue, &mut enc, twc(Pass::Particles), v.eye, self.prev_vp, dv, self.tune.particle_sort, self.tune.particle_depth_collision);
+                    }
                     Pass::LightCull => { if sc.frame_u.nlight[3] > 0.5 { self.light_culler.cull(&mut enc, &sc.cull_bg, twc(Pass::LightCull)); } }
                     Pass::Scene => {
                         // Scene target: (with MSAA, multisample → resolve) scene image (off when drawn smaller, otherwise the surface)
@@ -1448,6 +1459,7 @@ impl Renderer {
                         }
                     }
                 } }
+                self.prev_vp = Some(v.view_proj);
             }
             _ => {
                 let _rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor { multiview_mask: None, label: None,
