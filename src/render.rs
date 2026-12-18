@@ -40,7 +40,11 @@ enum ExtRes { Buf(wgpu::Buffer), Tex(wgpu::TextureView) }
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct MatU { base: [f32; 4], emissive: [f32; 4], flags: [f32; 4], photo: [f32; 4], extra: [f32; 4], imp: [f32; 4], ext: [[f32; 4]; 22], dith: [f32; 4], pbr: [f32; 4] }
+struct MatU { base: [f32; 4], emissive: [f32; 4], flags: [f32; 4], photo: [f32; 4], extra: [f32; 4], imp: [f32; 4], ext: [[f32; 4]; 22], dith: [f32; 4], pbr: [f32; 4], skin: [u32; 4] }
+/// Byte offset of MatU::skin (rewritten when attaching a skeletal skin)
+const SKIN_OFF: u64 = std::mem::offset_of!(MatU, skin) as u64;
+/// Maximum joint matrices stored in the GPU skinning palette buffer (4096 × 64 B = 256 KB)
+const MAX_JOINTS: u32 = 4096;
 
 /// sRGB and linear views of one uploaded mipmapped RGBA8 texture (zero extra GPU memory).
 #[derive(Clone)]
@@ -99,6 +103,8 @@ pub(crate) struct PartGpu {
     pub(crate) show: bool,
     /// This frame, per LOD level (main view, shadow, far shadow): (start in vis buffer, count, original buffer as is)
     pub(crate) vis: Vec<[(u32, u32, bool); VIEWS]>,
+    /// Skeletal skinning joint palette slice `(offset, count)` in `Renderer::joint_buf`, if skinned
+    pub(crate) skin: Option<(u32, u32)>,
 }
 
 /// Parts that get LOD meshes: high triangle count per part and high in total across the scene (e.g. many repeated loads, barrels, boxes).
@@ -193,6 +199,8 @@ pub struct Renderer {
     spot_pipe: wgpu::RenderPipeline, spot_buf: wgpu::Buffer, spot_bg: wgpu::BindGroup, spot_req: bool,
     /// Clustered Forward+ compute light culling pass and cluster tables (bound at group 0 bindings 21-22)
     light_culler: crate::passes::lights::LightCuller,
+    /// Skeletal skinning joint matrix palette (bound at group 0 binding 23 in vertex stage)
+    joint_buf: wgpu::Buffer, joint_used: u32,
     /// Alpha-cut material depth pre-pass
     cut_pre: bool,
     px_cull: bool,
@@ -542,6 +550,7 @@ impl Renderer {
         let raw_entry = |b| wgpu::BindGroupLayoutEntry { binding: b, visibility: fv, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None };
         let ubo_entry = |b, vis| wgpu::BindGroupLayoutEntry { binding: b, visibility: vis, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None };
         let ro_storage_entry = |b| wgpu::BindGroupLayoutEntry { binding: b, visibility: fv, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None };
+        let v_storage_entry = |b| wgpu::BindGroupLayoutEntry { binding: b, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None };
         let smp_entry = |b| wgpu::BindGroupLayoutEntry { binding: b, visibility: fv, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None };
         let ext_bind: Vec<crate::ext::ExtBinding> = opt.ext.as_ref().map(|e| e.bindings.clone()).unwrap_or_default();
         let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("frame"), entries: &[
@@ -551,7 +560,7 @@ impl Renderer {
             wgpu::BindGroupLayoutEntry { binding: 8, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
             wgpu::BindGroupLayoutEntry { binding: 9, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison), count: None },
             tex_entry(10, wgpu::TextureViewDimension::D2),
-            ro_storage_entry(21), ro_storage_entry(22),
+            ro_storage_entry(21), ro_storage_entry(22), v_storage_entry(23),
             ].into_iter().chain(ext_bind.iter().enumerate().map(|(k, b)| { let n = crate::ext::EXT_BINDING0 + k as u32; match b {
                 crate::ext::ExtBinding::Uniform { .. } => ubo_entry(n, fv), crate::ext::ExtBinding::Texture { filterable: true } => tex_entry(n, wgpu::TextureViewDimension::D2),
                 crate::ext::ExtBinding::Texture { filterable: false } => raw_entry(n) } })).collect::<Vec<_>>() });
@@ -564,7 +573,7 @@ impl Renderer {
             tex_entry(5, wgpu::TextureViewDimension::D2),
             tex_entry(6, wgpu::TextureViewDimension::D2),
         ] });
-        let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("shadow"), entries: &[ubo_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)] });
+        let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("shadow"), entries: &[ubo_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT), v_storage_entry(23)] });
         // group(2) scene copy: 0 = color (scene drawn through opaque and clouds), 1 = depth (reverse-Z)
         let grab_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("scene-copy"), entries: &[tex_entry(0, wgpu::TextureViewDimension::D2),
             wgpu::BindGroupLayoutEntry { binding: 1, visibility: fv, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None }] });
@@ -596,8 +605,11 @@ impl Renderer {
         });
         if let Some(p) = progress { p.step(); }
         // Spot shadows: same shading-free depth pass, camera from a small uniform with a dynamic offset per tile (frame binding 20, reserved)
-        let spot_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("spot-shadow"), entries: &[wgpu::BindGroupLayoutEntry { binding: 20, visibility: wgpu::ShaderStages::VERTEX,
-            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(64) }, count: None }] });
+        let spot_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("spot-shadow"), entries: &[
+            wgpu::BindGroupLayoutEntry { binding: 20, visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(64) }, count: None },
+            v_storage_entry(23),
+        ] });
         let spot_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&spot_bgl), Some(&mat_bgl)], immediate_size: 0 });
         let spot_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("spot-shadow"), layout: Some(&spot_layout),
@@ -607,9 +619,13 @@ impl Renderer {
             depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::LessEqual), stencil: Default::default(), bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 } }),
             multisample: Default::default(), multiview_mask: None, cache: None,
         });
+        let id_joints = vec![Mat4::IDENTITY.to_cols_array_2d(); MAX_JOINTS as usize];
+        let joint_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("joints"), contents: bytemuck::cast_slice(&id_joints), usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST });
         let spot_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("spot-shadow"), size: 256 * SPOT_SHADOWS as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let spot_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &spot_bgl, entries: &[wgpu::BindGroupEntry { binding: 20,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &spot_buf, offset: 0, size: wgpu::BufferSize::new(64) }) }] });
+        let spot_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &spot_bgl, entries: &[
+            wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &spot_buf, offset: 0, size: wgpu::BufferSize::new(64) }) },
+            wgpu::BindGroupEntry { binding: 23, resource: joint_buf.as_entire_binding() },
+        ] });
         let kit = PipeKit { shader, layout, format, msaa, a2c: opt.diag.alpha_to_coverage };
         let none: [(&str, f64); 0] = [];
         // Build the 14 base pipelines concurrently: DX12 FXC takes 4~5 s each, so building them in sequence takes over 1 minute to first frame (measured on Windows)
@@ -645,7 +661,7 @@ impl Renderer {
         let flat_nrm = mk_1x1("flat-nrm", wgpu::TextureFormat::Rgba8Unorm, &[128, 128, 255, 255]);
         let tg = make_targets(&device, format, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, light_culler, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -775,12 +791,19 @@ impl Renderer {
             wgpu::BindGroupEntry { binding: 8, resource: tv(&sh_view) }, wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Sampler(&self.s_cmp) },
             wgpu::BindGroupEntry { binding: 10, resource: tv(&macro_v) },
             wgpu::BindGroupEntry { binding: 21, resource: self.light_culler.counts_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 22, resource: self.light_culler.indices_buf.as_entire_binding() }].into_iter().chain(ext_res.iter().enumerate().map(|(k, r)| wgpu::BindGroupEntry { binding: crate::ext::EXT_BINDING0 + k as u32, resource: match r { ExtRes::Buf(b) => b.as_entire_binding(), ExtRes::Tex(t) => tv(t) } })).collect::<Vec<_>>() });
+            wgpu::BindGroupEntry { binding: 22, resource: self.light_culler.indices_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 23, resource: self.joint_buf.as_entire_binding() }].into_iter().chain(ext_res.iter().enumerate().map(|(k, r)| wgpu::BindGroupEntry { binding: crate::ext::EXT_BINDING0 + k as u32, resource: match r { ExtRes::Buf(b) => b.as_entire_binding(), ExtRes::Tex(t) => tv(t) } })).collect::<Vec<_>>() });
         let cull_bg = self.light_culler.make_bg(&self.device, &frame_buf);
         let shadow_bgl = self.shadow_pipe.get_bind_group_layout(0);
         let frame_buf2 = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("frame2"), size: std::mem::size_of::<FrameU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let shadow_bg2 = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &shadow_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buf2.as_entire_binding() }] });
-        let shadow_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &shadow_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buf.as_entire_binding() }] });
+        let shadow_bg2 = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &shadow_bgl, entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: frame_buf2.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 23, resource: self.joint_buf.as_entire_binding() },
+        ] });
+        let shadow_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &shadow_bgl, entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: frame_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 23, resource: self.joint_buf.as_entire_binding() },
+        ] });
 
         // Material textures: mipmaps built on the GPU (both sRGB and linear views share the same texture)
         let white_iv = ImgView { srgb: self.white.clone(), lin: self.white_lin.clone() };
@@ -826,7 +849,13 @@ impl Renderer {
         let views = if self.spot_req { VIEWS } else { 3 };
         let vis_buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("vis"), size: (total.max(1) * views * 80) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let scratch = Vec::with_capacity(total * views);
+        self.joint_used = 0;
         self.scene = Some(SceneGpu { frame_u: fu, frame_buf, frame_bg, cull_bg, shadow_bg, frame_buf2, shadow_bg2, parts, vis_buf, scratch, draws, blend_order, disp_order, outdoor: scene.env.is_some(), atlas, spot_t, spot_y: sh_size, spots: 0, shadow, bundles: None });
+        for (si, sk) in &scene.skins {
+            if let Some(&gi) = gpu_of.get(*si).filter(|&&i| i != usize::MAX) {
+                self.attach_skin_idx(gi, sk.joints.len());
+            }
+        }
         t0.elapsed().as_secs_f64() * 1e3
     }
 
@@ -897,7 +926,7 @@ impl Renderer {
         let nlev = lod_err.len();
         let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(&part.name), contents: bytemuck::cast_slice(&data), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST });
         let n = data.len() as u32;
-        let pg = PartGpu { moving: false, gen: self.next_gen(), name: part.name.clone(), lsph: [c.x, c.y, c.z, r], buf, data, sph, scl, base: part.instances.clone(), lod_err, lod_tris, lv: vec![0; n as usize], keys: Vec::with_capacity(n as usize), blend: false, far: 0.0, dith: DITH_ALL, show: false, vis: vec![[(0, n, true); VIEWS]; nlev] };
+        let pg = PartGpu { moving: false, gen: self.next_gen(), name: part.name.clone(), lsph: [c.x, c.y, c.z, r], buf, data, sph, scl, base: part.instances.clone(), lod_err, lod_tris, lv: vec![0; n as usize], keys: Vec::with_capacity(n as usize), blend: false, far: 0.0, dith: DITH_ALL, show: false, vis: vec![[(0, n, true); VIEWS]; nlev], skin: None };
         let mut draws = Vec::new();
         for p in &part.prims {
             let pk = part.prims.iter().position(|q| std::ptr::eq(q, p)).unwrap();
@@ -928,7 +957,7 @@ impl Renderer {
                 if m.ao_strength > 0.0 { m.ao_strength } else { 1.0 },
                 pbr_flags,
             ];
-            let mu = MatU { base: m.base, emissive: [m.emissive[0], m.emissive[1], m.emissive[2], m.metal], flags: [mode, size, gain, m.cut], photo: [turn, vary, m.unlit as u8 as f32, m.ground as u8 as f32], extra: [layer_pull(m.layer), m.mode as f32, m.swap[0], m.swap[1]], imp: if m.mode == 0 { [m.imp[0], m.imp[1], (m.no_receive as u8 | (m.billboard as u8) << 1) as f32, m.imp[3]] } else { m.imp }, ext: m.ext, dith: [0.0, 1.0, 0.0, 0.0], pbr };
+            let mu = MatU { base: m.base, emissive: [m.emissive[0], m.emissive[1], m.emissive[2], m.metal], flags: [mode, size, gain, m.cut], photo: [turn, vary, m.unlit as u8 as f32, m.ground as u8 as f32], extra: [layer_pull(m.layer), m.mode as f32, m.swap[0], m.swap[1]], imp: if m.mode == 0 { [m.imp[0], m.imp[1], (m.no_receive as u8 | (m.billboard as u8) << 1) as f32, m.imp[3]] } else { m.imp }, ext: m.ext, dith: [0.0, 1.0, 0.0, 0.0], pbr, skin: [0; 4] };
             let mb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&mu), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST });
             let mat = {
                 let tvw = m.image.or(m.photo.as_ref().map(|p| p.image)).and_then(|i| img_views.get(i)).map(|v| &v.srgb).unwrap_or(&self.white);
@@ -991,6 +1020,49 @@ impl Renderer {
     pub fn remove_part(&mut self, id: PartId) {
         let Some(sc) = self.scene.as_mut() else { return };
         if Self::drop_part(sc, id) { Self::reorder(sc); }
+    }
+    /// Attach a skeletal skinning joint palette of `joint_count` bones to an uploaded part (initialised to identity).
+    /// Returns `false` if the handle is stale, `joint_count == 0`, or the joint palette is full.
+    pub fn set_part_skin(&mut self, id: PartId, joint_count: usize) -> bool {
+        let valid = self.scene.as_ref().and_then(|s| s.parts.get(id.idx as usize)).is_some_and(|p| p.gen == id.gen && id.gen != 0);
+        if !valid { return false; }
+        self.attach_skin_idx(id.idx as usize, joint_count)
+    }
+    fn attach_skin_idx(&mut self, idx: usize, joint_count: usize) -> bool {
+        let Some(sc) = self.scene.as_mut() else { return false };
+        let count = joint_count as u32;
+        if count == 0 || self.joint_used.saturating_add(count) > MAX_JOINTS { return false; }
+        let off = self.joint_used;
+        self.joint_used += count;
+        sc.parts[idx].skin = Some((off, count));
+        let ids = vec![Mat4::IDENTITY.to_cols_array_2d(); joint_count];
+        self.queue.write_buffer(&self.joint_buf, off as u64 * 64, bytemuck::cast_slice(&ids));
+        let skin_u = if self.tune.skinning { [off + 1, count, 0, 0] } else { [0; 4] };
+        for d in &sc.draws {
+            if d.inst == idx {
+                self.queue.write_buffer(&d.mbuf, SKIN_OFF, bytemuck::cast_slice(&skin_u));
+            }
+        }
+        true
+    }
+    /// Update the joint skinning matrices (`joint_world * inverse_bind`) for a skinned part.
+    /// Accepts either a `PartId` (from `add_part`) or a scene part index via `update_joints_at`. Zero allocation.
+    pub fn update_joints(&mut self, id: PartId, matrices: &[Mat4]) {
+        let Some(sc) = self.scene.as_ref() else { return };
+        let Some(p) = sc.parts.get(id.idx as usize).filter(|p| p.gen == id.gen && id.gen != 0) else { return };
+        if let Some((off, cnt)) = p.skin {
+            let n = (matrices.len() as u32).min(cnt) as usize;
+            if n > 0 { self.queue.write_buffer(&self.joint_buf, off as u64 * 64, bytemuck::cast_slice(&matrices[..n])); }
+        }
+    }
+    /// Update the joint skinning matrices for a skinned part uploaded via `set_scene` by its `scene.parts` index.
+    pub fn update_joints_at(&mut self, part_index: usize, matrices: &[Mat4]) {
+        let Some(sc) = self.scene.as_ref() else { return };
+        let Some(p) = sc.parts.get(part_index).filter(|p| p.gen != 0) else { return };
+        if let Some((off, cnt)) = p.skin {
+            let n = (matrices.len() as u32).min(cnt) as usize;
+            if n > 0 { self.queue.write_buffer(&self.joint_buf, off as u64 * 64, bytemuck::cast_slice(&matrices[..n])); }
+        }
     }
     fn drop_part(sc: &mut SceneGpu, id: PartId) -> bool {
         let i = id.idx as usize;

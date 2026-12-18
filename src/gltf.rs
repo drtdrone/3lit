@@ -45,6 +45,10 @@ pub struct Model {
     pub images: Vec<Image>,
     /// Point and spot lights in the model's frame (Z-up); give them to `Renderer::set_lights` after placing them
     pub lights: Vec<Light>,
+    /// Skeletal skins attached by part index (`(part_index, Skin)`)
+    pub skins: Vec<(usize, crate::skin::Skin)>,
+    /// Keyframe animation clips targeting the skeleton node hierarchies in `skins`
+    pub clips: Vec<crate::skin::Clip>,
     /// Features in the file that were skipped (one line each)
     pub warnings: Vec<String>,
 }
@@ -68,6 +72,7 @@ impl Model {
             scene.objects += p.instances.len();
             scene.parts.push(p);
         }
+        for (pi, sk) in self.skins { scene.skins.push((first + pi, sk)); }
         first..scene.parts.len()
     }
 
@@ -123,6 +128,10 @@ pub struct Doc {
     pub images: Vec<Image>,
     /// Point and spot lights, already in the Z-up frame
     pub lights: Vec<Light>,
+    /// Skeletal skins by glTF mesh index (`(mesh_index, Skin)`)
+    pub skins: Vec<(usize, crate::skin::Skin)>,
+    /// Keyframe animation clips
+    pub clips: Vec<crate::skin::Clip>,
     pub warnings: Vec<String>,
 }
 
@@ -139,13 +148,16 @@ impl Doc {
         let mut inst: BTreeMap<usize, Vec<Mat4>> = BTreeMap::new();
         for n in &self.nodes { if let Some(m) = n.mesh { inst.entry(m).or_default().push(Y_UP_TO_ENU * n.world); } }
         let mut parts = Vec::new();
+        let mut mesh_to_part: BTreeMap<usize, usize> = BTreeMap::new();
         for (k, mesh) in self.meshes.into_iter().enumerate() {
             let Some(instances) = inst.remove(&k) else { continue };
             if mesh.prims.is_empty() { continue; }
             let pname = format!("{name}/{}", mesh.name.unwrap_or_else(|| k.to_string()));
+            mesh_to_part.insert(k, parts.len());
             parts.push(Part { name: pname, prims: mesh.prims, instances, icol: None, lods: vec![], lod_auto: true });
         }
-        Model { parts, images: self.images, lights: self.lights, warnings: self.warnings }
+        let skins = self.skins.into_iter().filter_map(|(mi, sk)| mesh_to_part.get(&mi).map(|&pi| (pi, sk))).collect();
+        Model { parts, images: self.images, lights: self.lights, skins, clips: self.clips, warnings: self.warnings }
     }
 
     /// Copies of a mesh's pieces with `m` baked into the vertices (normals by the inverse transpose,
@@ -274,14 +286,17 @@ fn build_doc(bytes: &[u8], dir: Option<&Path>, opt: Options) -> Result<Doc, Stri
         None => { warnings.push("no scene; meshes placed at the origin".into()); vec![] }
     };
     if scene.is_none() { for m in doc.meshes() { nodes.push(Node { name: None, mesh: Some(m.index()), world: Mat4::IDENTITY, parent: None }); } }
-    let (mut skins, mut cams) = (false, false);
+    let mut cams = false;
+    let mut node_skins: Vec<(usize, usize, usize)> = Vec::new(); // (gltf_mesh_idx, gltf_skin_idx, gltf_node_idx)
     let limit = doc.nodes().count() * 4 + 16;
     while let Some((n, parent, up)) = stack.pop() {
         if nodes.len() > limit { return Err("node hierarchy has a cycle".into()); }
         let w = parent * Mat4::from_cols_array_2d(&n.transform().matrix());
         let me = nodes.len();
         nodes.push(Node { name: n.name().map(str::to_string), mesh: n.mesh().map(|m| m.index()), world: w, parent: up });
-        skins |= n.skin().is_some();
+        if let (Some(m), Some(sk)) = (n.mesh(), n.skin()) {
+            node_skins.push((m.index(), sk.index(), n.index()));
+        }
         cams |= n.camera().is_some();
         if let Some(l) = n.light() {
             let wz = Y_UP_TO_ENU * w;
@@ -299,9 +314,73 @@ fn build_doc(bytes: &[u8], dir: Option<&Path>, opt: Options) -> Result<Doc, Stri
         }
         for c in n.children().collect::<Vec<_>>().into_iter().rev() { stack.push((c, w, Some(me))); }
     }
-    if skins { warnings.push("skins ignored (meshes drawn in bind pose)".into()); }
     if cams { warnings.push("cameras ignored".into()); }
-    if doc.animations().next().is_some() { warnings.push("animations ignored".into()); }
+
+    // Build glTF-indexed node TRS hierarchy for skinning & animations
+    let n_gltf_nodes = doc.nodes().count();
+    let mut joint_nodes = vec![crate::skin::JointNode::default(); n_gltf_nodes];
+    for n in doc.nodes() {
+        let (t, r, s) = n.transform().decomposed();
+        let ni = n.index();
+        joint_nodes[ni].translation = t;
+        joint_nodes[ni].rotation = r;
+        joint_nodes[ni].scale = s;
+        for c in n.children() {
+            if c.index() < n_gltf_nodes { joint_nodes[c.index()].parent = Some(ni); }
+        }
+    }
+    let mut skins: Vec<(usize, crate::skin::Skin)> = Vec::new();
+    let mut seen_skin_mesh = std::collections::BTreeSet::new();
+    for (mi, si, mni) in node_skins {
+        if !seen_skin_mesh.insert(mi) { continue; }
+        if let Some(sk) = doc.skins().nth(si) {
+            let joints: Vec<usize> = sk.joints().map(|j| j.index()).collect();
+            let inverse_bind: Vec<Mat4> = match sk.inverse_bind_matrices() {
+                Some(acc) => read_attr::<16>(&acc, &buffers)?.into_iter().map(|m| Mat4::from_cols_array(&m)).collect(),
+                None => vec![Mat4::IDENTITY; joints.len()],
+            };
+            skins.push((mi, crate::skin::Skin { joints, inverse_bind, nodes: joint_nodes.clone(), mesh_node: Some(mni) }));
+        }
+    }
+    let mut clips: Vec<crate::skin::Clip> = Vec::new();
+    for anim in doc.animations() {
+        let mut channels = Vec::new();
+        let mut duration = 0.0f32;
+        for ch in anim.channels() {
+            let smp = ch.sampler();
+            let interp = match smp.interpolation() {
+                gltf::animation::Interpolation::Step => crate::skin::Interp::Step,
+                gltf::animation::Interpolation::Linear => crate::skin::Interp::Linear,
+                gltf::animation::Interpolation::CubicSpline => {
+                    warnings.push(format!("animation {:?}: CUBICSPLINE approximated as LINEAR", anim.name().unwrap_or("")));
+                    crate::skin::Interp::Linear
+                }
+            };
+            let times: Vec<f32> = read_attr::<1>(&smp.input(), &buffers)?.into_iter().map(|v| v[0]).collect();
+            if let Some(&last) = times.last() { duration = duration.max(last); }
+            let target = ch.target();
+            let node = target.node().index();
+            let (path, values) = match target.property() {
+                gltf::animation::Property::Translation => (
+                    crate::skin::ChannelPath::Translation,
+                    read_attr::<3>(&smp.output(), &buffers)?.into_iter().flatten().collect(),
+                ),
+                gltf::animation::Property::Scale => (
+                    crate::skin::ChannelPath::Scale,
+                    read_attr::<3>(&smp.output(), &buffers)?.into_iter().flatten().collect(),
+                ),
+                gltf::animation::Property::Rotation => (
+                    crate::skin::ChannelPath::Rotation,
+                    read_attr::<4>(&smp.output(), &buffers)?.into_iter().flatten().collect(),
+                ),
+                gltf::animation::Property::MorphTargetWeights => continue,
+            };
+            channels.push(crate::skin::Channel { node, path, interp, times, values });
+        }
+        if !channels.is_empty() {
+            clips.push(crate::skin::Clip { name: anim.name().unwrap_or("").to_string(), duration, channels });
+        }
+    }
 
     // Meshes no node uses stay empty (their images are not decoded)
     let used: std::collections::BTreeSet<usize> = nodes.iter().filter_map(|n| n.mesh).collect();
@@ -348,7 +427,24 @@ fn build_doc(bytes: &[u8], dir: Option<&Path>, opt: Options) -> Result<Doc, Stri
                     None => [u, v],
                 }
             };
-            let verts = (0..pos.len()).map(|i| Vertex { pos: pos[i], nrm: nrm[i], uv: uv_at(i), col: col[i], ext: [0.0; 4] }).collect();
+            let joints0: Option<Vec<[f32; 4]>> = match pr.get(&gltf::Semantic::Joints(0)) {
+                Some(a) => Some(read_attr::<4>(&a, &buffers)?),
+                None => None,
+            };
+            let weights0: Option<Vec<[f32; 4]>> = match pr.get(&gltf::Semantic::Weights(0)) {
+                Some(a) => Some(read_attr::<4>(&a, &buffers)?),
+                None => None,
+            };
+            let verts = (0..pos.len()).map(|i| {
+                let ext = match (&joints0, &weights0) {
+                    (Some(js), Some(ws)) => crate::skin::pack_skin_ext(
+                        [js[i][0] as u16, js[i][1] as u16, js[i][2] as u16, js[i][3] as u16],
+                        ws[i],
+                    ),
+                    _ => [0.0; 4],
+                };
+                Vertex { pos: pos[i], nrm: nrm[i], uv: uv_at(i), col: col[i], ext }
+            }).collect();
             let tex = match pbr.base_color_texture() {
                 Some(t) => {
                     if t.tex_coord() != 0 { warnings.push(format!("material {:?}: base colour texture uses TEXCOORD_{}, read as TEXCOORD_0", m.name(), t.tex_coord())); }
@@ -403,7 +499,7 @@ fn build_doc(bytes: &[u8], dir: Option<&Path>, opt: Options) -> Result<Doc, Stri
         meshes.push(out);
     }
     warnings.dedup();
-    Ok(Doc { meshes, nodes, images, lights, warnings })
+    Ok(Doc { meshes, nodes, images, lights, skins, clips, warnings })
 }
 
 /// Area-weighted vertex normals for primitives that have none

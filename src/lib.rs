@@ -16,6 +16,7 @@ pub mod render;
 pub mod overlay;
 pub mod particles;
 pub mod scene;
+pub mod skin;
 pub mod world;
 pub mod backend;
 pub mod passes;

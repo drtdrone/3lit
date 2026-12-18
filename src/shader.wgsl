@@ -51,6 +51,7 @@ struct Mat {
   ext: array<vec4<f32>, 22>, // extension material values (mode 6 and up, ext.rs)
   dith: vec4<f32>,     // x, y = screen-door range [lo, hi) of swap_noise kept (cross-fades between groups; [0, 1) = all)
   pbr: vec4<f32>,      // (roughness, normal_scale, ao_strength, pbr_flags: bit0=nrm bit1=mr bit2=ao bit3=emi)
+  skin: vec4<u32>,     // x = joint palette offset + 1 (0 = unskinned), y = joint count
 };
 @group(0) @binding(0) var<uniform> fr: Frame;
 @group(0) @binding(1) var t_floor: texture_2d<f32>;
@@ -72,6 +73,7 @@ struct Mat {
 @group(0) @binding(9) var s_cmp: sampler_comparison;
 @group(0) @binding(21) var<storage, read> cluster_counts: array<u32>;
 @group(0) @binding(22) var<storage, read> cluster_indices: array<u32>;
+@group(0) @binding(23) var<storage, read> joints: array<mat4x4<f32>>;
 
 const CLUSTER_X: u32 = 16u;
 const CLUSTER_Y: u32 = 9u;
@@ -142,9 +144,21 @@ fn vary(m3: vec4<f32>) -> vec3<f32> {
 struct Placed { w: vec4<f32>, n: vec3<f32> };
 fn bb_mode() -> u32 { if (mmode() > 0.5) { return 0u; } return (u32(mat.imp.z) >> 1u) & 3u; }
 fn place(v: VIn, vp: mat4x4<f32>, eye: vec4<f32>) -> Placed {
+  var pos = v.pos;
+  var nrm = v.nrm;
+  if (mat.skin.x > 0u) {
+    let base = mat.skin.x - 1u;
+    let j0 = u32(floor(v.ext.x)); let w0 = (v.ext.x - floor(v.ext.x)) * 2.0;
+    let j1 = u32(floor(v.ext.y)); let w1 = (v.ext.y - floor(v.ext.y)) * 2.0;
+    let j2 = u32(floor(v.ext.z)); let w2 = (v.ext.z - floor(v.ext.z)) * 2.0;
+    let j3 = u32(floor(v.ext.w)); let w3 = (v.ext.w - floor(v.ext.w)) * 2.0;
+    let sm = joints[base + j0] * w0 + joints[base + j1] * w1 + joints[base + j2] * w2 + joints[base + j3] * w3;
+    pos = (sm * vec4<f32>(pos, 1.0)).xyz;
+    nrm = (sm * vec4<f32>(nrm, 0.0)).xyz;
+  }
   let m = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
   let b = bb_mode();
-  if (b == 0u) { return Placed(m * vec4<f32>(v.pos, 1.0), (m * vec4<f32>(v.nrm, 0.0)).xyz); }
+  if (b == 0u) { return Placed(m * vec4<f32>(pos, 1.0), (m * vec4<f32>(nrm, 0.0)).xyz); }
   let c = v.m3.xyz;
   let s = vec3<f32>(length(v.m0.xyz), length(v.m1.xyz), length(v.m2.xyz));
   let r0 = normalize(vec3<f32>(vp[0].x, vp[1].x, vp[2].x));
