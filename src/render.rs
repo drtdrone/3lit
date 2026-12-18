@@ -40,7 +40,19 @@ enum ExtRes { Buf(wgpu::Buffer), Tex(wgpu::TextureView) }
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct MatU { base: [f32; 4], emissive: [f32; 4], flags: [f32; 4], photo: [f32; 4], extra: [f32; 4], imp: [f32; 4], ext: [[f32; 4]; 22], dith: [f32; 4] }
+struct MatU { base: [f32; 4], emissive: [f32; 4], flags: [f32; 4], photo: [f32; 4], extra: [f32; 4], imp: [f32; 4], ext: [[f32; 4]; 22], dith: [f32; 4], pbr: [f32; 4] }
+
+/// sRGB and linear views of one uploaded mipmapped RGBA8 texture (zero extra GPU memory).
+#[derive(Clone)]
+pub(crate) struct ImgView { pub(crate) srgb: wgpu::TextureView, pub(crate) lin: wgpu::TextureView }
+impl ImgView {
+    pub(crate) fn from_tex(t: &wgpu::Texture) -> Self {
+        Self {
+            srgb: t.create_view(&Default::default()),
+            lin: t.create_view(&wgpu::TextureViewDescriptor { format: Some(wgpu::TextureFormat::Rgba8Unorm), ..Default::default() }),
+        }
+    }
+}
 /// Byte offset of MatU::dith (rewritten in place by set_group_dither)
 const DITH_OFF: u64 = std::mem::offset_of!(MatU, dith) as u64;
 /// Full screen-door range (no dithering)
@@ -138,8 +150,8 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     frame_bgl: wgpu::BindGroupLayout,
-    /// Cell group streaming (groups.rs), white texture for materials without a texture
-    groups: groups::Groups, white: wgpu::TextureView,
+    /// Cell group streaming (groups.rs), fallback 1×1 textures (sRGB white, linear white, flat tangent normal)
+    groups: groups::Groups, white: wgpu::TextureView, white_lin: wgpu::TextureView, flat_nrm: wgpu::TextureView,
     mipgen: crate::passes::mip::MipGen,
     /// Shader extension: resource layout, how blend passes draw, renderer + extension WGSL (grass shader is appended too)
     ext_bind: Vec<crate::ext::ExtBinding>, ext_blend: Vec<u8>, shader_src: String,
@@ -543,7 +555,15 @@ impl Renderer {
             ].into_iter().chain(ext_bind.iter().enumerate().map(|(k, b)| { let n = crate::ext::EXT_BINDING0 + k as u32; match b {
                 crate::ext::ExtBinding::Uniform { .. } => ubo_entry(n, fv), crate::ext::ExtBinding::Texture { filterable: true } => tex_entry(n, wgpu::TextureViewDimension::D2),
                 crate::ext::ExtBinding::Texture { filterable: false } => raw_entry(n) } })).collect::<Vec<_>>() });
-        let mat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("mat"), entries: &[ubo_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT), tex_entry(1, wgpu::TextureViewDimension::D2), smp_entry(2)] });
+        let mat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("mat"), entries: &[
+            ubo_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+            tex_entry(1, wgpu::TextureViewDimension::D2),
+            smp_entry(2),
+            tex_entry(3, wgpu::TextureViewDimension::D2),
+            tex_entry(4, wgpu::TextureViewDimension::D2),
+            tex_entry(5, wgpu::TextureViewDimension::D2),
+            tex_entry(6, wgpu::TextureViewDimension::D2),
+        ] });
         let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("shadow"), entries: &[ubo_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)] });
         // group(2) scene copy: 0 = color (scene drawn through opaque and clouds), 1 = depth (reverse-Z)
         let grab_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("scene-copy"), entries: &[tex_entry(0, wgpu::TextureViewDimension::D2),
@@ -616,13 +636,20 @@ impl Renderer {
         let rsize = crate::quality::render_size(tw, th, dpr, &quality, scale);
         let grab = opt.tune.scene_copy;
         let light_culler = crate::passes::lights::LightCuller::new(&device);
+        let mk_1x1 = |label, fmt, px: &[u8; 4]| {
+            let t = device.create_texture_with_data(&queue, &wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some(label), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: fmt, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }, wgpu::util::TextureDataOrder::LayerMajor, px);
+            t.create_view(&Default::default())
+        };
+        let white = mk_1x1("white", wgpu::TextureFormat::Rgba8UnormSrgb, &[255, 255, 255, 255]);
+        let white_lin = mk_1x1("white-lin", wgpu::TextureFormat::Rgba8Unorm, &[255, 255, 255, 255]);
+        let flat_nrm = mk_1x1("flat-nrm", wgpu::TextureFormat::Rgba8Unorm, &[128, 128, 255, 255]);
         let tg = make_targets(&device, format, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab);
-        Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white: { let t = device.create_texture_with_data(&queue, &wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some("white"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }, wgpu::util::TextureDataOrder::LayerMajor, &[255, 255, 255, 255]); t.create_view(&Default::default()) }, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
+        Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
             clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, light_culler, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, scale, dpr, rsize })
     }
 
-    /// Upload an sRGB texture; mipmaps are generated on the GPU (mipmaps, anisotropy 8). Does not copy rgba
-    fn mipped(&self, w: u32, h: u32, rgba: &[u8]) -> wgpu::TextureView {
+    /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
+    fn mipped_views(&self, w: u32, h: u32, rgba: &[u8]) -> ImgView {
         let t = self.mip_tex(w, h);
         self.write_rows(&t, w, rgba, 0, h);
         let levels = t.mip_level_count();
@@ -631,8 +658,10 @@ impl Renderer {
             self.mipgen.record(&self.device, &mut enc, &t, levels);
             self.queue.submit([enc.finish()]);
         }
-        t.create_view(&Default::default())
+        ImgView::from_tex(&t)
     }
+    /// Upload an sRGB texture; mipmaps are generated on the GPU (mipmaps, anisotropy 8). Does not copy rgba
+    fn mipped(&self, w: u32, h: u32, rgba: &[u8]) -> wgpu::TextureView { self.mipped_views(w, h, rgba).srgb }
     /// sRGB texture with a full mip chain (levels generated on the GPU: MipGen draws through an Rgba8Unorm view)
     pub(crate) fn mip_tex(&self, w: u32, h: u32) -> wgpu::Texture {
         let levels = 32 - w.max(h).leading_zeros();
@@ -753,14 +782,14 @@ impl Renderer {
         let shadow_bg2 = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &shadow_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buf2.as_entire_binding() }] });
         let shadow_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &shadow_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buf.as_entire_binding() }] });
 
-        // Material textures: mipmaps built on the CPU and uploaded (mipmaps, anisotropy 8)
-        let white = self.mk_tex(1, 1, 1, d2, wgpu::TextureFormat::Rgba8UnormSrgb, 4, &[255, 255, 255, 255]);
-        let mut img_views: Vec<wgpu::TextureView> = scene.images.iter().map(|im| if im.rgba.is_empty() { white.clone() } else { self.mipped(im.w, im.h, &im.rgba) }).collect();
+        // Material textures: mipmaps built on the GPU (both sRGB and linear views share the same texture)
+        let white_iv = ImgView { srgb: self.white.clone(), lin: self.white_lin.clone() };
+        let mut img_views: Vec<ImgView> = scene.images.iter().map(|im| if im.rgba.is_empty() { white_iv.clone() } else { self.mipped_views(im.w, im.h, &im.rgba) }).collect();
         // Tree impostors: baked on the same device after bark and leaf textures are uploaded
         if !scene.imp_bakes.is_empty() {
             let tb = std::time::Instant::now();
             let baker = self.imp.get_or_insert_with(|| crate::passes::impostor::ImpostorBaker::new(&self.device));
-            for b in &scene.imp_bakes { let v = baker.bake(&self.device, &self.queue, b, &img_views[b.bark], &img_views[b.leaf], self.diag.impostor_dump.as_deref()); img_views[b.out] = v; }
+            for b in &scene.imp_bakes { let v = baker.bake(&self.device, &self.queue, b, &img_views[b.bark].srgb, &img_views[b.leaf].srgb, self.diag.impostor_dump.as_deref()); img_views[b.out] = ImgView { srgb: v.clone(), lin: v }; }
             if self.diag.verbose { eprintln!("impostor bake: {} species ({} ms)", scene.imp_bakes.len(), tb.elapsed().as_millis()); }
         }
 
@@ -773,7 +802,7 @@ impl Renderer {
         for (si, part) in scene.parts.iter().enumerate() {
             if self.diag.only_part.as_ref().is_some_and(|k| !part.name.contains(k.as_str())) { continue; }
             if part.instances.is_empty() || skip.iter().any(|k| !k.is_empty() && part.name.contains(k.as_str())) { continue; }
-            let Some((pg, mut pd)) = self.upload_part(part, &img_views, &white, scene.env.is_some()) else { continue };
+            let Some((pg, mut pd)) = self.upload_part(part, &img_views, scene.env.is_some()) else { continue };
             parts.push(pg);
             let inst = parts.len() - 1;
             gpu_of[si] = inst;
@@ -839,10 +868,9 @@ impl Renderer {
         });
         for (k, p) in keys.into_iter().zip(made) { self.spec.push(p); self.spec_of.insert(k, self.spec.len() - 1); }
     }
-    fn upload_part(&mut self, part: &crate::scene::Part, img_views: &[wgpu::TextureView], white: &wgpu::TextureView, outdoor: bool) -> Option<(PartGpu, Vec<Draw>)> {
+    fn upload_part(&mut self, part: &crate::scene::Part, img_views: &[ImgView], outdoor: bool) -> Option<(PartGpu, Vec<Draw>)> {
         if part.instances.is_empty() { return None; }
         let lod_on = self.tune.lod;
-        let tv = wgpu::BindingResource::TextureView;
         let data: Vec<[f32; 20]> = part.instances.iter().enumerate().map(|(i, m)| {
             let mut a = [0f32; 20]; a[..16].copy_from_slice(&m.to_cols_array());
             let c = part.icol.as_ref().map(|c| c[i]).unwrap_or([1.0; 3]); a[16] = c[0]; a[17] = c[1]; a[18] = c[2]; a[19] = 1.0; a
@@ -886,12 +914,38 @@ impl Renderer {
                 (None, Some(p)) => (2.0, p.size, p.gain, p.turn as u8 as f32, p.vary as u8 as f32),
                 _ => (0.0, 1.0, 1.0, 0.0, 0.0),
             };
-            let mu = MatU { base: m.base, emissive: [m.emissive[0], m.emissive[1], m.emissive[2], m.metal], flags: [mode, size, gain, m.cut], photo: [turn, vary, m.unlit as u8 as f32, m.ground as u8 as f32], extra: [layer_pull(m.layer), m.mode as f32, m.swap[0], m.swap[1]], imp: if m.mode == 0 { [m.imp[0], m.imp[1], (m.no_receive as u8 | (m.billboard as u8) << 1) as f32, m.imp[3]] } else { m.imp }, ext: m.ext, dith: [0.0, 1.0, 0.0, 0.0] };
+            let pbr_flags = if self.tune.pbr {
+                ((m.normal_map.is_some() as u32)
+                    | ((m.mr_map.is_some() as u32) << 1)
+                    | ((m.ao_map.is_some() as u32) << 2)
+                    | ((m.emissive_map.is_some() as u32) << 3)) as f32
+            } else {
+                0.0
+            };
+            let pbr = [
+                if self.tune.pbr { m.roughness } else { 0.0 },
+                if m.normal_scale > 0.0 { m.normal_scale } else { 1.0 },
+                if m.ao_strength > 0.0 { m.ao_strength } else { 1.0 },
+                pbr_flags,
+            ];
+            let mu = MatU { base: m.base, emissive: [m.emissive[0], m.emissive[1], m.emissive[2], m.metal], flags: [mode, size, gain, m.cut], photo: [turn, vary, m.unlit as u8 as f32, m.ground as u8 as f32], extra: [layer_pull(m.layer), m.mode as f32, m.swap[0], m.swap[1]], imp: if m.mode == 0 { [m.imp[0], m.imp[1], (m.no_receive as u8 | (m.billboard as u8) << 1) as f32, m.imp[3]] } else { m.imp }, ext: m.ext, dith: [0.0, 1.0, 0.0, 0.0], pbr };
             let mb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&mu), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST });
-            let tvw = m.image.or(m.photo.as_ref().map(|p| p.image)).and_then(|i| img_views.get(i)).unwrap_or(white);
-            let mat = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.mat_bgl, entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: mb.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: tv(tvw) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.s_rep) }] });
+            let mat = {
+                let tvw = m.image.or(m.photo.as_ref().map(|p| p.image)).and_then(|i| img_views.get(i)).map(|v| &v.srgb).unwrap_or(&self.white);
+                let nrm_v = m.normal_map.and_then(|i| img_views.get(i)).map(|v| &v.lin).unwrap_or(&self.flat_nrm);
+                let mr_v = m.mr_map.and_then(|i| img_views.get(i)).map(|v| &v.lin).unwrap_or(&self.white_lin);
+                let ao_v = m.ao_map.and_then(|i| img_views.get(i)).map(|v| &v.lin).unwrap_or(&self.white_lin);
+                let emi_v = m.emissive_map.and_then(|i| img_views.get(i)).map(|v| &v.srgb).unwrap_or(&self.white);
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.mat_bgl, entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: mb.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(tvw) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.s_rep) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(nrm_v) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(mr_v) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(ao_v) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(emi_v) },
+                ] })
+            };
             let pipe = self.pipe_of(m);
             let disp = m.display && pipe >= P_BLEND;
             if disp { self.ensure_display(pipe, outdoor); }
@@ -912,10 +966,9 @@ impl Renderer {
     /// Re-sorts the draw order, and grows the visible-instance buffer if too small (allocation only outside a frame)
     pub fn add_part(&mut self, d: PartDesc) -> Option<PartId> {
         self.scene.as_ref()?;
-        let img_views: Vec<wgpu::TextureView> = d.images.iter().map(|im| self.mipped(im.w, im.h, &im.rgba)).collect();
-        let white = self.white.clone();
+        let img_views: Vec<ImgView> = d.images.iter().map(|im| self.mipped_views(im.w, im.h, &im.rgba)).collect();
         let outdoor = self.scene.as_ref().is_some_and(|s| s.outdoor);
-        let x = self.upload_part(&d.part, &img_views, &white, outdoor)?;
+        let x = self.upload_part(&d.part, &img_views, outdoor)?;
         self.insert_parts(vec![x]).pop()
     }
     /// Put uploaded parts into free slots (generation 0) or at the end and re-sort the draw order once. Grows the visible-instance buffer if too small (allocation only outside a frame)

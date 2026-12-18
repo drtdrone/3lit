@@ -50,6 +50,7 @@ struct Mat {
   imp: vec4<f32>,      // impostor (half extent, center height, 0, variant) / for water (shallow water color rgb, turbidity) / for extension modes defined by the extension
   ext: array<vec4<f32>, 22>, // extension material values (mode 6 and up, ext.rs)
   dith: vec4<f32>,     // x, y = screen-door range [lo, hi) of swap_noise kept (cross-fades between groups; [0, 1) = all)
+  pbr: vec4<f32>,      // (roughness, normal_scale, ao_strength, pbr_flags: bit0=nrm bit1=mr bit2=ao bit3=emi)
 };
 @group(0) @binding(0) var<uniform> fr: Frame;
 @group(0) @binding(1) var t_floor: texture_2d<f32>;
@@ -63,6 +64,10 @@ struct Mat {
 @group(1) @binding(0) var<uniform> mat: Mat;
 @group(1) @binding(1) var t_base: texture_2d<f32>;
 @group(1) @binding(2) var s_rep: sampler;
+@group(1) @binding(3) var t_nrm: texture_2d<f32>;
+@group(1) @binding(4) var t_mr: texture_2d<f32>;
+@group(1) @binding(5) var t_ao: texture_2d<f32>;
+@group(1) @binding(6) var t_emi: texture_2d<f32>;
 @group(0) @binding(8) var t_shadow: texture_depth_2d;
 @group(0) @binding(9) var s_cmp: sampler_comparison;
 @group(0) @binding(21) var<storage, read> cluster_counts: array<u32>;
@@ -476,8 +481,33 @@ fn shade_in(i: VOutI, ff: bool) -> vec4<f32> {
   let vo = vec3<f32>(f32(i.vo & 32767u) / 32767.0, f32((i.vo >> 15u) & 32767u) / 32767.0, f32((i.vo >> 30u) & 1u));
   let base = surface(mat.base * i.col, i.uv, i.lp, i.ln, vo);
   if (mat.photo.z > 0.5) { return base; }
+  let pf = select(0u, u32(mat.pbr.w), mmode() < 0.5);
+  if ((pf & 1u) != 0u) { n = perturb_normal(n, i.wpos, i.uv, mat.pbr.y); }
+  var metal = mat.emissive.w;
+  var rough = select(1.0, mat.pbr.x, mat.pbr.x > 0.0);
+  if ((pf & 2u) != 0u) {
+    let mr = textureSample(t_mr, s_rep, i.uv);
+    rough *= mr.g;
+    metal *= mr.b;
+  }
+  metal = clamp(metal, 0.0, 1.0);
+  let ao = select(1.0, mix(1.0, textureSample(t_ao, s_rep, i.uv).r, mat.pbr.z), (pf & 4u) != 0u);
+  let emi = select(mat.emissive.rgb, mat.emissive.rgb * textureSample(t_emi, s_rep, i.uv).rgb, (pf & 8u) != 0u);
+  let recv = !mflag(0u);
   let irr = indoor_irr(i.wpos, n);
-  return vec4<f32>(base.rgb * (1.0 - mat.emissive.w) * (irr * fr.lamp.rgb + dyn_lights_r(n, i.wpos, !mflag(0u))) * 0.31830988618 + mat.emissive.rgb, base.a);
+  let amb = irr * fr.lamp.rgb * ao;
+  var col = base.rgb * (1.0 - metal) * (amb + dyn_lights_r(n, i.wpos, recv)) * 0.31830988618 + emi;
+  if (mmode() < 0.5 && (mat.pbr.x > 0.0 || (pf & 2u) != 0u)) {
+    let r = clamp(rough, 0.04, 1.0);
+    let a = r * r;
+    let a2 = a * a;
+    let V = normalize(fr.cam.xyz - i.wpos);
+    let ndv = max(dot(n, V), 1e-4);
+    let F0 = mix(vec3<f32>(0.04), base.rgb, metal);
+    let F_env = F0 + (max(vec3<f32>(1.0 - r), F0) - F0) * pow(1.0 - ndv, 5.0);
+    col += pbr_dyn_spec(n, V, i.wpos, F0, a2, ndv, recv) + amb * F_env * (1.0 - r * 0.5) * 0.31830988618;
+  }
+  return vec4<f32>(col, base.a);
 }
 // Indoor counterparts of fade / faded (instance fade of standard materials)
 fn fade_i(i: VOutI) -> f32 { if (mmode() < 0.5) { return max(i.col.a, 1e-4); } return 1.0; }
@@ -619,6 +649,75 @@ fn water_dyn_spec(nW: vec3<f32>, V: vec3<f32>, p: vec3<f32>, ndv: f32, a2: f32) 
   return e;
 }
 
+/// Screen-space derivative tangent frame for tangent-space normal maps (no per-vertex tangent required, screen-Y invariant).
+fn perturb_normal(N: vec3<f32>, p: vec3<f32>, uv: vec2<f32>, scale: f32) -> vec3<f32> {
+  let dp1 = dpdx(p);
+  let dp2 = dpdy(p);
+  let duv1 = dpdx(uv);
+  let duv2 = dpdy(uv);
+  let det = duv1.x * duv2.y - duv1.y * duv2.x;
+  let s = select(-1.0, 1.0, det >= 0.0);
+  var T = (dp1 * duv2.y - dp2 * duv1.y) * s;
+  var B = (dp2 * duv1.x - dp1 * duv2.x) * s;
+  T = T - N * dot(T, N);
+  B = B - N * dot(B, N);
+  let invmax = inverseSqrt(max(dot(T, T), dot(B, B)) + 1e-12);
+  let tbn = mat3x3<f32>(T * invmax, B * invmax, N);
+  var map_n = textureSample(t_nrm, s_rep, uv).xyz * 2.0 - 1.0;
+  map_n = vec3<f32>(map_n.xy * scale, map_n.z);
+  return normalize(tbn * map_n);
+}
+
+/// Cook-Torrance GGX specular BRDF (D * F * V).
+fn ggx_brdf(n: vec3<f32>, V: vec3<f32>, L: vec3<f32>, F0: vec3<f32>, a2: f32, ndv: f32, ndl: f32) -> vec3<f32> {
+  let H = normalize(L + V);
+  let ndh = max(dot(n, H), 0.0);
+  let vdh = max(dot(V, H), 0.0);
+  let dd = ndh * ndh * (a2 - 1.0) + 1.0;
+  let D = a2 / (3.14159265 * dd * dd);
+  let F = F0 + (vec3<f32>(1.0) - F0) * pow(1.0 - vdh, 5.0);
+  let vis = 0.5 / max(ndl * sqrt(ndv * ndv * (1.0 - a2) + a2) + ndv * sqrt(ndl * ndl * (1.0 - a2) + a2), 1e-5);
+  return D * F * vis;
+}
+
+fn eval_pbr_spec(j: u32, n: vec3<f32>, V: vec3<f32>, p: vec3<f32>, F0: vec3<f32>, a2: f32, ndv: f32, recv: bool) -> vec3<f32> {
+  let l = fr.lights[j];
+  let v = l.pos.xyz - p;
+  let d2 = max(dot(v, v), 1e-4);
+  let w = clamp(1.0 - (d2 * d2) / (l.pos.w * l.pos.w * l.pos.w * l.pos.w), 0.0, 1.0);
+  if (w <= 0.0) { return vec3<f32>(0.0); }
+  let L = v * inverseSqrt(d2);
+  var cone = 1.0;
+  if (l.dir.w > -1.5) { cone = smoothstep(l.dir.w, l.col.w, dot(-L, l.dir.xyz)); }
+  let ndl = max(dot(n, L), 0.0);
+  if (cone * ndl <= 0.0) { return vec3<f32>(0.0); }
+  var vis_sh = 1.0;
+  if (recv && l.sh.x >= 0.0) { vis_sh = spot_shadow(i32(l.sh.x), p, n, sqrt(d2) * l.sh.y); }
+  return l.col.rgb * (ndl * cone * vis_sh * w * w / d2) * ggx_brdf(n, V, L, F0, a2, ndv, ndl);
+}
+
+/// Clustered dynamic light GGX specular contribution for Mode 0 PBR materials.
+fn pbr_dyn_spec(n: vec3<f32>, V: vec3<f32>, p: vec3<f32>, F0: vec3<f32>, a2: f32, ndv: f32, recv: bool) -> vec3<f32> {
+  let k = u32(fr.nlight.x);
+  if (k == 0u) { return vec3<f32>(0.0); }
+  var e = vec3<f32>(0.0);
+  if (fr.nlight.w > 0.5) {
+    let cid = cluster_id_at(p);
+    if (cid >= 0) {
+      let base = u32(cid) * MAX_PER_CLUSTER;
+      let cnt = cluster_counts[u32(cid)];
+      for (var m = 0u; m < cnt; m++) {
+        e += eval_pbr_spec(cluster_indices[base + m], n, V, p, F0, a2, ndv, recv);
+      }
+      return e;
+    }
+  }
+  for (var j = 0u; j < k; j++) {
+    e += eval_pbr_spec(j, n, V, p, F0, a2, ndv, recv);
+  }
+  return e;
+}
+
 // Sun (shadow map) + hemisphere light + dynamic lights, Lambert
 fn sunlit(d: vec3<f32>, n: vec3<f32>, p: vec3<f32>) -> vec3<f32> { return sunlit_r(d, n, p, true); }
 // recv = false: lit as if nothing shadows it (sun and spot shadows skipped)
@@ -639,7 +738,19 @@ fn shade(i: VOut, ff: bool) -> vec4<f32> {
   var base: vec4<f32>;
   if (mmode() > 2.5 && mmode() < 3.5) { base = vec4<f32>(i.col.rgb + i.col.a * textureSample(t_base, s_rep, i.uv).rgb, 1.0); }
   else { base = surface(mat.base * i.col, i.uv, i.lp, i.ln, i.vo); }
-  let diffuse = base.rgb * (1.0 - mat.emissive.w);
+  let pf = select(0u, u32(mat.pbr.w), mmode() < 0.5);
+  if ((pf & 1u) != 0u) { n = perturb_normal(n, i.wpos, i.uv, mat.pbr.y); }
+  var metal = mat.emissive.w;
+  var rough = select(1.0, mat.pbr.x, mat.pbr.x > 0.0);
+  if ((pf & 2u) != 0u) {
+    let mr = textureSample(t_mr, s_rep, i.uv);
+    rough *= mr.g;
+    metal *= mr.b;
+  }
+  metal = clamp(metal, 0.0, 1.0);
+  let ao = select(1.0, mix(1.0, textureSample(t_ao, s_rep, i.uv).r, mat.pbr.z), (pf & 4u) != 0u);
+  let emi = select(mat.emissive.rgb, mat.emissive.rgb * textureSample(t_emi, s_rep, i.uv).rgb, (pf & 8u) != 0u);
+  let diffuse = base.rgb * (1.0 - metal);
   var d = diffuse;
   // ground macro variation: a prebuilt 256² texture read at two scales (173 m, 1130 m), strength 0.6. Layer count depends on quality tier (macro_hi.w)
   if (mground() > 0.5 && fr.macro_hi.w > 0.5) {
@@ -655,7 +766,33 @@ fn shade(i: VOut, ff: bool) -> vec4<f32> {
 
   var c: vec3<f32>;
   if (mat.photo.z > 0.5) { c = base.rgb; }
-  else { c = sunlit_r(d, n, i.wpos, !mflag(0u)) + mat.emissive.rgb; }
+  else {
+    let recv = !mflag(0u);
+    let use_spec = mmode() < 0.5 && (mat.pbr.x > 0.0 || (pf & 2u) != 0u);
+    if (!use_spec && (pf & 4u) == 0u) {
+      c = sunlit_r(d, n, i.wpos, recv) + emi;
+    } else {
+      let Ls = fr.sun_dir.xyz;
+      let ndl = max(dot(n, Ls), 0.0);
+      let sh = select(1.0, shadow_at(i.wpos, n), recv && ndl > 0.0);
+      let hemi = mix(fr.hemi_gnd.rgb, fr.hemi_sky.rgb, n.z * 0.5 + 0.5) * ao;
+      c = d * (fr.sun_col.rgb * ndl * sh + hemi + dyn_lights_r(n, i.wpos, recv)) * 0.31830988618 + emi;
+      if (use_spec) {
+        let r = clamp(rough, 0.04, 1.0);
+        let a = r * r;
+        let a2 = a * a;
+        let V = normalize(fr.cam.xyz - i.wpos);
+        let ndv = max(dot(n, V), 1e-4);
+        let F0 = mix(vec3<f32>(0.04), base.rgb, metal);
+        if (ndl > 0.0) { c += fr.sun_col.rgb * (ndl * sh) * ggx_brdf(n, V, Ls, F0, a2, ndv, ndl); }
+        c += pbr_dyn_spec(n, V, i.wpos, F0, a2, ndv, recv);
+        let R = reflect(-V, n);
+        let env_s = mix(fr.hemi_gnd.rgb, mix(fr.horizon.rgb, fr.zenith.rgb, pow(clamp(R.z, 0.0, 1.0), 0.5)), smoothstep(-0.1, 0.15, R.z));
+        let F_env = F0 + (max(vec3<f32>(1.0 - r), F0) - F0) * pow(1.0 - ndv, 5.0);
+        c += env_s * F_env * (1.0 - r * 0.5) * ao * 0.31830988618;
+      }
+    }
+  }
   return vec4<f32>(fog_mix(c, i.wpos), alpha);
 }
 

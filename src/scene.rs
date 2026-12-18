@@ -21,7 +21,19 @@ pub struct Photo { pub image: usize, pub size: f32, pub gain: f32, pub turn: boo
 pub enum Billboard { #[default] Off, Face, Axis }
 
 #[derive(Default, Clone)]
-pub struct Material { pub base: [f32; 4], pub emissive: [f32; 3], pub metal: f32, pub blend: bool, pub image: Option<usize>, pub photo: Option<Photo>, pub decal: bool,
+pub struct Material { pub base: [f32; 4], pub emissive: [f32; 3], pub metal: f32,
+    /// Roughness factor for Mode 0 PBR (0.0 = legacy Lambert-only without specular; > 0.0 or with `mr_map` enables Cook-Torrance GGX specular, clamped to [0.04, 1.0])
+    pub roughness: f32,
+    pub blend: bool, pub image: Option<usize>, pub photo: Option<Photo>,
+    /// Mode 0 tangent-space normal map (linear Rgba8Unorm, OpenGL +Y) and strength scale (0.0 defaults to 1.0)
+    pub normal_map: Option<usize>, pub normal_scale: f32,
+    /// Mode 0 metallic-roughness map (glTF convention: G = roughness, B = metallic; linear Rgba8Unorm)
+    pub mr_map: Option<usize>,
+    /// Mode 0 ambient occlusion map (R channel; linear Rgba8Unorm) and strength (0.0 defaults to 1.0)
+    pub ao_map: Option<usize>, pub ao_strength: f32,
+    /// Mode 0 emissive texture (sRGB Rgba8UnormSrgb, multiplied by `emissive`)
+    pub emissive_map: Option<usize>,
+    pub decal: bool,
     pub cut: f32, pub double: bool, pub unlit: bool, pub add: bool, pub ground: bool,
     /// Priority among coplanar overlaps (0 = base). Higher values win the depth test by being pulled forward in proportion to distance (render.rs LAYER_PULL)
     pub layer: u8,

@@ -58,7 +58,9 @@ impl Model {
         let first = scene.parts.len();
         for mut p in self.parts {
             for pr in &mut p.prims {
-                if let Some(i) = &mut pr.mat.image { *i += off; }
+                for slot in [&mut pr.mat.image, &mut pr.mat.normal_map, &mut pr.mat.mr_map, &mut pr.mat.ao_map, &mut pr.mat.emissive_map] {
+                    if let Some(i) = slot { *i += off; }
+                }
                 scene.tris += pr.idx.len() / 3 * p.instances.len();
             }
             for m in &mut p.instances { *m = place * *m; }
@@ -154,7 +156,13 @@ impl Doc {
     pub fn take_images(&mut self, into: &mut Vec<Image>) {
         let off = into.len();
         into.append(&mut self.images);
-        for m in &mut self.meshes { for p in &mut m.prims { if let Some(i) = &mut p.mat.image { *i += off; } } }
+        for m in &mut self.meshes {
+            for p in &mut m.prims {
+                for slot in [&mut p.mat.image, &mut p.mat.normal_map, &mut p.mat.mr_map, &mut p.mat.ao_map, &mut p.mat.emissive_map] {
+                    if let Some(i) = slot { *i += off; }
+                }
+            }
+        }
     }
 }
 
@@ -348,17 +356,47 @@ fn build_doc(bytes: &[u8], dir: Option<&Path>, opt: Options) -> Result<Doc, Stri
                 }
                 None => None,
             };
-            if m.normal_texture().is_some() || m.occlusion_texture().is_some() || m.emissive_texture().is_some() || pbr.metallic_roughness_texture().is_some() {
-                warnings.push(format!("material {:?}: normal, occlusion, emissive and metal-roughness textures ignored", m.name().unwrap_or("")));
-            }
+            let (normal_map, normal_scale) = match m.normal_texture() {
+                Some(t) => {
+                    if t.tex_coord() != 0 { warnings.push(format!("material {:?}: normal texture uses TEXCOORD_{}, read as TEXCOORD_0", m.name(), t.tex_coord())); }
+                    (Some(image(t.texture())?), t.scale())
+                }
+                None => (None, 0.0),
+            };
+            let mr_map = match pbr.metallic_roughness_texture() {
+                Some(t) => {
+                    if t.tex_coord() != 0 { warnings.push(format!("material {:?}: metallic-roughness texture uses TEXCOORD_{}, read as TEXCOORD_0", m.name(), t.tex_coord())); }
+                    Some(image(t.texture())?)
+                }
+                None => None,
+            };
+            let (ao_map, ao_strength) = match m.occlusion_texture() {
+                Some(t) => {
+                    if t.tex_coord() != 0 { warnings.push(format!("material {:?}: occlusion texture uses TEXCOORD_{}, read as TEXCOORD_0", m.name(), t.tex_coord())); }
+                    (Some(image(t.texture())?), t.strength())
+                }
+                None => (None, 0.0),
+            };
+            let emissive_map = match m.emissive_texture() {
+                Some(t) => {
+                    if t.tex_coord() != 0 { warnings.push(format!("material {:?}: emissive texture uses TEXCOORD_{}, read as TEXCOORD_0", m.name(), t.tex_coord())); }
+                    Some(image(t.texture())?)
+                }
+                None => None,
+            };
             let e = m.emissive_factor(); let es = m.emissive_strength().unwrap_or(1.0);
             let (blend, cut) = match m.alpha_mode() {
                 gltf::material::AlphaMode::Opaque => (false, 0.0),
                 gltf::material::AlphaMode::Blend => (true, 0.0),
                 gltf::material::AlphaMode::Mask => (false, m.alpha_cutoff().unwrap_or(0.5)),
             };
-            let mat = Material { base: pbr.base_color_factor(), emissive: [e[0] * es, e[1] * es, e[2] * es], metal: pbr.metallic_factor(),
-                blend, cut, double: m.double_sided(), unlit: m.unlit(), image: tex, ..Default::default() };
+            let metal = pbr.metallic_factor();
+            let rf = pbr.roughness_factor();
+            // Enable Cook-Torrance GGX specular when an MR texture is present, roughness < 1, or metallic > 0.
+            let roughness = if mr_map.is_some() || rf < 0.999 || metal > 0.001 { rf.clamp(0.04, 1.0) } else { 0.0 };
+            let mat = Material { base: pbr.base_color_factor(), emissive: [e[0] * es, e[1] * es, e[2] * es], metal, roughness,
+                blend, cut, double: m.double_sided(), unlit: m.unlit(), image: tex,
+                normal_map, normal_scale, mr_map, ao_map, ao_strength, emissive_map, ..Default::default() };
             out.prims.push(Prim { verts, idx, mat });
             out.materials.push(m.name().map(str::to_string));
         }

@@ -75,3 +75,63 @@ fn bad_input_is_an_error() {
     let e = trilit::gltf::from_slice(req, None, "x", opt).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("not supported") || e.contains("Unsupported extension"), "{e}");
 }
+
+#[test]
+fn pbr_textures_load_and_renumber() {
+    // Minimal 1x1 white PNG in base64
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    // 3 vertices (pos: 36 bytes) + 3 uvs (24 bytes) = 60 bytes zeroed
+    let bin = "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let json = format!(r#"{{
+        "asset": {{"version": "2.0"}},
+        "scene": 0,
+        "scenes": [{{"nodes": [0]}}],
+        "nodes": [{{"mesh": 0}}],
+        "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0, "TEXCOORD_0": 1}}, "material": 0}}]}}],
+        "materials": [{{
+            "name": "pbr",
+            "pbrMetallicRoughness": {{
+                "baseColorTexture": {{"index": 0}},
+                "metallicRoughnessTexture": {{"index": 1}},
+                "metallicFactor": 0.8,
+                "roughnessFactor": 0.6
+            }},
+            "normalTexture": {{"index": 2, "scale": 0.7}},
+            "occlusionTexture": {{"index": 1, "strength": 0.5}},
+            "emissiveTexture": {{"index": 3}},
+            "emissiveFactor": [1.0, 0.5, 0.25]
+        }}],
+        "textures": [{{"source": 0}}, {{"source": 1}}, {{"source": 2}}, {{"source": 3}}],
+        "images": [{{"uri": "{png}"}}, {{"uri": "{png}"}}, {{"uri": "{png}"}}, {{"uri": "{png}"}}],
+        "buffers": [{{"byteLength": 60, "uri": "{bin}"}}],
+        "bufferViews": [{{"buffer": 0, "byteOffset": 0, "byteLength": 36}}, {{"buffer": 0, "byteOffset": 36, "byteLength": 24}}],
+        "accessors": [
+            {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}},
+            {{"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"}}
+        ]
+    }}"#);
+    let m = trilit::gltf::from_slice(json.as_bytes(), None, "pbr_test", trilit::gltf::Options::default()).expect("parse pbr gltf");
+    assert!(m.warnings.is_empty(), "unexpected warnings: {:?}", m.warnings);
+    assert_eq!(m.images.len(), 4);
+    let mat = &m.parts[0].prims[0].mat;
+    assert_eq!(mat.image, Some(0));
+    assert_eq!(mat.normal_map, Some(1)); // normal is decoded right after base_color
+    assert_eq!(mat.mr_map, Some(2));
+    assert_eq!(mat.ao_map, Some(2));     // ORM texture shares the same image index
+    assert_eq!(mat.emissive_map, Some(3));
+    assert!((mat.normal_scale - 0.7).abs() < 1e-6);
+    assert!((mat.ao_strength - 0.5).abs() < 1e-6);
+    assert!((mat.metal - 0.8).abs() < 1e-6);
+    assert!((mat.roughness - 0.6).abs() < 1e-6);
+    // Verify add_to renumbers all 5 PBR texture slots
+    let mut sc = Scene::default();
+    sc.images.push(trilit::scene::Image { w: 1, h: 1, rgba: vec![255; 4] });
+    sc.images.push(trilit::scene::Image { w: 1, h: 1, rgba: vec![255; 4] });
+    m.add_to(&mut sc, Mat4::IDENTITY);
+    let mat2 = &sc.parts[0].prims[0].mat;
+    assert_eq!(mat2.image, Some(2));
+    assert_eq!(mat2.normal_map, Some(3));
+    assert_eq!(mat2.mr_map, Some(4));
+    assert_eq!(mat2.ao_map, Some(4));
+    assert_eq!(mat2.emissive_map, Some(5));
+}

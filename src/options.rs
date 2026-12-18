@@ -43,12 +43,14 @@ pub struct Tune {
     pub bundles: bool,
     /// Clustered Forward+ compute light culling (off = per-pixel linear loop over all active lights, for A/B comparison)
     pub light_clusters: bool,
+    /// Mode 0 PBR maps (normal, metallic-roughness, AO, emissive) and Cook-Torrance GGX specular (off = legacy Lambert-only)
+    pub pbr: bool,
 }
 
 impl Default for Tune {
     fn default() -> Self {
         Tune { cull: true, cut_pre: true, px_cull: true, lod: true, lod_px: 0.5, lod_normal_weight: 0.3, material_pipelines: true, blend: true, shadows: true,
-            msaa: None, shadow_size: None, macro_layers: None, uncapped: true, late_acquire: false, scene_copy: false, cloud_taa: true, bundles: false, light_clusters: true }
+            msaa: None, shadow_size: None, macro_layers: None, uncapped: true, late_acquire: false, scene_copy: false, cloud_taa: true, bundles: false, light_clusters: true, pbr: true }
     }
 }
 

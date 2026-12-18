@@ -5,7 +5,7 @@ use crate::world::{GroupDesc, GroupId, GroupState};
 use std::collections::VecDeque;
 
 /// Group being uploaded. Large images are split into row bands (BAND bytes) uploaded as several jobs; mipmaps are built after the last band
-pub(super) struct Pending { desc: GroupDesc, dith: [f32; 2], imgs: Vec<wgpu::TextureView>, img: Option<(wgpu::Texture, u32)>, next_part: usize, done: Vec<(PartGpu, Vec<Draw>)> }
+pub(super) struct Pending { desc: GroupDesc, dith: [f32; 2], imgs: Vec<ImgView>, img: Option<(wgpu::Texture, u32)>, next_part: usize, done: Vec<(PartGpu, Vec<Draw>)> }
 /// Image bytes per upload job (split on row boundaries)
 const BAND: usize = 1 << 20;
 /// Measures time per byte \[ms\] for each job kind (image band, part, group insert) to predict the next job's time
@@ -108,7 +108,7 @@ impl Renderer {
         let mut enc: Option<wgpu::CommandEncoder> = None;
         'groups: while let Some(&gi) = self.groups.order.front() {
             let Slot::Pending(mut p) = std::mem::replace(&mut self.groups.slots[gi].1, Slot::Free) else { self.groups.order.pop_front(); self.groups.urgent.retain(|&k| k != gi); continue };
-            let white = self.white.clone();
+            let white = ImgView { srgb: self.white.clone(), lin: self.white_lin.clone() };
             loop {
                 // Next job: (kind, bytes)
                 let (kind, bytes) = if p.imgs.len() < p.desc.images.len() {
@@ -136,12 +136,12 @@ impl Renderer {
                             else {
                                 let levels = t.mip_level_count();
                                 if levels > 1 { self.mipgen.record(&self.device, enc.get_or_insert_with(|| self.device.create_command_encoder(&Default::default())), &t, levels); }
-                                p.imgs.push(t.create_view(&Default::default()));
+                                p.imgs.push(ImgView::from_tex(&t));
                             }
                         }
                     }
                     1 => {
-                        if let Some(x) = self.upload_part(&p.desc.parts[p.next_part], &p.imgs, &white, outdoor) { p.done.push(x); }
+                        if let Some(x) = self.upload_part(&p.desc.parts[p.next_part], &p.imgs, outdoor) { p.done.push(x); }
                         p.next_part += 1;
                     }
                     _ => {
