@@ -1705,7 +1705,7 @@ impl Renderer {
                             // Cloud buffer size does not follow dynamic resolution: when the scene shrinks, cloud cells grow and jitter/reprojection look unstable
                             let (sw, sh) = self.target.size();
                             let crs = crate::quality::render_size(sw, sh, self.dpr, &self.quality, 1.0);
-                            cl.march(&self.device, &self.queue, &mut enc, tw(Pass::CloudMarch), crs, f.view_proj, f.inv_vp, f.cam, f.sun_dir, f.sun_col, f.hemi_sky, fog_sigma, wind);
+                            cl.march(&self.device, &self.queue, &mut enc, tw(Pass::CloudMarch), crs, f.view_proj, f.inv_vp, f.cam, f.sun_dir, f.sun_col, f.hemi_sky, fog_sigma, wind, self.quality.cloud_checker);
                         }
                     }
                     Pass::Particles => {

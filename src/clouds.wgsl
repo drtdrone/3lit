@@ -16,7 +16,7 @@ struct C {
   wind: vec4<f32>,      // flow [m] (Y-up axes x, z)
   cfg: vec4<f32>,       // step count, sun-side step count, max distance, ground height
   cfg2: vec4<f32>,      // x = fog extinction (exponential fog σ), y = temporal accumulation fraction, z = frame number, w = previous frame present 0/1
-  size: vec4<f32>,      // cloud texture size (W, H)
+  size: vec4<f32>,      // cloud texture size (W, H), z = 2x2 checkerboard march on (Quality::cloud_checker)
 };
 @group(0) @binding(0) var<uniform> c: C;
 @group(0) @binding(1) var t_w: texture_2d<f32>;
@@ -113,7 +113,7 @@ fn fs_march(i: VO) -> MO {
   var S = vec3<f32>(0.0); var T = 1.0; var tw = 0.0; var ws = 0.0; var tfront = 0.0;
   // 2x2 temporal checkerboard update when history is valid: only 1 in 4 pixels raymarches per frame,
   // while the other 3 reuse reprojected history (falling back to full raymarch on disocclusion).
-  if (t1 > t0 && c.cfg2.y > 0.0 && c.cfg2.w > 0.5) {
+  if (t1 > t0 && c.cfg2.y > 0.0 && c.cfg2.w > 0.5 && c.size.z > 0.5) {
     let pix = vec2<u32>(floor(i.pos.xy));
     let slot = (pix.x & 1u) + (pix.y & 1u) * 2u;
     let do_march = slot == (u32(c.cfg2.z) & 3u);

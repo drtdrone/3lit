@@ -5,18 +5,19 @@
 /// macro_layers: number of large-scale ground pattern layers, shadow_lod: how many LOD levels coarser than the view each shadow map draws casters
 /// (sun cascades 0, 1, 2, then spot shadows; [`SHADOW_LOD_COARSEST`] = coarsest level). Coarser casters thin foliage, so trees lose self-shadowing
 /// and ground shadows thin out; lower tiers trade that for a cheaper shadow pass. shape_lod: the main view may draw shape-only LOD levels
-/// (`Part::lod_shape`: texture coordinates and normals not preserved, so textures and shading shift on nearby objects)
+/// (`Part::lod_shape`: texture coordinates and normals not preserved, so textures and shading shift on nearby objects). cloud_checker: volumetric
+/// clouds ray-march one pixel of each 2x2 block per frame and reuse history for the rest (cheaper, but the sky crawls when the camera moves slowly)
 #[derive(Clone, Copy, Debug)]
-pub struct Quality { pub name: &'static str, pub ratio: f32, pub cap_mp: f32, pub msaa: bool, pub shadow: u32, pub px_cull: f32, pub macro_layers: u32, pub shadow_lod: [u8; 4], pub shape_lod: bool }
+pub struct Quality { pub name: &'static str, pub ratio: f32, pub cap_mp: f32, pub msaa: bool, pub shadow: u32, pub px_cull: f32, pub macro_layers: u32, pub shadow_lod: [u8; 4], pub shape_lod: bool, pub cloud_checker: bool }
 
 /// `Quality::shadow_lod` value meaning the coarsest LOD level
 pub const SHADOW_LOD_COARSEST: u8 = u8::MAX;
 
 pub const QUALITY: [Quality; 4] = [
-    Quality { name: "low", ratio: 1.0, cap_mp: 1.0, msaa: false, shadow: 1024, px_cull: 2.0, macro_layers: 0, shadow_lod: [1, 2, SHADOW_LOD_COARSEST, 1], shape_lod: true },
-    Quality { name: "medium", ratio: 1.5, cap_mp: 2.1, msaa: true, shadow: 1024, px_cull: 1.0, macro_layers: 1, shadow_lod: [1, 2, SHADOW_LOD_COARSEST, 1], shape_lod: true },
-    Quality { name: "high", ratio: 2.0, cap_mp: 3.7, msaa: true, shadow: 2048, px_cull: 1.0, macro_layers: 2, shadow_lod: [0, 0, 1, 0], shape_lod: false },
-    Quality { name: "native", ratio: f32::INFINITY, cap_mp: f32::INFINITY, msaa: true, shadow: 2048, px_cull: 1.0, macro_layers: 2, shadow_lod: [0, 0, 1, 0], shape_lod: false },
+    Quality { name: "low", ratio: 1.0, cap_mp: 1.0, msaa: false, shadow: 1024, px_cull: 2.0, macro_layers: 0, shadow_lod: [1, 2, SHADOW_LOD_COARSEST, 1], shape_lod: true, cloud_checker: true },
+    Quality { name: "medium", ratio: 1.5, cap_mp: 2.1, msaa: true, shadow: 1024, px_cull: 1.0, macro_layers: 1, shadow_lod: [1, 2, SHADOW_LOD_COARSEST, 1], shape_lod: true, cloud_checker: true },
+    Quality { name: "high", ratio: 2.0, cap_mp: 3.7, msaa: true, shadow: 2048, px_cull: 1.0, macro_layers: 2, shadow_lod: [0, 0, 1, 0], shape_lod: false, cloud_checker: false },
+    Quality { name: "native", ratio: f32::INFINITY, cap_mp: f32::INFINITY, msaa: true, shadow: 2048, px_cull: 1.0, macro_layers: 2, shadow_lod: [0, 0, 1, 0], shape_lod: false, cloud_checker: false },
 ];
 
 /// Weak GPU (integrated graphics, software): decided by adapter name
@@ -168,7 +169,7 @@ mod tests {
     #[test]
     fn shadow_lod_never_finer_on_lower_tiers() {
         // high and native draw near and middle sun cascades at the view's LOD (foliage keeps its self-shadowing)
-        for q in QUALITY.iter().filter(|q| q.name == "high" || q.name == "native") { assert_eq!(q.shadow_lod[..2], [0, 0], "{}", q.name); assert!(!q.shape_lod, "{}", q.name); }
+        for q in QUALITY.iter().filter(|q| q.name == "high" || q.name == "native") { assert_eq!(q.shadow_lod[..2], [0, 0], "{}", q.name); assert!(!q.shape_lod && !q.cloud_checker, "{}", q.name); }
         for w in QUALITY.windows(2) {
             for c in 0..4 { assert!(w[0].shadow_lod[c] >= w[1].shadow_lod[c], "{} draws finer shadow casters than {}", w[0].name, w[1].name); }
         }

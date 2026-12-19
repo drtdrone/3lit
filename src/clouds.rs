@@ -115,7 +115,7 @@ impl Clouds {
     /// sun_col: sun color x intensity, hemi: hemisphere sky light (color x intensity), fog_sigma: exponential fog σ (0 if none), wind: drift \[m\]
     #[allow(clippy::too_many_arguments)]
     pub fn march(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, ts: Option<wgpu::RenderPassTimestampWrites>, rs: (u32, u32), view_proj: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4], cam: [f32; 4],
-                 sun_dir: [f32; 4], sun_col: [f32; 4], hemi: [f32; 4], fog_sigma: f32, wind: [f32; 2]) {
+                 sun_dir: [f32; 4], sun_col: [f32; 4], hemi: [f32; 4], fog_sigma: f32, wind: [f32; 2], checker: bool) {
         self.ensure(device, rs);
         let u = &mut self.u;
         if self.hist { u.prev_vp = u.view_proj; }
@@ -126,7 +126,7 @@ impl Clouds {
         u.inv_vp = inv_rel; u.view_proj = view_proj; u.cam = cam; u.sun_dir = sun_dir;
         u.sun_col = [sun_col[0] * LIGHT, sun_col[1] * LIGHT, sun_col[2] * LIGHT, 0.0];
         u.amb_top = [hemi[0] * 0.9, hemi[1] * 0.9, hemi[2] * 0.9, 0.0]; u.amb_bot = [hemi[0] * 0.4, hemi[1] * 0.4, hemi[2] * 0.4, 0.0];
-        u.wind = [wind[0], wind[1], 0.0, 0.0]; u.cfg2 = [fog_sigma, if self.taa { TAA } else { 0.0 }, self.frame as f32, if self.hist { 1.0 } else { 0.0 }]; u.size = [self.size.0 as f32, self.size.1 as f32, 0.0, 0.0];
+        u.wind = [wind[0], wind[1], 0.0, 0.0]; u.cfg2 = [fog_sigma, if self.taa { TAA } else { 0.0 }, self.frame as f32, if self.hist { 1.0 } else { 0.0 }]; u.size = [self.size.0 as f32, self.size.1 as f32, if checker { 1.0 } else { 0.0 }, 0.0];
         queue.write_buffer(&self.buf, 0, bytemuck::bytes_of(&self.u));
         let (col, dep, mbg, _) = &self.tg[(self.frame & 1) as usize];
         let at = |v| Some(wgpu::RenderPassColorAttachment { depth_slice: None, view: v, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }), store: wgpu::StoreOp::Store } });
