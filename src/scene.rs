@@ -75,8 +75,10 @@ pub struct Prim { pub verts: Vec<Vertex>, pub idx: Vec<u32>, pub mat: Material }
 
 /// One part: pieces (one per material) and the instances where the part is placed (icol = per-instance color, white if absent).
 /// lods = prebuilt far LOD levels (LOD error \[part m\], indices per piece). lod_auto = when lods is empty, the renderer builds reduced versions during upload
-/// (when upload time matters, as for cell groups, build them beforehand with lod::build on the loader thread; this then becomes false)
-pub struct Part { pub name: String, pub prims: Vec<Prim>, pub instances: Vec<Mat4>, pub icol: Option<Vec<[f32; 3]>>, pub lods: Vec<(f32, Vec<Vec<u32>>)>, pub lod_auto: bool }
+/// (when upload time matters, as for cell groups, build them beforehand with lod::build on the loader thread; this then becomes false).
+/// lod_shape = bit l set: `lods[l]` keeps only the shape (texture coordinates and normals not preserved, so textures and shading may
+/// shift); the main view uses such levels only on quality tiers that allow it (`Quality::shape_lod`), shadow maps always may
+pub struct Part { pub name: String, pub prims: Vec<Prim>, pub instances: Vec<Mat4>, pub icol: Option<Vec<[f32; 3]>>, pub lods: Vec<(f32, Vec<Vec<u32>>)>, pub lod_auto: bool, pub lod_shape: u32 }
 
 /// Dynamic point or spot light, set every frame with `Renderer::set_lights`.
 /// `color` is linear and `intensity` uses the same scale as `Env::sun`: at 1 m a light of intensity 1 lights a facing
@@ -190,6 +192,6 @@ impl Default for Scene {
 impl Part {
     /// Part with a single piece
     pub fn new(name: &str, verts: Vec<Vertex>, idx: Vec<u32>, mat: Material, instances: Vec<Mat4>) -> Self {
-        Part { name: name.into(), prims: vec![Prim { verts, idx, mat }], instances, icol: None, lods: vec![], lod_auto: true }
+        Part { name: name.into(), prims: vec![Prim { verts, idx, mat }], instances, icol: None, lods: vec![], lod_auto: true, lod_shape: 0 }
     }
 }

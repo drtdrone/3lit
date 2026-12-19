@@ -97,13 +97,13 @@ impl Demo for Forest {
             Prim { verts: leaves.0, idx: leaves.1, mat: Material { base: [1.0; 4], image: Some(leaf), cut: 0.45, double: true, mode: 1, swap, ..Default::default() } },
         ];
         // Beyond the swap the 3D tree is not drawn at all (an empty LOD level).
-        sc.parts.push(Part { name: "tree".into(), prims, instances: insts.clone(), icol: Some(cols.clone()), lods: vec![(0.5 * e_sw, vec![vec![], vec![]])], lod_auto: true });
+        sc.parts.push(Part { name: "tree".into(), prims, instances: insts.clone(), icol: Some(cols.clone()), lods: vec![(0.5 * e_sw, vec![vec![], vec![]])], lod_auto: true, lod_shape: 0 });
         // Billboard: uv = position in the frame, vertex positions only bound the frame for culling.
         let q = |x: f32, y: f32, k: f32| Vertex { pos: [k * HALF, k * HALF, CY + k * HALF], nrm: [0.0, 0.0, 1.0], uv: [x, y], col: [1.0; 4], ext: [0.0; 4] };
         let quad = vec![q(-0.5, -0.5, -1.0), q(0.5, -0.5, 1.0), q(0.5, 0.5, 1.0), q(-0.5, 0.5, -1.0)];
         let mat = Material { base: [1.0; 4], image: Some(atlas), cut: 0.5, double: true, mode: 4, swap, imp: [HALF, CY, 0.0, 0.0], no_cast: true, ..Default::default() };
         sc.parts.push(Part { name: "tree-billboard".into(), prims: vec![Prim { verts: quad, idx: vec![], mat }], instances: insts, icol: Some(cols),
-            lods: vec![(0.5 * e_sw * (1.0 - FADE) * 0.6, vec![vec![0, 1, 2, 0, 2, 3]])], lod_auto: true });
+            lods: vec![(0.5 * e_sw * (1.0 - FADE) * 0.6, vec![vec![0, 1, 2, 0, 2, 3]])], lod_auto: true, lod_shape: 0 });
         sc
     }
     fn update(&mut self, r: &mut Renderer, t: f32) -> View {

@@ -96,6 +96,8 @@ pub(crate) struct PartGpu {
     pub(crate) base: Vec<Mat4>,
     /// LOD meshes: per LOD level, geometric error in part space \[m\] (level 0 = original, 0) and triangle count
     pub(crate) lod_err: Vec<f32>,
+    /// Bit l set: level l keeps only the shape (Part::lod_shape shifted by one, level 0 = original)
+    pub(crate) lod_shape: u32,
     pub(crate) lod_tris: Vec<u64>,
     /// LOD level chosen per instance this frame, and front-to-back sort slots (preallocated)
     pub(crate) lv: Vec<u8>,
@@ -1063,6 +1065,7 @@ impl Renderer {
         // Prebuilt LOD levels (terrain grid LOD, tree leaf thinning, lod::build); built here if absent
         let auto = if part.lods.is_empty() && part.lod_auto && lod_on { crate::lod::auto(part, &self.tune, self.diag.part_stats) } else { None };
         let levels = match &auto { Some(a) => { for (k, w) in a.welded.iter().enumerate() { welded[k] = w.clone(); } &a.levels } None => &part.lods };
+        let lod_shape = auto.as_ref().map_or(part.lod_shape, |a| a.shape) << 1;
         for (e, ix) in levels {
             lod_err.push(e.max(*lod_err.last().unwrap())); lod_tris.push(ix.iter().map(|i| i.len() as u64 / 3).sum());
             for (k, i) in ix.iter().enumerate() { prim_lods[k].push(i.clone()); }
@@ -1070,7 +1073,7 @@ impl Renderer {
         let nlev = lod_err.len();
         let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(&part.name), contents: bytemuck::cast_slice(&data), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST });
         let n = data.len() as u32;
-        let pg = PartGpu { moving: false, gen: self.next_gen(), name: part.name.clone(), lsph: [c.x, c.y, c.z, r], buf, data, sph, scl, base: part.instances.clone(), lod_err, lod_tris, lv: vec![0; n as usize], keys: Vec::with_capacity(n as usize), blend: false, far: 0.0, dith: DITH_ALL, show: false, vis: vec![[(0, n, true); VIEWS]; nlev], skin: None };
+        let pg = PartGpu { moving: false, gen: self.next_gen(), name: part.name.clone(), lsph: [c.x, c.y, c.z, r], buf, data, sph, scl, base: part.instances.clone(), lod_err, lod_shape, lod_tris, lv: vec![0; n as usize], keys: Vec::with_capacity(n as usize), blend: false, far: 0.0, dith: DITH_ALL, show: false, vis: vec![[(0, n, true); VIEWS]; nlev], skin: None };
         let mut draws = Vec::new();
         for p in &part.prims {
             let pk = part.prims.iter().position(|q| std::ptr::eq(q, p)).unwrap();
@@ -1656,7 +1659,7 @@ impl Renderer {
                     let inv = 2.0 / (*sz as f32).max(1.0);
                     [*h1 * inv, *h2 * inv, *h3 * inv]
                 });
-                let drawn = crate::cull::visibility::select(&mut sc.parts, &mut sc.scratch, &crate::cull::visibility::Params { eye: v.eye, planes, shadow: [shadow_vp.is_some(), shadow_vp2.is_some(), shadow_vp3.is_some()], shadow_texel, shadow_lod: self.quality.shadow_lod, spots: sc.spots as usize, cull: self.cull, kpx, lod_px: self.lod_px, px_cull: cpx });
+                let drawn = crate::cull::visibility::select(&mut sc.parts, &mut sc.scratch, &crate::cull::visibility::Params { eye: v.eye, planes, shadow: [shadow_vp.is_some(), shadow_vp2.is_some(), shadow_vp3.is_some()], shadow_texel, shadow_lod: self.quality.shadow_lod, shape_lod: self.quality.shape_lod, spots: sc.spots as usize, cull: self.cull, kpx, lod_px: self.lod_px, px_cull: cpx });
                 self.drawn = drawn;
                 if self.diag.part_stats && { static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 120 == 0 } { // Diagnostics: parts with many visible instances
                     let mut v: Vec<(u32, u64, &str)> = sc.parts.iter().filter(|p| p.show).map(|p| { let n: u32 = (0..p.lod_err.len()).map(|l| p.vis[l][0].1).sum(); let t: u64 = (0..p.lod_err.len()).map(|l| p.lod_tris[l] * p.vis[l][0].1 as u64).sum(); (n, t, p.name.as_str()) }).collect();

@@ -179,6 +179,7 @@ fn add_gltf_kit_meshes(
             icol: icol.clone(),
             lods: vec![],
             lod_auto: true,
+            lod_shape: 0,
         });
     }
 }

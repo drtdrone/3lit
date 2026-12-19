@@ -13,6 +13,8 @@ pub(crate) struct Params {
     pub shadow_texel: [f32; 3],
     /// LOD levels coarser than the view for shadow casters: sun cascades 0, 1, 2, spot shadows (`Quality::shadow_lod`)
     pub shadow_lod: [u8; 4],
+    /// Main view may use shape-only LOD levels (`Quality::shape_lod`)
+    pub shape_lod: bool,
     /// Spot shadow views in use (views 4..4 + spots)
     pub spots: usize,
     /// Culling on (when off, single-LOD parts use the original buffer as is)
@@ -38,6 +40,7 @@ pub(crate) fn select(parts: &mut [PartGpu], scratch: &mut Vec<[f32; 20]>, q: &Pa
                 let allow = q.lod_px * d / (q.kpx * p.scl[i]);
                 let mut l = nlev - 1;
                 while l > 0 && p.lod_err[l] > allow { l -= 1; }
+                if !q.shape_lod { while l > 0 && (p.lod_shape >> l) & 1 == 1 { l -= 1; } }
                 p.lv[i] = l as u8;
             }
         }

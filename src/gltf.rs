@@ -157,7 +157,7 @@ impl Doc {
             if mesh.prims.is_empty() { continue; }
             let pname = format!("{name}/{}", mesh.name.unwrap_or_else(|| k.to_string()));
             mesh_to_part.insert(k, parts.len());
-            parts.push(Part { name: pname, prims: mesh.prims, instances, icol: None, lods: vec![], lod_auto: true });
+            parts.push(Part { name: pname, prims: mesh.prims, instances, icol: None, lods: vec![], lod_auto: true, lod_shape: 0 });
         }
         let skins = self.skins.into_iter().filter_map(|(mi, sk)| mesh_to_part.get(&mi).map(|&pi| (pi, sk))).collect();
         Model { parts, images: self.images, lights: self.lights, skins, clips: self.clips, warnings: self.warnings }

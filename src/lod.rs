@@ -5,8 +5,9 @@ use crate::scene::{Part, Vertex};
 const LOD_MIN_TRIS: u64 = 1500;
 const LOD_MIN_TOTAL: u64 = 40_000;
 
-/// Simplification result: merged vertices and indices per piece (used for drawing when LOD levels exist), the LOD levels produced (error, indices per piece)
-pub(crate) struct Auto { pub welded: Vec<Option<(Vec<Vertex>, Vec<u32>)>>, pub levels: Vec<(f32, Vec<Vec<u32>>)> }
+/// Simplification result: merged vertices and indices per piece (used for drawing when LOD levels exist), the LOD levels produced (error, indices per piece),
+/// shape = bit l set when level l kept only the shape for some piece (as `Part::lod_shape`)
+pub(crate) struct Auto { pub welded: Vec<Option<(Vec<Vertex>, Vec<u32>)>>, pub levels: Vec<(f32, Vec<Vec<u32>>)>, pub shape: u32 }
 
 /// Prebuild: if LOD levels are produced, replace pieces with merged vertices and indices and fill lods. In every case lod_auto = false (the renderer does not redo it)
 pub fn build(part: &mut Part, tune: &crate::options::Tune) {
@@ -16,6 +17,7 @@ pub fn build(part: &mut Part, tune: &crate::options::Tune) {
     let Some(a) = auto(part, tune, false) else { return };
     for (p, w) in part.prims.iter_mut().zip(a.welded) { if let Some((v, i)) = w { p.verts = v; p.idx = i; } }
     part.lods = a.levels;
+    part.lod_shape = a.shape;
 }
 
 /// Simplify if the part qualifies for LOD levels. Levels that do not shrink more than 15 % below the previous level are skipped. None if no levels are produced
@@ -24,7 +26,7 @@ pub(crate) fn auto(part: &Part, tune: &crate::options::Tune, stats: bool) -> Opt
     if tris < LOD_MIN_TRIS || tris * (part.instances.len() as u64) < LOD_MIN_TOTAL { return None; }
     let errs = [0.0005f32, 0.002, 0.008, 0.025, 0.075, 0.18];
     let mut welded: Vec<Option<(Vec<Vertex>, Vec<u32>)>> = part.prims.iter().map(|_| None).collect();
-    let mut all: Vec<Vec<(Vec<u32>, f32)>> = Vec::new();
+    let mut all: Vec<Vec<(Vec<u32>, f32, bool)>> = Vec::new();
     for (k, p) in part.prims.iter().enumerate() {
         if p.idx.is_empty() { all.push(vec![]); continue; }
         let (v, i, l) = make_lods(p, &errs, tune.lod_normal_weight);
@@ -32,21 +34,23 @@ pub(crate) fn auto(part: &Part, tune: &crate::options::Tune, stats: bool) -> Opt
     }
     let (mut last_t, mut last_e) = (tris, 0.0f32);
     let mut levels = vec![];
+    let mut shape = 0u32;
     for l in 0..errs.len() {
         let t: u64 = part.prims.iter().enumerate().map(|(k, p)| all[k].get(l).map(|x| x.0.len()).unwrap_or(p.idx.len()) as u64 / 3).sum();
         if stats { println!("  try {} lod {l}: {t} triangles, {} pieces, error {:?}", part.name, part.prims.len(), all.iter().filter_map(|a| a.get(l).map(|x| x.1)).collect::<Vec<_>>()); }
         if t as f32 > last_t as f32 * 0.85 { continue; }
         let e = all.iter().filter_map(|a| a.get(l).map(|x| x.1)).fold(0.0f32, f32::max).max(last_e);
+        if all.iter().any(|a| a.get(l).is_some_and(|x| x.2)) { shape |= 1 << levels.len(); }
         levels.push((e, all.iter().enumerate().map(|(k, a)| a.get(l).map(|x| x.0.clone()).unwrap_or_else(|| welded[k].as_ref().map(|w| w.1.clone()).unwrap_or_default())).collect()));
         last_t = t; last_e = e;
     }
     if levels.is_empty() { return None; }
-    Some(Auto { welded, levels })
+    Some(Auto { welded, levels, shape })
 }
 
 /// LOD levels for one piece (meshopt, also preserving normals). First weld vertices that match including attributes (if a GLB keeps separate vertices per triangle, every edge is a border and nothing simplifies).
-/// Returns: (merged vertices, merged source indices, per level (indices, error in part coordinates m))
-fn make_lods(p: &crate::scene::Prim, errs: &[f32], nw: f32) -> (Vec<Vertex>, Vec<u32>, Vec<(Vec<u32>, f32)>) {
+/// Returns: (merged vertices, merged source indices, per level (indices, error in part coordinates m, shape only))
+fn make_lods(p: &crate::scene::Prim, errs: &[f32], nw: f32) -> (Vec<Vertex>, Vec<u32>, Vec<(Vec<u32>, f32, bool)>) {
     let (nv, remap) = meshopt::generate_vertex_remap(&p.verts, Some(&p.idx));
     let mut verts = vec![p.verts[0]; nv];
     for (i, &r) in remap.iter().enumerate() { if r != u32::MAX { verts[r as usize] = p.verts[i]; } }
@@ -70,17 +74,20 @@ fn make_lods(p: &crate::scene::Prim, errs: &[f32], nw: f32) -> (Vec<Vertex>, Vec
     let lv = errs.iter().enumerate().map(|(li, &lim)| {
         let target = 3;
         let mut err = 0.0f32;
+        let mut shape = false;
         // Normal weight 0.02: a normal deviation of 1 counts as 2 cm error (shading changes count as error so the switch does not happen too early)
         let mut out = meshopt::simplify_with_attributes_and_locks(&idx, &ad, &fl[3..], &[nw, nw, nw, uw, uw], stride, &lock, target, lim,
             meshopt::SimplifyOptions::ErrorAbsolute | meshopt::SimplifyOptions::LockBorder, Some(&mut err)); // Lock borders: keeps seams with pieces of other materials from opening
-        // For mid/far LODs (lim >= 0.025 m, only used at >25 m or shadow cascades), if UV/border locking prevented
-        // simplification (e.g. high-poly tree trunks/twigs with tiled UVs), fall back to pure geometric simplification.
+        // For mid/far LODs (lim >= 0.025 m), if UV/border locking prevented simplification (e.g. high-poly tree trunks/twigs with
+        // tiled UVs), fall back to pure geometric simplification. Its error measures the shape only: textures and shading can shift
+        // well before that, so the level is marked shape-only and the main view uses it only on tiers that allow it (Quality::shape_lod)
         if p.mat.cut <= 0.0 && lim >= 0.025 && out.len() * 10 > idx.len() * 6 {
             let mut g_err = 0.0f32;
             let g_out = meshopt::simplify(&idx, &ad, target, lim, meshopt::SimplifyOptions::ErrorAbsolute, Some(&mut g_err));
             if g_out.len() >= 3 && g_out.len() < out.len() {
                 out = g_out;
                 err = g_err.max(lim * 0.5);
+                shape = true;
             }
         }
         // Disconnected alpha-cut foliage cards cannot be collapsed with LockBorder: apply deterministic golden-ratio thinning for far LODs
@@ -98,7 +105,7 @@ fn make_lods(p: &crate::scene::Prim, errs: &[f32], nw: f32) -> (Vec<Vertex>, Vec
                 err = lim;
             }
         }
-        (out, err)
+        (out, err, shape)
     }).collect();
     (verts, idx, lv)
 }

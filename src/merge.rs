@@ -59,7 +59,7 @@ pub fn merge_static(parts: Vec<Part>, cell: f32, max_tris: usize, keep: &dyn Fn(
         }
     }
     for (name, prim) in merged {
-        out.push(Part { name, prims: vec![prim], instances: vec![glam::Mat4::IDENTITY], icol: None, lods: vec![], lod_auto: false });
+        out.push(Part { name, prims: vec![prim], instances: vec![glam::Mat4::IDENTITY], icol: None, lods: vec![], lod_auto: false, lod_shape: 0 });
     }
     let after = out.len();
     (out, Stats { before, merged_from, after })
