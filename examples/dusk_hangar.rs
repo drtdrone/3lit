@@ -1,5 +1,5 @@
 //! Showcase & 3-segment reproducible benchmark:
-//! "Dusk Lakeside Hangar & Pier" (황혼의 호숫가 격납고 & 부두)
+//! "Dusk Lakeside Hangar & Pier"
 //!
 //! Combines every major 3lit feature in a magic-hour scene with fixed-seed PRNG
 //! and fixed timestep (`dt = 1.0 / 60.0`):
