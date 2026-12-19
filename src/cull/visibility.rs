@@ -11,6 +11,8 @@ pub(crate) struct Params {
     pub shadow: [bool; 3],
     /// World-space texel size [m] per sun shadow cascade (0 = skip texel culling)
     pub shadow_texel: [f32; 3],
+    /// LOD levels coarser than the view for shadow casters: sun cascades 0, 1, 2, spot shadows (`Quality::shadow_lod`)
+    pub shadow_lod: [u8; 4],
     /// Spot shadow views in use (views 4..4 + spots)
     pub spots: usize,
     /// Culling on (when off, single-LOD parts use the original buffer as is)
@@ -49,14 +51,7 @@ pub(crate) fn select(parts: &mut [PartGpu], scratch: &mut Vec<[f32; 20]>, q: &Pa
                 // Sort this LOD level's visible instances front-to-back (occluded surfaces drawn later, less overdraw)
                 p.keys.clear();
                 for (i, s) in p.sph.iter().enumerate() {
-                    let lv_use = match k {
-                        0 => p.lv[i] as usize,
-                        1 if nlev > 1 => (p.lv[i] as usize + 1).min(nlev - 1),
-                        2 if nlev > 1 => (p.lv[i] as usize + 2).min(nlev - 1),
-                        3 if nlev > 1 => nlev - 1,
-                        _ if nlev > 1 => (p.lv[i] as usize + 1).min(nlev - 1),
-                        _ => p.lv[i] as usize,
-                    };
+                    let lv_use = if k == 0 { p.lv[i] as usize } else { (p.lv[i] as usize).saturating_add(q.shadow_lod[(k - 1).min(3)] as usize).min(nlev - 1) };
                     if lv_use != l || (q.cull && !inside(&q.planes[k], s)) { continue; }
                     // Skip sub-texel shadow casters in far sun cascades (diameter < 1.5 shadow texels)
                     if sh_texel > 0.0 && 2.0 * s[3] < 1.5 * sh_texel { continue; }

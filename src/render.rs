@@ -1656,7 +1656,7 @@ impl Renderer {
                     let inv = 2.0 / (*sz as f32).max(1.0);
                     [*h1 * inv, *h2 * inv, *h3 * inv]
                 });
-                let drawn = crate::cull::visibility::select(&mut sc.parts, &mut sc.scratch, &crate::cull::visibility::Params { eye: v.eye, planes, shadow: [shadow_vp.is_some(), shadow_vp2.is_some(), shadow_vp3.is_some()], shadow_texel, spots: sc.spots as usize, cull: self.cull, kpx, lod_px: self.lod_px, px_cull: cpx });
+                let drawn = crate::cull::visibility::select(&mut sc.parts, &mut sc.scratch, &crate::cull::visibility::Params { eye: v.eye, planes, shadow: [shadow_vp.is_some(), shadow_vp2.is_some(), shadow_vp3.is_some()], shadow_texel, shadow_lod: self.quality.shadow_lod, spots: sc.spots as usize, cull: self.cull, kpx, lod_px: self.lod_px, px_cull: cpx });
                 self.drawn = drawn;
                 if self.diag.part_stats && { static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 120 == 0 } { // Diagnostics: parts with many visible instances
                     let mut v: Vec<(u32, u64, &str)> = sc.parts.iter().filter(|p| p.show).map(|p| { let n: u32 = (0..p.lod_err.len()).map(|l| p.vis[l][0].1).sum(); let t: u64 = (0..p.lod_err.len()).map(|l| p.lod_tris[l] * p.vis[l][0].1 as u64).sum(); (n, t, p.name.as_str()) }).collect();

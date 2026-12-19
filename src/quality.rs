@@ -2,15 +2,20 @@
 // The scene is drawn at (window logical size x scale) and stretched to the surface size. The overlay (menus, OSD) is always at surface resolution.
 
 /// One quality tier. ratio: device scale cap, cap_mp: draw size cap \[megapixels\], msaa, shadow map size, px_cull: objects smaller than this on screen are culled \[pixels\],
-/// macro_layers: number of large-scale ground pattern layers
+/// macro_layers: number of large-scale ground pattern layers, shadow_lod: how many LOD levels coarser than the view each shadow map draws casters
+/// (sun cascades 0, 1, 2, then spot shadows; [`SHADOW_LOD_COARSEST`] = coarsest level). Coarser casters thin foliage, so trees lose self-shadowing
+/// and ground shadows thin out; lower tiers trade that for a cheaper shadow pass
 #[derive(Clone, Copy, Debug)]
-pub struct Quality { pub name: &'static str, pub ratio: f32, pub cap_mp: f32, pub msaa: bool, pub shadow: u32, pub px_cull: f32, pub macro_layers: u32 }
+pub struct Quality { pub name: &'static str, pub ratio: f32, pub cap_mp: f32, pub msaa: bool, pub shadow: u32, pub px_cull: f32, pub macro_layers: u32, pub shadow_lod: [u8; 4] }
+
+/// `Quality::shadow_lod` value meaning the coarsest LOD level
+pub const SHADOW_LOD_COARSEST: u8 = u8::MAX;
 
 pub const QUALITY: [Quality; 4] = [
-    Quality { name: "low", ratio: 1.0, cap_mp: 1.0, msaa: false, shadow: 1024, px_cull: 2.0, macro_layers: 0 },
-    Quality { name: "medium", ratio: 1.5, cap_mp: 2.1, msaa: true, shadow: 1024, px_cull: 1.0, macro_layers: 1 },
-    Quality { name: "high", ratio: 2.0, cap_mp: 3.7, msaa: true, shadow: 2048, px_cull: 1.0, macro_layers: 2 },
-    Quality { name: "native", ratio: f32::INFINITY, cap_mp: f32::INFINITY, msaa: true, shadow: 2048, px_cull: 1.0, macro_layers: 2 },
+    Quality { name: "low", ratio: 1.0, cap_mp: 1.0, msaa: false, shadow: 1024, px_cull: 2.0, macro_layers: 0, shadow_lod: [1, 2, SHADOW_LOD_COARSEST, 1] },
+    Quality { name: "medium", ratio: 1.5, cap_mp: 2.1, msaa: true, shadow: 1024, px_cull: 1.0, macro_layers: 1, shadow_lod: [1, 2, SHADOW_LOD_COARSEST, 1] },
+    Quality { name: "high", ratio: 2.0, cap_mp: 3.7, msaa: true, shadow: 2048, px_cull: 1.0, macro_layers: 2, shadow_lod: [0, 0, 1, 0] },
+    Quality { name: "native", ratio: f32::INFINITY, cap_mp: f32::INFINITY, msaa: true, shadow: 2048, px_cull: 1.0, macro_layers: 2, shadow_lod: [0, 0, 1, 0] },
 ];
 
 /// Weak GPU (integrated graphics, software): decided by adapter name
@@ -157,5 +162,14 @@ mod tests {
         assert_eq!(lower("high"), Some("medium"));
         assert_eq!(lower("medium"), Some("low"));
         assert_eq!(lower("low"), None);
+    }
+
+    #[test]
+    fn shadow_lod_never_finer_on_lower_tiers() {
+        // high and native draw near and middle sun cascades at the view's LOD (foliage keeps its self-shadowing)
+        for q in QUALITY.iter().filter(|q| q.name == "high" || q.name == "native") { assert_eq!(q.shadow_lod[..2], [0, 0], "{}", q.name); }
+        for w in QUALITY.windows(2) {
+            for c in 0..4 { assert!(w[0].shadow_lod[c] >= w[1].shadow_lod[c], "{} draws finer shadow casters than {}", w[0].name, w[1].name); }
+        }
     }
 }
