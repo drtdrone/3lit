@@ -38,7 +38,7 @@ const N_PIER_LAMPS: usize = 20;
 const N_HANGAR_LAMPS: usize = 6;
 const N_BUOYS: usize = 72; // 36 port/starboard pairs strictly in open lake water
 const N_SPOTS: usize = 4;
-const N_MARKS: usize = N_PIER_LAMPS + N_HANGAR_LAMPS + N_BUOYS + N_SPOTS;
+const N_MARKS: usize = N_BUOYS + N_SPOTS;
 
 #[derive(Clone)]
 struct Cfg {
@@ -836,7 +836,20 @@ impl Demo for DuskHangar {
                 lamp_inst.push(Mat4::from_scale_rotation_translation(Vec3::splat(0.95), Quat::IDENTITY, Vec3::new(x, y, 0.92)));
             }
         }
-        add_gltf_instanced(&mut sc, "street_lamp_01/street_lamp_01_1k.gltf", lamp_inst);
+        let lamp_range = add_gltf_instanced(&mut sc, "street_lamp_01/street_lamp_01_1k.gltf", lamp_inst);
+        // Make streetlamp lantern glass & inner bulb glow warm amber (prim 1 = glass, prim 2 = bulb)
+        for pi in lamp_range {
+            for idx in [1usize, 2usize] {
+                if let Some(prim) = sc.parts[pi].prims.get_mut(idx) {
+                    prim.mat.base = [1.0, 0.86, 0.62, 1.0];
+                    prim.mat.emissive = [2.4, 1.55, 0.65];
+                    prim.mat.image = None;
+                    prim.mat.mr_map = None;
+                    prim.mat.blend = false;
+                    prim.mat.roughness = 0.25;
+                }
+            }
+        }
 
         // 6 hanging industrial high-bay pendant lamps suspended from the hangar's steel tie-beams
         let mut pendant_inst = Vec::with_capacity(N_HANGAR_LAMPS);
@@ -845,7 +858,18 @@ impl Demo for DuskHangar {
                 pendant_inst.push(Mat4::from_translation(Vec3::new(x, y, 6.28)));
             }
         }
-        add_gltf_instanced(&mut sc, "hanging_industrial_lamp/hanging_industrial_lamp_1k.gltf", pendant_inst);
+        let pend_range = add_gltf_instanced(&mut sc, "hanging_industrial_lamp/hanging_industrial_lamp_1k.gltf", pendant_inst);
+        // Make industrial pendant glass dome glow warm white-amber (prim 1 = glass dome)
+        for pi in pend_range {
+            if let Some(prim) = sc.parts[pi].prims.get_mut(1) {
+                prim.mat.base = [1.0, 0.90, 0.72, 1.0];
+                prim.mat.emissive = [2.6, 1.85, 0.95];
+                prim.mat.image = None;
+                prim.mat.mr_map = None;
+                prim.mat.blend = false;
+                prim.mat.roughness = 0.25;
+            }
+        }
 
         // 4 portable searchlights mounted on hangar header corners & pier-head pedestals
         add_gltf_instanced(&mut sc, "portable_searchlight/portable_searchlight_1k.gltf", vec![
@@ -1026,10 +1050,8 @@ impl Demo for DuskHangar {
         buoys_part.icol = Some(buoy_cols);
         sc.parts.push(buoys_part);
 
-        // 13. Glowing lamp filaments & marine beacon lenses (per-instance color matched to light role!)
+        // 13. Glowing marine beacon lenses & searchlight bulbs (per-instance color matched to light role!)
         let mut mark_cols = Vec::with_capacity(N_MARKS);
-        for _ in 0..N_PIER_LAMPS { mark_cols.push([1.0, 0.70, 0.34]); }
-        for _ in 0..N_HANGAR_LAMPS { mark_cols.push([1.0, 0.76, 0.44]); }
         for k in 0..N_BUOYS {
             mark_cols.push(if k % 2 == 0 { [0.18, 0.85, 1.0] } else { [1.0, 0.30, 0.12] });
         }
@@ -1140,22 +1162,20 @@ impl Demo for DuskHangar {
         self.buoy_mats.clear();
         self.mark_mats.clear();
 
-        // 1) 20 warm cast-iron pier streetlamps (lantern glass center at z = 0.92 + 3.55*0.95 = 4.29 m)
+        // 1) 20 warm cast-iron pier streetlamps (lantern glass center at z = 0.92 + 3.32*0.95 = 4.07 m)
         for k in 0..10 {
             let y = -31.8 + k as f32 * 4.65;
             for x in [-3.30f32, 3.30] {
-                let p = Vec3::new(x, y, 4.26);
+                let p = Vec3::new(x, y, 4.05);
                 self.lights.push(Light { pos: p.into(), color: [1.0, 0.68, 0.30], intensity: 18.0, range: 17.0, spot: None, shadow: false });
-                self.mark_mats.push(Mat4::from_scale_rotation_translation(Vec3::splat(0.085), Quat::IDENTITY, p));
             }
         }
 
-        // 2) 6 warm industrial high-bay pendant lamps illuminating the bush floatplane inside the hangar
+        // 2) 6 warm industrial high-bay pendant lamps illuminating the bush floatplane inside the hangar (glass dome at z = 4.95..5.24 m)
         for y in [20.5f32, 25.5, 30.5] {
             for x in [-4.2f32, 4.2] {
-                let p = Vec3::new(x, y, 5.02);
+                let p = Vec3::new(x, y, 4.92);
                 self.lights.push(Light { pos: p.into(), color: [1.0, 0.74, 0.40], intensity: 28.0, range: 18.0, spot: None, shadow: false });
-                self.mark_mats.push(Mat4::from_scale_rotation_translation(Vec3::splat(0.09), Quat::IDENTITY, p));
             }
         }
 

@@ -47,15 +47,30 @@ fn luma(c: vec3<f32>) -> f32 {
   return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-@fragment
-fn fs_bloom_extract(i: VOut) -> @location(0) vec4<f32> {
-  let c = max(textureSampleLevel(t_src, s_lin, i.uv, 0.0).rgb, vec3<f32>(0.0));
+fn bloom_tap(uv: vec2<f32>, thresh: f32) -> vec3<f32> {
+  let c = max(textureSampleLevel(t_src, s_lin, uv, 0.0).rgb, vec3<f32>(0.0));
   let br = max(c.r, max(c.g, c.b));
-  let thresh = pu.p0.z;
   let soft = clamp((br - thresh + 0.25) / 0.5, 0.0, 1.0);
   let contrib = max(br - thresh, 0.0) + soft * soft * 0.125;
-  let w = contrib / max(br, 1e-4);
-  return vec4<f32>(c * w, 1.0);
+  return c * (contrib / max(br, 1e-4));
+}
+
+@fragment
+fn fs_bloom_extract(i: VOut) -> @location(0) vec4<f32> {
+  // Full 4x4 coverage of the quarter-res footprint (4 bilinear taps = all 16 full-res pixels)
+  // with Karis luminance weighting so small bright lights never blink between sample centers.
+  let tx = vec2<f32>(1.0) / vec2<f32>(textureDimensions(t_src));
+  let thresh = pu.p0.z;
+  let c0 = bloom_tap(i.uv + vec2<f32>(-tx.x, -tx.y), thresh);
+  let c1 = bloom_tap(i.uv + vec2<f32>( tx.x, -tx.y), thresh);
+  let c2 = bloom_tap(i.uv + vec2<f32>(-tx.x,  tx.y), thresh);
+  let c3 = bloom_tap(i.uv + vec2<f32>( tx.x,  tx.y), thresh);
+  let w0 = 1.0 / (1.0 + luma(c0));
+  let w1 = 1.0 / (1.0 + luma(c1));
+  let w2 = 1.0 / (1.0 + luma(c2));
+  let w3 = 1.0 / (1.0 + luma(c3));
+  let out_c = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3) / max(w0 + w1 + w2 + w3, 1e-4);
+  return vec4<f32>(out_c, 1.0);
 }
 
 @fragment
