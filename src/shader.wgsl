@@ -42,6 +42,7 @@ struct Frame {
   atlas2: vec4<f32>, // (spot row top / H, 1 / tile, 0, 0)
   refl: vec4<f32>,   // reflected ground (albedo, z)
   refl2: vec4<f32>,  // (single origin, mode: 0 sky only, 1 ground, 2 ground seen from the single origin)
+  probe: vec4<f32>,  // (probes usable, highest roughness mip, 0, 0)
 };
 // pos.w = range [m]; dir = unit spot direction, w = cos(outer) (-2 for a point light); col = colour x intensity, w = cos(inner)
 struct LightU { pos: vec4<f32>, dir: vec4<f32>, col: vec4<f32>, sh: vec4<f32> }; // sh = (shadow tile or -1, texel world size at 1 m, 0, 0)
@@ -84,6 +85,10 @@ struct Mat {
 /// Cached shadow maps of fixed lights (one layer per light) and their light cameras (Renderer::set_fixed_lights)
 @group(0) @binding(26) var t_fix: texture_depth_2d_array;
 @group(0) @binding(27) var<storage, read> fix_vp: array<mat4x4<f32>>;
+/// Reflection probes (Renderer::set_probes): capture point (w = fade margin), box min, box max
+struct Probe { pos: vec4<f32>, lo: vec4<f32>, hi: vec4<f32> };
+@group(0) @binding(28) var t_probe: texture_cube_array<f32>;
+@group(0) @binding(29) var<storage, read> probes: array<Probe>;
 /// Scene copy after opaque + clouds (set_scene_copy(true)): color & reverse-Z depth for water absorption/contact foam and shader extensions.
 @group(2) @binding(0) var t_scene: texture_2d<f32>;
 @group(2) @binding(1) var t_sdepth: texture_depth_2d;
@@ -443,6 +448,32 @@ fn sky_color(d: vec3<f32>) -> vec3<f32> {
 /// What a glossy surface at p reflects along R (unit): `sky` (the caller's sky radiance for R) or, for rays going down when
 /// `Renderer::set_reflections` has a ground, the lit ground where the ray meets it (painted by ext_ground). rough blurs the ground
 /// toward its plain lit colour. For shader extensions too (facade glass)
+// Reflection from the probes around p: the ray p + R t is cut by each probe's box and the cube is read toward that point
+// from the capture point (box projection); rays leaving through the box top read the sky by direction. Weight 1 inside a box, fading to 0 at `margin` outside; where the weights add
+// to less than 1 the rest is `other` (ground plane or sky)
+fn probe_refl(p: vec3<f32>, R: vec3<f32>, rough: f32, other: vec3<f32>) -> vec3<f32> {
+  let n = u32(fr.probe.x);
+  if (n == 0u) { return other; }
+  var acc = vec3<f32>(0.0);
+  var wsum = 0.0;
+  let inv = 1.0 / select(R, vec3<f32>(1e-6), abs(R) < vec3<f32>(1e-6));
+  for (var k = 0u; k < n; k++) {
+    let b = probes[k];
+    let d = min(p - b.lo.xyz, b.hi.xyz - p);
+    let w = clamp(1.0 + min(min(d.x, d.y), d.z) / b.pos.w, 0.0, 1.0);
+    if (w <= 0.0) { continue; }
+    let tf = max((b.hi.xyz - p) * inv, (b.lo.xyz - p) * inv);
+    let t = max(min(min(tf.x, tf.y), tf.z), 0.0);
+    // the box top is open sky: rays leaving through it read the cube by direction (infinitely far)
+    let up = R.z > 0.0 && tf.z <= min(tf.x, tf.y);
+    let dir = select(p + R * t - b.pos.xyz, R, up);
+    acc += textureSampleLevel(t_probe, s_lin, dir, k, sqrt(rough) * fr.probe.y).rgb * w;
+    wsum += w;
+  }
+  if (wsum > 1.0) { return acc / wsum; }
+  return acc + other * (1.0 - wsum);
+}
+
 fn refl_ground(p: vec3<f32>, R: vec3<f32>, rough: f32, sky: vec3<f32>) -> vec3<f32> {
   if (fr.refl2.w < 0.5 || R.z > -1e-4) { return sky; }
   let o = select(p, fr.refl2.xyz, fr.refl2.w > 1.5);
@@ -875,12 +906,12 @@ fn shade(i: VOut, ff: bool) -> vec4<f32> {
         let R = reflect(-V, n);
         let F_env = F0 + (max(vec3<f32>(1.0 - r), F0) - F0) * pow(1.0 - ndv, 5.0);
         if (fr.atlas2.z > 0.5) {
-          let prefiltered = refl_ground(i.wpos, R, r, textureSampleLevel(t_env, s_lin, R, r * 4.0).rgb);
+          let prefiltered = probe_refl(i.wpos, R, r, refl_ground(i.wpos, R, r, textureSampleLevel(t_env, s_lin, R, r * 4.0).rgb));
           let brdf = textureSampleLevel(t_brdf, s_lin, vec2<f32>(ndv, r), 0.0).rg;
           c += prefiltered * (F_env * brdf.x + brdf.y) * ao;
         } else {
           let env_s = mix(fr.hemi_gnd.rgb, mix(fr.horizon.rgb, fr.zenith.rgb, pow(clamp(R.z, 0.0, 1.0), 0.5)), smoothstep(-0.1, 0.15, R.z));
-          c += refl_ground(i.wpos, R, r, env_s * (1.0 - r * 0.5) * 0.31830988618) * F_env * ao;
+          c += probe_refl(i.wpos, R, r, refl_ground(i.wpos, R, r, env_s * (1.0 - r * 0.5) * 0.31830988618)) * F_env * ao;
         }
       }
     }

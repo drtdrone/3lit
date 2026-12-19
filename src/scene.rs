@@ -101,6 +101,21 @@ impl Default for Light {
     fn default() -> Self { Self { pos: [0.0; 3], color: [1.0; 3], intensity: 10.0, range: 20.0, spot: None, shadow: false } }
 }
 
+/// Reflection probe (`Renderer::set_probes`): a cube captured from `pos`, looked up by projecting the reflected ray onto the
+/// box (`min`, `max`), so surfaces lying on the box faces reflect at the right place as the eye moves. Fit the box to the space
+/// around the capture point: a street canyon between two rows of facades, the ground at its bottom, as high as the taller
+/// facade (rays leaving through the top read the sky by direction). Surfaces inside the box
+/// or within `margin` of it use the probe; where probes overlap they blend by that distance
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Probe {
+    /// Capture point \[m\], inside the box and clear of geometry (street centre a few metres up)
+    pub pos: [f32; 3],
+    /// Projection box \[m\]
+    pub min: [f32; 3], pub max: [f32; 3],
+    /// Fade distance outside the box \[m\]: weight 1 on the box, 0 this far outside
+    pub margin: f32,
+}
+
 /// Outdoor light, sky, fog. Colors are linear; light colors include intensity. Directions are ENU
 #[derive(Clone)]
 pub struct Env {

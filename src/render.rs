@@ -20,17 +20,19 @@ pub(crate) const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct FrameU {
-    view_proj: [[f32; 4]; 4], floor0: [f32; 4], vol0: [f32; 4], vols: [f32; 4], lamp: [f32; 4], detr: [f32; 4], dets: [f32; 4],
-    sun_dir: [f32; 4], sun_col: [f32; 4], hemi_sky: [f32; 4], hemi_gnd: [f32; 4], fog: [f32; 4], fog_col: [f32; 4], cam: [f32; 4], cam_fwd: [f32; 4],
+    pub(crate) view_proj: [[f32; 4]; 4], floor0: [f32; 4], vol0: [f32; 4], vols: [f32; 4], lamp: [f32; 4], detr: [f32; 4], dets: [f32; 4],
+    sun_dir: [f32; 4], sun_col: [f32; 4], hemi_sky: [f32; 4], hemi_gnd: [f32; 4], fog: [f32; 4], fog_col: [f32; 4], pub(crate) cam: [f32; 4], pub(crate) cam_fwd: [f32; 4],
     zenith: [f32; 4], horizon: [f32; 4], sun_disc: [f32; 4], cloud: [f32; 4], macro_lo: [f32; 4], macro_hi: [f32; 4],
-    shadow_vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4], shadow_px: [f32; 4], water: [f32; 4], water2: [f32; 4],
+    shadow_vp: [[f32; 4]; 4], pub(crate) inv_vp: [[f32; 4]; 4], pub(crate) shadow_px: [f32; 4], water: [f32; 4], water2: [f32; 4],
     shadow_vp2: [[f32; 4]; 4], shadow_px2: [f32; 4],
     shadow_vp3: [[f32; 4]; 4], shadow_px3: [f32; 4],
-    lights: [[[f32; 4]; 4]; MAX_LIGHTS], nlight: [f32; 4],
+    lights: [[[f32; 4]; 4]; MAX_LIGHTS], pub(crate) nlight: [f32; 4],
     /// Spot shadow cameras, and the shadow atlas layout: (sun cell width / W, sun cell height / H, spot tile / W, spot tile / H), (spot row top / H, 1 / tile, 0, 0)
     spot_vp: [[[f32; 4]; 4]; SPOT_SHADOWS], atlas: [f32; 4], atlas2: [f32; 4],
     /// Reflections: (ground albedo, ground z), (single origin, mode 0 sky only / 1 ground / 2 ground from the single origin)
     refl: [f32; 4], refl2: [f32; 4],
+    /// Reflection probes: (probes usable, highest roughness mip, 0, 0)
+    pub(crate) probe: [f32; 4],
 }
 /// Shadowed spot lights per frame (tiles in the second row of the shadow atlas)
 pub const SPOT_SHADOWS: usize = 4;
@@ -213,6 +215,8 @@ pub struct Renderer {
     lights: Vec<crate::scene::Light>, n_dyn: usize, n_fix: usize, light_pick: Vec<(f32, u32)>,
     /// Cached fixed-light shadow maps and the fixed lights that have a layer (spot, `shadow`)
     fix: crate::passes::fixed_shadow::FixedShadows, fix_lights_shadowed: Vec<u32>,
+    /// Reflection probes (set_probes) and their prefilter pipeline
+    probe_kit: crate::passes::probes::Kit, probes: crate::passes::probes::Probes,
     refl: crate::scene::Reflections,
     /// Optional water surface height [m] for shoreline/piling/rock wetness darkening & gloss (`set_wetness_level`)
     wetness: Option<f32>,
@@ -600,6 +604,8 @@ impl Renderer {
             // Cached shadow maps of fixed lights (depth array) and their cameras (set_fixed_lights)
             wgpu::BindGroupLayoutEntry { binding: 26, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }, count: None },
             wgpu::BindGroupLayoutEntry { binding: 27, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+            wgpu::BindGroupLayoutEntry { binding: 28, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::CubeArray, multisampled: false }, count: None },
+            wgpu::BindGroupLayoutEntry { binding: 29, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
             ].into_iter().chain(ext_bind.iter().enumerate().map(|(k, b)| { let n = crate::ext::EXT_BINDING0 + k as u32; match b {
                 crate::ext::ExtBinding::Uniform { .. } => ubo_entry(n, fv), crate::ext::ExtBinding::Texture { filterable: true } => tex_entry(n, wgpu::TextureViewDimension::D2),
                 crate::ext::ExtBinding::Texture { filterable: false } => raw_entry(n) } })).collect::<Vec<_>>() });
@@ -666,6 +672,8 @@ impl Renderer {
             wgpu::BindGroupEntry { binding: 23, resource: joint_buf.as_entire_binding() },
         ] });
         let fix = crate::passes::fixed_shadow::FixedShadows::new(&device, &spot_bgl, &joint_buf, 0, 1);
+        let probe_kit = crate::passes::probes::Kit::new(&device, &queue);
+        let probes = crate::passes::probes::Probes::new(&device, &probe_kit, scene_fmt, msaa, 0, 1);
         let kit = PipeKit { shader, layout, format: scene_fmt, msaa, a2c: opt.diag.alpha_to_coverage };
         let none: [(&str, f64); 0] = [];
         // Build the 14 base pipelines concurrently: DX12 FXC takes 4~5 s each, so building them in sequence takes over 1 minute to first frame (measured on Windows)
@@ -703,7 +711,7 @@ impl Renderer {
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.post.active(), &post);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), refl: Default::default(), wetness: None, light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, refl: Default::default(), wetness: None, light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -953,7 +961,10 @@ impl Renderer {
         let scratch = Vec::with_capacity(total * views);
         self.joint_used = 0;
         self.fix.rev = u64::MAX;
+        self.probes.rev = u64::MAX;
+        self.probes.ready = 0;
         self.scene = Some(SceneGpu { frame_res, rev: 0, frame_u: fu, frame_buf, frame_bg, cull_bg, shadow_bg, frame_buf2, shadow_bg2, frame_buf3, shadow_bg3, parts, vis_buf, scratch, draws, opaque_order, blend_order, disp_order, outdoor: scene.env.is_some(), atlas, spot_t, spot_y: sh_size, spots: 0, shadow, bundles: None });
+        self.rebuild_frame_bgs();
         for (si, sk) in &scene.skins {
             if let Some(&gi) = gpu_of.get(*si).filter(|&&i| i != usize::MAX) {
                 self.attach_skin_idx(gi, sk.joints.len());
@@ -1108,9 +1119,19 @@ impl Renderer {
             wgpu::BindGroupEntry { binding: 25, resource: tv(&self.ibl.brdf_view) },
             wgpu::BindGroupEntry { binding: 26, resource: tv(&self.fix.view) },
             wgpu::BindGroupEntry { binding: 27, resource: self.fix.vp_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 28, resource: tv(&self.probes.view) },
+            wgpu::BindGroupEntry { binding: 29, resource: self.probes.buf.as_entire_binding() },
         ]);
         e.extend(res.ext.iter().enumerate().map(|(k, r)| wgpu::BindGroupEntry { binding: crate::ext::EXT_BINDING0 + k as u32, resource: match r { ExtRes::Buf(b) => b.as_entire_binding(), ExtRes::Tex(t) => tv(t) } }));
         self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("frame"), layout: &self.frame_bgl, entries: &e })
+    }
+    /// Rebuilds the scene's frame bind group and the probe capture groups after a resource they hold was replaced
+    fn rebuild_frame_bgs(&mut self) {
+        let Some(sc) = &self.scene else { return };
+        let bg = self.make_frame_bg(&sc.frame_buf, &sc.frame_res);
+        let cap: Vec<wgpu::BindGroup> = self.probes.frame_bufs.iter().map(|b| self.make_frame_bg(b, &sc.frame_res)).collect();
+        self.scene.as_mut().expect("scene").frame_bg = bg;
+        self.probes.frame_bgs = cap;
     }
     fn next_gen(&mut self) -> u32 { self.gen_n = self.gen_n.wrapping_add(1).max(1); self.gen_n }
 
@@ -1426,7 +1447,7 @@ impl Renderer {
         if self.fix.cap() < n || self.fix.size != tile || (n == 0 && self.fix.cap() > 0) {
             let bgl = self.spot_pipe.get_bind_group_layout(0);
             self.fix = crate::passes::fixed_shadow::FixedShadows::new(&self.device, &bgl, &self.joint_buf, n, tile);
-            if let Some(sc) = &self.scene { let bg = self.make_frame_bg(&sc.frame_buf, &sc.frame_res); self.scene.as_mut().expect("scene").frame_bg = bg; }
+            self.rebuild_frame_bgs();
         }
         let mut vp = vec![[[0.0f32; 4]; 4]; n.max(1) as usize];
         let mut cam = vec![0u8; 256 * n.max(1) as usize];
@@ -1445,6 +1466,25 @@ impl Renderer {
     /// What glossy surfaces reflect besides the sky (kept across scenes). The shader function `refl_ground` gives the same reflection to
     /// shader extensions (for example a facade material)
     pub fn set_reflections(&mut self, r: crate::scene::Reflections) { self.refl = r; }
+    /// Box-projected reflection probes (see `scene::Probe`), replacing the previous set; kept across scenes and captured
+    /// again for each scene. `size` = face size in pixels (64..=512; 256 is a good default). Each probe takes 6 frames to
+    /// capture (one face per frame, every part that does not move drawn once per face) and is used once its capture is done.
+    /// Memory: 8 bytes × 6 × size² × 4/3 per probe (256 px ≈ 4.2 MB). At most `MAX_PROBES`
+    pub fn set_probes(&mut self, probes: &[crate::scene::Probe], size: u32) {
+        let probes = &probes[..probes.len().min(crate::passes::probes::MAX_PROBES)];
+        let n = probes.len() as u32;
+        let size = if n == 0 { 1 } else { size.clamp(64, 512) };
+        if self.probes.cap() < n || self.probes.size != size || (n == 0 && self.probes.cap() > 0) {
+            self.probes = crate::passes::probes::Probes::new(&self.device, &self.probe_kit, self.kit.format, self.kit.msaa, n, size);
+            self.rebuild_frame_bgs();
+        }
+        self.probes.set(&self.queue, probes);
+        self.probes.rev = self.scene.as_ref().map_or(u64::MAX, |sc| sc.rev);
+    }
+    /// Captures every probe again (lighting or time of day changed); the old captures stay in use until the new ones are done
+    pub fn recapture_probes(&mut self) { self.probes.queue_all(); }
+    /// Probe faces still to capture (0 once every probe is up to date)
+    pub fn probes_pending(&self) -> usize { if self.scene.as_ref().is_some_and(|sc| sc.rev != self.probes.rev) { self.probes.list.len() * 6 } else { self.probes.pending.len() } }
     /// Cached fixed-light shadow layers still to draw (0 once the cache is complete)
     pub fn fixed_shadows_pending(&self) -> usize { if self.scene.as_ref().is_some_and(|sc| sc.rev != self.fix.rev) { self.fix_lights_shadowed.len() } else { self.fix.pending.len() } }
     pub fn set_lighting(&mut self, e: &Env) {
@@ -1520,6 +1560,7 @@ impl Renderer {
                 sc.frame_u.cam_fwd = [v.fwd.x, v.fwd.y, v.fwd.z, 0.0];
                 let (rg, ro) = (self.refl.ground, self.refl.single_origin);
                 sc.frame_u.refl = rg.map(|g| [g.albedo[0], g.albedo[1], g.albedo[2], g.z]).unwrap_or([0.0; 4]);
+                sc.frame_u.probe = [self.probes.ready as f32, (self.probes.mips() - 1) as f32, 0.0, 0.0];
                 sc.frame_u.refl2 = match (rg, ro) { (None, _) => [0.0; 4], (Some(_), None) => [0.0, 0.0, 0.0, 1.0], (Some(_), Some(o)) => [o[0], o[1], o[2], 2.0] };
                 sc.spots = pick_lights(&mut sc.frame_u, &self.lights, self.n_dyn, self.n_fix, self.fix.size, &mut self.light_pick, v.eye, sc.spot_t, self.tune.shadows && self.spot_req, self.tune.light_clusters);
                 for k in 0..sc.spots as usize { self.queue.write_buffer(&self.spot_buf, 256 * k as u64, bytemuck::cast_slice(&sc.frame_u.spot_vp[k])); }
@@ -1598,6 +1639,7 @@ impl Renderer {
                     Pass::Shadow => {
                         if sc.rev != self.fix.rev { self.fix.rev = sc.rev; self.fix.pending.clear(); self.fix.pending.extend_from_slice(&self.fix_lights_shadowed); }
                         if !self.fix.pending.is_empty() && self.tune.shadows { crate::passes::fixed_shadow::record(&mut enc, sc, &mut self.fix, &self.spot_pipe); }
+                        if sc.rev != self.probes.rev { self.probes.rev = sc.rev; self.probes.queue_all(); }
                         let sun = sc.shadow.as_ref().map(|(_, size, _, _, h2, h3)| (*size, if *h3 > 0.0 { 3 } else if *h2 > 0.0 { 2 } else { 1 })); if sun.is_some() || sc.spots > 0 { crate::passes::shadow::record(&mut enc, sc, sun, &self.shadow_pipe, (&self.spot_pipe, &self.spot_bg), tw(Pass::Shadow)); } }
                     Pass::GrassBake => {
                         if let Some(g) = &mut self.grass { g.prepare(&self.queue, v.view_proj, v.eye, self.water[0], [self.water[1], self.water[2]]); let ts = if g.needs_bake() { tw(Pass::GrassBake) } else { None }; g.bake(&self.queue, &mut enc, &sc.frame_bg, ts); }
@@ -1626,6 +1668,10 @@ impl Renderer {
                     }
                     Pass::LightCull => { if sc.frame_u.nlight[3] > 0.5 { self.light_culler.cull(&mut enc, &sc.cull_bg, twc(Pass::LightCull)); } }
                     Pass::Scene => {
+                        if !self.probes.pending.is_empty() {
+                            let res = crate::passes::probes::Res { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, sky: &self.sky_pipe, scene_bg: &self.tg.scene_bg, clear };
+                            crate::passes::probes::record(&mut enc, &self.queue, sc, &mut self.probes, &self.probe_kit, &res);
+                        }
                         // Scene target: (with MSAA, multisample → resolve) scene image (off when drawn smaller, otherwise the surface)
                         // Diagnostics (NATIVE_BENCH=n): draw the scene pass n times to keep the GPU busy and time only the last (background windows lower clocks and make values unstable)
                         let reps = self.diag.bench_reps.max(1);

@@ -8,6 +8,7 @@ pub(crate) mod half_res;
 pub(crate) mod ibl;
 pub(crate) mod lights;
 pub(crate) mod post;
+pub mod probes;
 pub(crate) mod scene;
 pub(crate) mod shadow;
 

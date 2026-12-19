@@ -2,18 +2,20 @@
 //! For every frame it finds each marking's reflection in each tower face and compares its screen position with the exact
 //! planar-mirror answer (mirror the marking in the face plane, project it, clip it to the face). It also reports shimmer
 //! (frame-to-frame change on the faces) with the camera still and moving. Runs headless on any GPU.
-//!   cargo run --release --example reflection_harness -- --out <dir> [--clips climb,strafe,orbit] [--modes sky,single,ground]
+//!   cargo run --release --example reflection_harness -- --out <dir> [--clips climb,strafe,orbit] [--modes sky,single,ground,probe]
 //!       [--frames 600] [--size 1600x900] [--mp4]
+//! Two buildings stand across the street from the tower with coloured fronts facing it; their fronts are scored like the markings.
 //! Clips (10 s at 60 fps by default): climb = vertical 2 → 80 m, 30 m in front of a face; strafe = 40 m along a face at 10 m;
 //! orbit = around a corner of the tower. Modes: sky = sky only (no `Reflections`), single = one infinite-distance probe at the
-//! tower centre (as a single cubemap would show it), ground = `Reflections::ground` (ground plane from the surface point).
+//! tower centre (as a single cubemap would show it), ground = `Reflections::ground` (ground plane from the surface point),
+//! probe = ground plane plus one box-projected probe (`Renderer::set_probes`) whose box is the street between tower and buildings.
 //! --mp4 encodes each frame folder with ffmpeg (if found) and puts the modes of one clip side by side
 //! (`<clip>_<modes>.mp4`, left to right in the order given). Results: `<dir>/results.csv` and a table on stdout.
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use std::path::{Path, PathBuf};
 use trilit::ext::ShaderExt;
 use trilit::render::{Options, Renderer, View};
-use trilit::scene::{Material, Part, ReflGround, Reflections, Scene, Vertex};
+use trilit::scene::{Material, Part, Probe, ReflGround, Reflections, Scene, Vertex};
 
 /// Ground markings: centre (x, y), linear colour. Squares MARK m wide
 const MARKS: [(f32, f32, [f32; 3], &str); 4] = [
@@ -23,6 +25,12 @@ const MARK: f32 = 3.0;
 /// Tower: x 0..20, y -10..10, z 0..100; faces as (point, outward normal, edge u, edge v)
 const TOWER: ([f32; 3], [f32; 3]) = ([0.0, -10.0, 0.0], [20.0, 10.0, 100.0]);
 const GROUND_ALBEDO: [f32; 3] = [0.3, 0.3, 0.3];
+/// Buildings across the street (min, max, colour of the front facing the tower, name); their fronts lie in the plane x = -45
+const BLOCKS: [([f32; 3], [f32; 3], [f32; 3], &str); 2] = [
+    ([-55.0, -8.0, 0.0], [-45.0, 2.0, 30.0], [0.02, 0.02, 0.8], "blue"),
+    ([-58.0, 10.0, 0.0], [-45.0, 24.0, 45.0], [0.02, 0.6, 0.6], "cyan")];
+/// The probe of mode `probe`: capture point and box (the street between the tower's -X face and the building fronts)
+const PROBE: Probe = Probe { pos: [-22.0, 4.0, 8.0], min: [-45.0, -40.0, 0.0], max: [0.0, 40.0, 100.0], margin: 2.0 };
 const FOV_Y: f32 = 1.0;
 
 const WGSL: &str = r#"
@@ -47,8 +55,9 @@ fn quad(a: Vec3, u: Vec3, v: Vec3, n: Vec3) -> (Vec<Vertex>, Vec<u32>) {
 }
 
 /// Tower faces: (corner, edge u, edge v, outward normal)
-fn faces() -> Vec<(Vec3, Vec3, Vec3, Vec3)> {
-    let (lo, hi) = (Vec3::from(TOWER.0), Vec3::from(TOWER.1));
+fn faces() -> Vec<(Vec3, Vec3, Vec3, Vec3)> { sides(Vec3::from(TOWER.0), Vec3::from(TOWER.1)) }
+/// Four sides of a box standing on the ground, as (corner, edge u, edge v, outward normal = u × v): -X, -Y, +X, +Y
+fn sides(lo: Vec3, hi: Vec3) -> Vec<(Vec3, Vec3, Vec3, Vec3)> {
     let h = Vec3::Z * (hi.z - lo.z);
     vec![
         (Vec3::new(lo.x, hi.y, 0.0), Vec3::new(0.0, lo.y - hi.y, 0.0), h, -Vec3::X),
@@ -70,7 +79,30 @@ fn scene() -> Scene {
     let (lo, hi) = (Vec3::from(TOWER.0), Vec3::from(TOWER.1));
     let (rv, ri) = quad(Vec3::new(lo.x, lo.y, hi.z), Vec3::X * (hi.x - lo.x), Vec3::Y * (hi.y - lo.y), Vec3::Z);
     sc.parts.push(Part::new("roof", rv, ri, Material { base: [0.25, 0.25, 0.27, 1.0], ..Default::default() }, vec![Mat4::IDENTITY]));
+    for (lo, hi, col, name) in BLOCKS {
+        let (lo, hi) = (Vec3::from(lo), Vec3::from(hi));
+        for (k, (a, u, v, n)) in sides(lo, hi).into_iter().enumerate() {
+            let c = if k == 2 { col } else { [0.45, 0.45, 0.45] };
+            let (fv, fi) = quad(a, u, v, n);
+            sc.parts.push(Part::new(&format!("{name}{k}"), fv, fi, Material { base: [c[0], c[1], c[2], 1.0], ..Default::default() }, vec![Mat4::IDENTITY]));
+        }
+        let (rv, ri) = quad(Vec3::new(lo.x, lo.y, hi.z), Vec3::X * (hi.x - lo.x), Vec3::Y * (hi.y - lo.y), Vec3::Z);
+        sc.parts.push(Part::new(&format!("{name}-roof"), rv, ri, Material { base: [0.45, 0.45, 0.45, 1.0], ..Default::default() }, vec![Mat4::IDENTITY]));
+    }
     sc
+}
+
+/// Scored targets: (name, colour class for `is_mark`, world quad): the ground markings, then the building fronts
+fn targets() -> Vec<(&'static str, usize, [Vec3; 4])> {
+    let mut t: Vec<_> = MARKS.iter().enumerate().map(|(k, (mx, my, _, name))| {
+        let c = |sx: f32, sy: f32| Vec3::new(mx + sx * MARK * 0.5, my + sy * MARK * 0.5, 0.0);
+        (*name, k, [c(-1.0, -1.0), c(1.0, -1.0), c(1.0, 1.0), c(-1.0, 1.0)])
+    }).collect();
+    for (k, (lo, hi, _, name)) in BLOCKS.iter().enumerate() {
+        let (a, u, v, _) = sides(Vec3::from(*lo), Vec3::from(*hi))[2];
+        t.push((*name, 4 + k, [a, a + u, a + u + v, a + v]));
+    }
+    t
 }
 
 /// Camera of a clip at t in 0..1: (eye, look-at)
@@ -137,7 +169,9 @@ fn is_mark(k: usize, px: &image::Rgba<u8>) -> bool {
         0 => r > 20.0 && r > 2.2 * g && r > 2.2 * b,
         1 => g > 20.0 && g > 1.8 * r && g > 1.8 * b,
         2 => r > 20.0 && b > 20.0 && r > 1.8 * g && b > 1.8 * g,
-        _ => r > 20.0 && g > 20.0 && r > 1.8 * b && g > 1.8 * b && (r - g).abs() < 0.35 * r,
+        3 => r > 20.0 && g > 20.0 && r > 1.8 * b && g > 1.8 * b && (r - g).abs() < 0.35 * r,
+        4 => b > 20.0 && b > 3.0 * r && b > 3.0 * g,
+        _ => g > 20.0 && b > 20.0 && g > 3.0 * r && b > 3.0 * r && (g - b).abs() < 0.3 * g,
     }
 }
 
@@ -149,7 +183,7 @@ fn main() {
     let arg = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let out = PathBuf::from(arg("--out").unwrap_or_else(|| "reflection_harness".into()));
     let clips: Vec<String> = arg("--clips").unwrap_or_else(|| "climb,strafe,orbit".into()).split(',').map(String::from).collect();
-    let modes: Vec<String> = arg("--modes").unwrap_or_else(|| "sky,single,ground".into()).split(',').map(String::from).collect();
+    let modes: Vec<String> = arg("--modes").unwrap_or_else(|| "sky,single,ground,probe".into()).split(',').map(String::from).collect();
     let frames: u32 = arg("--frames").and_then(|s| s.parse().ok()).unwrap_or(600);
     let (w, h) = arg("--size").and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((1600u32, 900u32));
     let mp4 = args.iter().any(|a| a == "--mp4");
@@ -161,6 +195,7 @@ fn main() {
     r.set_scene(&scene());
     let mut csv = String::from("clip,mode,frame,face,mark,expected_x,expected_y,found_x,found_y,error_px\n");
     let mut table = vec![];
+    let targets = targets();
     for clip in &clips {
         for mode in &modes {
             r.set_reflections(match mode.as_str() {
@@ -168,6 +203,17 @@ fn main() {
                 "single" => Reflections { ground: Some(ReflGround { z: 0.0, albedo: GROUND_ALBEDO }), single_origin: Some([10.0, 0.0, 50.0]) },
                 _ => Reflections { ground: Some(ReflGround { z: 0.0, albedo: GROUND_ALBEDO }), single_origin: None },
             });
+            if mode == "probe" {
+                r.set_probes(&[PROBE], 256);
+                let (eye, at) = camera("still", 0.0);
+                // GPU time arrives a few frames late: keep drawing a few frames after the capture and take the largest
+                let (mut worst, mut base) = (0.0f32, f32::NAN);
+                for k in 0..40 {
+                    r.frame(Some(&view(eye, at, w, h)), None, None).expect("frame");
+                    if r.gpu_ms.is_finite() { if k < 10 { worst = worst.max(r.gpu_ms); } else { base = r.gpu_ms; } }
+                }
+                println!("probe capture: largest frame {worst:.2} ms GPU during the 6 capture frames, {base:.2} ms after ({}x{} faces)", 256, 256);
+            } else { r.set_probes(&[], 0); }
             let dir = out.join(format!("{clip}_{mode}"));
             std::fs::create_dir_all(&dir).expect("frame folder");
             let mut st = Stats::default();
@@ -205,12 +251,14 @@ fn main() {
                     }
                     if pass != "still" {
                         for (fk, poly, a, nrm) in &polys {
-                            for (mk, (mx, my, _, name)) in MARKS.iter().enumerate() {
-                                // exact answer: the marking mirrored in the face plane, projected, clipped to the face
+                            for (name, mk, quad) in &targets {
+                                let mk = *mk;
+                                // exact answer: the target mirrored in the face plane, projected, clipped to the face
                                 let mirror = |p: Vec3| p - 2.0 * (p - *a).dot(*nrm) * *nrm;
-                                let world: Vec<Vec3> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].iter().map(|(sx, sy)| mirror(Vec3::new(mx + sx * MARK * 0.5, my + sy * MARK * 0.5, 0.0))).collect();
+                                let world: Vec<Vec3> = quad.iter().map(|p| mirror(*p)).collect();
                                 let corners = project_poly(&v.view_proj, &world, w, h);
-                                let exp = (corners.len() >= 3).then(|| clip_poly(&corners, poly)).filter(|c| c.len() >= 3 && area(c).abs() > 40.0);
+                                let screen = [Vec2::ZERO, Vec2::new(w as f32, 0.0), Vec2::new(w as f32, h as f32), Vec2::new(0.0, h as f32)];
+                                let exp = (corners.len() >= 3).then(|| clip_poly(&clip_poly(&corners, poly), &screen)).filter(|c| c.len() >= 3 && area(c).abs() > 40.0);
                                 // found: pixels of the marking's colour on this face
                                 let (mut sum, mut cnt) = (Vec2::ZERO, 0u32);
                                 for (x, y, px) in img.enumerate_pixels() {
@@ -218,6 +266,11 @@ fn main() {
                                     if is_mark(mk, px) && inside_convex(p, poly) { sum += p; cnt += 1; }
                                 }
                                 let found = (cnt >= 20).then(|| sum / cnt as f32);
+                                if let (Some(e), Ok(o)) = (&exp, std::env::var("HARNESS_OUTLINE")) { if o == f.to_string() {
+                                    let mut im = image::open(dir.join(format!("outline_{f}.png"))).map(|i| i.to_rgba8()).unwrap_or_else(|_| img.clone());
+                                    for i in 0..e.len() { let (p, q) = (e[i], e[(i + 1) % e.len()]); for k in 0..400 { let x = p + (q - p) * (k as f32 / 400.0); if x.x >= 0.0 && x.y >= 0.0 && (x.x as u32) < w && (x.y as u32) < h { im.put_pixel(x.x as u32, x.y as u32, image::Rgba([255, 255, 255, 255])); } } }
+                                    im.save(dir.join(format!("outline_{f}.png"))).expect("outline");
+                                } }
                                 match (exp, found) {
                                     (Some(e), Some(fp)) => {
                                         let ec = centroid(&e);

@@ -1,19 +1,25 @@
 //! Ground reflections (`Renderer::set_reflections`): a mirror wall on flat ground with a red marking in front of it.
 //! The marking's reflection must sit where a planar mirror puts it (marking mirrored in the wall, projected) from
 //! low and high eye heights, and must be absent with sky-only reflections. Golden pair: the wall from 5 m and 60 m.
+//! Probes (`Renderer::set_probes`): a building across the street, its blue front on the probe box face, must reflect where a
+//! planar mirror puts it once the probe is captured, and not before (golden pair as above).
 //!   cargo test --release --test reflections
 //!   TRILIT_GOLDEN_UPDATE=1 cargo test --release --test reflections   # rewrite the references
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use std::path::PathBuf;
 use trilit::ext::ShaderExt;
 use trilit::render::{Options, Renderer, View};
-use trilit::scene::{Material, Part, ReflGround, Reflections, Scene, Vertex};
+use trilit::scene::{Material, Part, Probe, ReflGround, Reflections, Scene, Vertex};
 
 const W: u32 = 640;
 const H: u32 = 360;
 const FOV: f32 = 1.0;
 /// Red 3 m marking centred at (MX, 0) on the ground; mirror wall x = 0, y −15..15, z 0..100, facing −x
 const MX: f32 = -12.0;
+/// Building across the street: x −55..−45, y −6..6, z 0..20, blue front at x = −45 facing the wall
+const BLOCK: ([f32; 3], [f32; 3]) = ([-55.0, -6.0, 0.0], [-45.0, 6.0, 20.0]);
+/// Probe whose box is the street between the building front and the wall
+const PROBE: Probe = Probe { pos: [-22.0, 4.0, 8.0], min: [-45.0, -40.0, 0.0], max: [0.0, 40.0, 100.0], margin: 2.0 };
 
 const WGSL: &str = r#"
 fn ext_vs(v: VIn, o: ptr<function, VOut>) {}
@@ -36,8 +42,18 @@ fn quad(a: Vec3, u: Vec3, v: Vec3, n: Vec3) -> (Vec<Vertex>, Vec<u32>) {
 }
 fn wall() -> [Vec3; 4] { [Vec3::new(0.0, 15.0, 0.0), Vec3::new(0.0, -15.0, 0.0), Vec3::new(0.0, -15.0, 100.0), Vec3::new(0.0, 15.0, 100.0)] }
 
-fn scene() -> Scene {
+fn scene(block: bool) -> Scene {
     let mut sc = Scene::default();
+    if block {
+        let (lo, hi) = (Vec3::from(BLOCK.0), Vec3::from(BLOCK.1));
+        let h = Vec3::Z * (hi.z - lo.z);
+        let grey = Material { base: [0.45, 0.45, 0.45, 1.0], ..Default::default() };
+        let sides = [(Vec3::new(lo.x, hi.y, 0.0), Vec3::new(0.0, lo.y - hi.y, 0.0), grey.clone()), (Vec3::new(lo.x, lo.y, 0.0), Vec3::new(hi.x - lo.x, 0.0, 0.0), grey.clone()),
+            (Vec3::new(hi.x, lo.y, 0.0), Vec3::new(0.0, hi.y - lo.y, 0.0), Material { base: [0.02, 0.02, 0.8, 1.0], ..Default::default() }), (Vec3::new(hi.x, hi.y, 0.0), Vec3::new(lo.x - hi.x, 0.0, 0.0), grey.clone())];
+        for (k, (a, u, m)) in sides.into_iter().enumerate() { let (v, i) = quad(a, u, h, u.cross(h).normalize()); sc.parts.push(Part::new(&format!("block{k}"), v, i, m, vec![Mat4::IDENTITY])); }
+        let (v, i) = quad(Vec3::new(lo.x, lo.y, hi.z), Vec3::X * (hi.x - lo.x), Vec3::Y * (hi.y - lo.y), Vec3::Z);
+        sc.parts.push(Part::new("block-roof", v, i, grey, vec![Mat4::IDENTITY]));
+    }
     let (gv, gi) = quad(Vec3::new(-400.0, -400.0, 0.0), Vec3::X * 800.0, Vec3::Y * 800.0, Vec3::Z);
     sc.parts.push(Part::new("ground", gv, gi, Material { base: [0.3, 0.3, 0.3, 1.0], ground: true, ..Default::default() }, vec![Mat4::IDENTITY]));
     let w = wall();
@@ -69,15 +85,52 @@ fn wall_on_screen(v: &View) -> Vec<Vec2> {
     c.iter().map(|q| Vec2::new((q.x / q.w * 0.5 + 0.5) * W as f32, (0.5 - q.y / q.w * 0.5) * H as f32)).collect()
 }
 
-fn shot(name: &str, z: f32, refl: Reflections) -> (image::RgbaImage, View, PathBuf) {
+fn renderer() -> Renderer {
     let ext = ShaderExt { name: "marks".into(), wgsl: WGSL.into(), bindings: vec![], blend_modes: vec![] };
-    let mut r = Renderer::new_headless((W, H), &Options { ext: Some(ext), ..Options::default() }).expect("renderer");
-    r.set_scene(&scene());
+    Renderer::new_headless((W, H), &Options { ext: Some(ext), ..Options::default() }).expect("renderer")
+}
+fn shot(name: &str, z: f32, refl: Reflections) -> (image::RgbaImage, View, PathBuf) {
+    let mut r = renderer();
+    r.set_scene(&scene(false));
     r.set_reflections(refl);
     let v = view(z);
     let out = std::env::temp_dir().join(format!("trilit_refl_{name}.png"));
     for k in 0..4 { r.frame(Some(&v), None, (k == 3).then_some(out.as_path())).expect("frame"); }
     (image::open(&out).expect("read shot").to_rgba8(), v, out)
+}
+fn grab(r: &mut Renderer, v: &View, name: &str) -> (image::RgbaImage, PathBuf) {
+    let out = std::env::temp_dir().join(format!("trilit_refl_{name}.png"));
+    r.frame(Some(v), None, Some(&out)).expect("frame");
+    (image::open(&out).expect("read shot").to_rgba8(), out)
+}
+/// Compares with a golden image (Metal only, as tests/golden.rs): mean difference < 1.5 and under 0.5 % of pixels off by more than 24
+fn golden(img: &image::RgbaImage, out: &std::path::Path, name: &str) {
+    let reference = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden").join(name);
+    if std::env::var_os("TRILIT_GOLDEN_UPDATE").is_some() { std::fs::copy(out, &reference).expect("write reference"); return; }
+    if !Renderer::new_headless((8, 8), &Options::default()).expect("renderer").info.contains("Metal") { return; }
+    let want = image::open(&reference).expect("reference image").to_rgba8();
+    let (mut sum, mut big) = (0u64, 0usize);
+    for (a, b) in want.pixels().zip(img.pixels()) {
+        let d = (0..3).map(|c| (a[c] as i32 - b[c] as i32).unsigned_abs()).max().unwrap();
+        sum += d as u64; if d > 24 { big += 1; }
+    }
+    let (mean_d, big_pct) = (sum as f64 / (W * H) as f64, big as f64 / (W * H) as f64 * 100.0);
+    assert!(mean_d < 1.5 && big_pct < 0.5, "differs from {} (mean {mean_d:.3}, {big_pct:.3} % big)", reference.display());
+}
+/// Centroid of strongly blue pixels on the wall, and the planar-mirror answer for the building front (clipped to the screen top)
+fn blue_on_wall(img: &image::RgbaImage, v: &View) -> (Option<Vec2>, Vec2) {
+    let poly = wall_on_screen(v);
+    let (mut s, mut n) = (Vec2::ZERO, 0u32);
+    for (x, y, p) in img.enumerate_pixels() {
+        let q = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+        if p[2] > 20 && p[2] as f32 > 3.0 * p[0] as f32 && p[2] as f32 > 3.0 * p[1] as f32 && inside(q, &poly) { s += q; n += 1; }
+    }
+    let (lo, hi) = (Vec3::from(BLOCK.0), Vec3::from(BLOCK.1));
+    let c: Vec<Vec2> = [(lo.y, lo.z), (hi.y, lo.z), (hi.y, hi.z), (lo.y, hi.z)].iter().map(|(y, z)| project(v, Vec3::new(-hi.x, *y, *z))).map(|p| p.max(Vec2::ZERO)).collect();
+    let a: f32 = (0..4).map(|i| c[i].perp_dot(c[(i + 1) % 4])).sum::<f32>() * 0.5;
+    let mut m = Vec2::ZERO;
+    for i in 0..4 { let (p, q) = (c[i], c[(i + 1) % 4]); m += (p + q) * p.perp_dot(q); }
+    ((n >= 10).then(|| s / n as f32), m / (6.0 * a))
 }
 
 /// Centroid of red pixels on the wall, and the planar-mirror answer (the marking is fully inside the wall at these views)
@@ -100,7 +153,6 @@ fn red_on_wall(img: &image::RgbaImage, v: &View) -> (Option<Vec2>, Vec2) {
 fn ground_reflection_matches_planar_mirror() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let ground = Reflections { ground: Some(ReflGround { z: 0.0, albedo: [0.3, 0.3, 0.3] }), single_origin: None };
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
     for z in [5.0f32, 60.0] {
         let (img, v, out) = shot(&format!("ground_{z}"), z, ground);
         let (found, want) = red_on_wall(&img, &v);
@@ -110,17 +162,36 @@ fn ground_reflection_matches_planar_mirror() {
         assert!(err < 1.5, "eye {z} m: reflection is {err:.2} px from the planar mirror");
         let (sky, _, _) = shot(&format!("sky_{z}"), z, Reflections::default());
         assert!(red_on_wall(&sky, &v).0.is_none(), "eye {z} m: sky-only reflection shows the marking");
-        // golden pair (Metal only, as tests/golden.rs)
-        let reference = dir.join(format!("reflections_{z}m.png"));
-        if std::env::var_os("TRILIT_GOLDEN_UPDATE").is_some() { std::fs::copy(&out, &reference).expect("write reference"); continue; }
-        if !Renderer::new_headless((8, 8), &Options::default()).expect("renderer").info.contains("Metal") { continue; }
-        let want = image::open(&reference).expect("reference image").to_rgba8();
-        let (mut sum, mut big) = (0u64, 0usize);
-        for (a, b) in want.pixels().zip(img.pixels()) {
-            let d = (0..3).map(|c| (a[c] as i32 - b[c] as i32).unsigned_abs()).max().unwrap();
-            sum += d as u64; if d > 24 { big += 1; }
-        }
-        let (mean_d, big_pct) = (sum as f64 / (W * H) as f64, big as f64 / (W * H) as f64 * 100.0);
-        assert!(mean_d < 1.5 && big_pct < 0.5, "{z} m: differs from {} (mean {mean_d:.3}, {big_pct:.3} % big)", reference.display());
+        golden(&img, &out, &format!("reflections_{z}m.png"));
+    }
+}
+
+#[test]
+fn probe_reflection_matches_planar_mirror() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let ground = Reflections { ground: Some(ReflGround { z: 0.0, albedo: [0.3, 0.3, 0.3] }), single_origin: None };
+    for z in [5.0f32, 60.0] {
+        let v = view(z);
+        let mut r = renderer();
+        r.set_scene(&scene(true));
+        r.set_reflections(ground);
+        r.set_probes(&[PROBE], 256);
+        assert_eq!(r.probes_pending(), 6);
+        // not used until its six faces are captured (one per frame)
+        let (first, _) = grab(&mut r, &v, &format!("probe_first_{z}"));
+        assert!(blue_on_wall(&first, &v).0.is_none(), "eye {z} m: probe used before its capture was done");
+        for _ in 0..5 { r.frame(Some(&v), None, None).expect("frame"); }
+        assert_eq!(r.probes_pending(), 0);
+        let (img, out) = grab(&mut r, &v, &format!("probe_{z}"));
+        let (found, want) = blue_on_wall(&img, &v);
+        let found = found.unwrap_or_else(|| panic!("{z} m: no reflected building on the wall"));
+        let err = found.distance(want);
+        eprintln!("eye {z} m: reflected building front at {found:.1?}, planar mirror {want:.1?}, error {err:.2} px");
+        assert!(err < 1.5, "eye {z} m: probe reflection is {err:.2} px from the planar mirror");
+        // the red ground marking stays where the mirror puts it inside the probe as well
+        let (red, want_red) = red_on_wall(&img, &v);
+        let red_err = red.expect("reflected marking").distance(want_red);
+        assert!(red_err < 1.5, "eye {z} m: marking is {red_err:.2} px from the planar mirror with the probe");
+        golden(&img, &out, &format!("reflections_probe_{z}m.png"));
     }
 }
