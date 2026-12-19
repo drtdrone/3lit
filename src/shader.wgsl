@@ -31,8 +31,10 @@ struct Frame {
   shadow_px: vec4<f32>, // (1/shadow map size, depth bias, normal bias m, screen height pixels / (2 tan(fov/2)))
   water: vec4<f32>,     // (time s, wind direction x, y (ENU), wave slope = waterSlope(wind speed))
   water2: vec4<f32>,    // x = capillary ripple slope variance (capillaryVar), y = river time s
-  shadow_vp2: mat4x4<f32>, // far shadow cascade
-  shadow_px2: vec4<f32>,   // (normal bias m, depth bias, cascade count, 0)
+  shadow_vp2: mat4x4<f32>, // mid shadow cascade
+  shadow_px2: vec4<f32>,   // (normal bias m, depth bias, cascade count 1..3, 0)
+  shadow_vp3: mat4x4<f32>, // optional 3rd (ultra-far) shadow cascade
+  shadow_px3: vec4<f32>,   // (normal bias m, depth bias, 0, 0)
   lights: array<LightU, 128>, // dynamic lights (scene::Light), first nlight.x are used
   nlight: vec4<f32>,          // (count, cluster z_near, cluster 1/ln(z_far/z_near), clustered enabled)
   spot_vp: array<mat4x4<f32>, 4>, // spot shadow cameras
@@ -387,17 +389,34 @@ fn shadow_at(p: vec3<f32>, n: vec3<f32>) -> f32 {
   var s0 = 1.0;
   if (in0) { s0 = shadow_pcf(uv, q.z + fr.shadow_px.y, 0.0, nc); }
   if (nc < 1.5) { return s0; }
-  // blend into the far cascade over the outer 15 % of the near cascade
+  // blend into the second cascade over the outer 15 % of the near cascade
   let e = max(abs(q.x), abs(q.y));
   let w = select(1.0, smoothstep(0.85, 1.0 - 2.0 * m, e), in0);
   if (w <= 0.0) { return s0; }
   let q2 = fr.shadow_vp2 * vec4<f32>(p + n * fr.shadow_px2.x, 1.0);
   let uv2 = vec2<f32>(q2.x * 0.5 + 0.5, 0.5 - q2.y * 0.5);
+  let in1 = all(uv2 > vec2<f32>(m)) && all(uv2 < vec2<f32>(1.0 - m)) && q2.z <= 1.0;
   var s1 = 1.0;
-  if (all(uv2 > vec2<f32>(m)) && all(uv2 < vec2<f32>(1.0 - m)) && q2.z <= 1.0) {
+  if (in1) {
     s1 = shadow_pcf(uv2, q2.z + fr.shadow_px2.y, 1.0, nc);
-    // fade shadows out at the far cascade edge (avoid a hard cutoff line)
-    s1 = mix(s1, 1.0, smoothstep(0.85, 1.0, max(abs(q2.x), abs(q2.y))));
+    if (nc < 2.5) {
+      // 2 cascades: fade shadows out at the far cascade edge (avoid a hard cutoff line)
+      s1 = mix(s1, 1.0, smoothstep(0.85, 1.0, max(abs(q2.x), abs(q2.y))));
+    }
+  }
+  if (nc >= 2.5) {
+    let e2 = max(abs(q2.x), abs(q2.y));
+    let w2 = select(1.0, smoothstep(0.85, 1.0 - 2.0 * m, e2), in1);
+    if (w2 > 0.0) {
+      let q3 = fr.shadow_vp3 * vec4<f32>(p + n * fr.shadow_px3.x, 1.0);
+      let uv3 = vec2<f32>(q3.x * 0.5 + 0.5, 0.5 - q3.y * 0.5);
+      var s2 = 1.0;
+      if (all(uv3 > vec2<f32>(m)) && all(uv3 < vec2<f32>(1.0 - m)) && q3.z <= 1.0) {
+        s2 = shadow_pcf(uv3, q3.z + fr.shadow_px3.y, 2.0, nc);
+        s2 = mix(s2, 1.0, smoothstep(0.85, 1.0, max(abs(q3.x), abs(q3.y))));
+      }
+      s1 = mix(s1, s2, w2);
+    }
   }
   return mix(s0, s1, w);
 }

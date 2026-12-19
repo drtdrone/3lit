@@ -7,9 +7,9 @@ pub(crate) struct Params {
     pub eye: Vec3,
     /// Main view frustum planes, shadow box planes (frustum)
     pub planes: [[glam::Vec4; 6]; crate::render::VIEWS],
-    /// Shadow passes present (near cascade, far cascade)
-    pub shadow: [bool; 2],
-    /// Spot shadow views in use (views 3..3 + spots)
+    /// Shadow passes present (cascade 0, cascade 1, cascade 2)
+    pub shadow: [bool; 3],
+    /// Spot shadow views in use (views 4..4 + spots)
     pub spots: usize,
     /// Culling on (when off, single-LOD parts use the original buffer as is)
     pub cull: bool,
@@ -40,7 +40,7 @@ pub(crate) fn select(parts: &mut [PartGpu], scratch: &mut Vec<[f32; 20]>, q: &Pa
         for k in 0..crate::render::VIEWS {
             let n = p.data.len() as u32;
             // If there is no such LOD level, leave the entry empty (not drawn)
-            if (k == 2 && !q.shadow[1]) || (k >= 3 && k - 3 >= q.spots) { for l in 0..nlev { p.vis[l][k] = (0, 0, false); } continue; }
+            if (k == 2 && !q.shadow[1]) || (k == 3 && !q.shadow[2]) || (k >= 4 && k - 4 >= q.spots) { for l in 0..nlev { p.vis[l][k] = (0, 0, false); } continue; }
             if (!q.cull && nlev == 1 && !p.moving) || (k == 1 && !q.shadow[0]) { p.vis[0][k] = (0, n, true); for l in 1..nlev { p.vis[l][k] = (0, 0, false); } continue; }
             for l in 0..nlev {
                 // Sort this LOD level's visible instances front-to-back (occluded surfaces drawn later, less overdraw)

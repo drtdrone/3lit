@@ -90,8 +90,10 @@ impl Default for Light {
 #[derive(Clone)]
 pub struct Env {
     pub sun_dir: [f32; 3], pub sun: [f32; 3], pub hemi_sky: [f32; 3], pub hemi_ground: [f32; 3], pub shadow: bool, pub shadow_half: f32, pub shadow_far: f32, pub shadow_size: u32,
-    /// Far shadow cascade half width \[m\] (0 = none): placed next to the near map at the same size, draws coarse shadows over a wide area (buildings and terrain of a large region)
+    /// Mid shadow cascade half width \[m\] (0 = none): placed next to the near map at the same size, draws coarse shadows over a wide area (buildings and terrain of a large region)
     pub shadow_half2: f32,
+    /// Optional 3rd (ultra-far) shadow cascade half width \[m\] (0 = none, active when `shadow_half2 > 0`): covers city/terrain scale while keeping cascade 0 tight for close-up chasing
+    pub shadow_half3: f32,
     /// Fog: 0 none, 1 linear (near, far), 2 exponential (σ)
     pub fog_mode: u32, pub fog: [f32; 3], pub fog_a: f32, pub fog_b: f32,
     pub zenith: [f32; 3], pub horizon: [f32; 3], pub sun_disc: [f32; 3], pub sun_visible: f32, pub cloud: [f32; 3], pub veil: f32,
@@ -134,7 +136,7 @@ impl Default for Env {
     /// Clear day (sun elevation about 58°, southeast), no fog or volumetric clouds. Typical clear-sky brightness
     fn default() -> Self {
         let d = glam::Vec3::new(0.4, -0.3, 0.85).normalize();
-        Env { sun_dir: d.into(), sun: [3.0, 2.9, 2.7], hemi_sky: [0.55, 0.65, 0.85], hemi_ground: [0.3, 0.27, 0.22], shadow: true, shadow_half: 60.0, shadow_far: 400.0, shadow_size: 2048, shadow_half2: 0.0,
+        Env { sun_dir: d.into(), sun: [3.0, 2.9, 2.7], hemi_sky: [0.55, 0.65, 0.85], hemi_ground: [0.3, 0.27, 0.22], shadow: true, shadow_half: 60.0, shadow_far: 400.0, shadow_size: 2048, shadow_half2: 0.0, shadow_half3: 0.0,
             fog_mode: 0, fog: [0.7, 0.8, 0.9], fog_a: 0.0, fog_b: 0.0,
             zenith: [0.12, 0.3, 0.7], horizon: [0.55, 0.7, 0.88], sun_disc: [12.0, 11.0, 10.0], sun_visible: 1.0, cloud: [1.0; 3], veil: 0.0,
             cover: 0.0, macro_lo: [1.0; 3], macro_hi: [1.0; 3] }

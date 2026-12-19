@@ -13,9 +13,9 @@ and for dense indoor scenes, at high frame rates.
 
 ## Features
 
-- Sun with two shadow cascades (near and far), hemisphere sky light, exponential and linear fog
+- Sun with up to three shadow cascades (near, mid, ultra-far with 15% edge blending), hemisphere sky light, exponential and linear fog
 - Dynamic point and spot lights (up to 128 per frame, up to 4 shadowed spots) culled per 16×9×24 frustum cluster (Clustered Forward+ compute pass)
-- Mode 0 PBR materials: base colour, tangent-space normal maps (screen-space tangent frame), metallic-roughness maps with Cook-Torrance GGX specular, ambient occlusion maps, and emissive maps
+- Mode 0 PBR materials: base colour, tangent-space normal maps (MikkTSpace vertex `TANGENT` or screen-space derivative fallback), metallic-roughness maps with Cook-Torrance GGX specular, procedural sky IBL (prefiltered 64×64×5 mip cubemap + GGX BRDF LUT), ambient occlusion maps, and emissive maps
 - Skeletal animation and GPU linear-blend skinning (`skin::Skin`, `skin::Clip`, `update_joints`), loaded directly from glTF skins and animations
 - Instancing with per-instance colours; automatic level-of-detail meshes (meshoptimizer)
 - Static batching of small parts (`merge::merge_static`) and per-part culling (frustum, shadow, pixel size)
@@ -106,7 +106,7 @@ the frame time and the GPU time of each pass.
 | `render::Renderer` | `new_window`, `start_window` (build on a worker thread), `new_headless`; `set_scene`, `clear_scene`, `frame`, `resize`, `set_scale`; part handles (`part`, `update_instances`, `update_instance_colors`, `update_instance_alpha` (fades blended, alpha-cut and alpha-to-coverage materials; below 0.5 no shadow), `add_part`, `remove_part`); skinning (`set_part_skin`, `update_joints`, `update_joints_at`); streaming groups (`add_group`, `add_group_urgent`, `remove_group`, `group_state`, `set_group_dither` (screen-door cross-fade between two groups with complementary ranges, view and shadow passes, dithered pipeline variant only while fading), `set_upload_budget`); `set_lighting`, `set_lights`, `set_clouds`, `set_grass`, `set_scene_copy`, `set_post`; particles (`add_particles`, `emit_particles`, `advance_particles`, `set_particle_look`, `set_particle_forces`, `set_particle_planes`, `set_particle_splash`, `set_particle_sort`, `set_particle_depth_collision`, `remove_particles`); `draw_stats`, `gpu_pass` |
 | `scene` | `Scene` (`skins` for skeletal rigs), `Part`, `Prim`, `Vertex`, `Material` (`roughness`, `normal_map`/`normal_scale`, `mr_map`, `ao_map`/`ao_strength`, `emissive_map`, `no_cast`, `no_receive`, `display`, `billboard` and the rest), `Image`, `Env` (sun, sky, fog, shadows), `Light` and `Spot` (dynamic point and spot lights), `CloudNoise`, `GrassField`, `ImpBake` |
 | `skin` | `Skin`, `JointNode`, `Clip`, `Channel`, `ChannelPath`, `Interp`, `pack_skin_ext` (skeletal hierarchy evaluation & GPU skinning helpers) |
-| `options` | `Options` (vsync, latency, quality, resolution scale, backends), `Tune` (feature switches: `light_clusters`, `pbr`, `skinning`, `particle_sort`, `particle_depth_collision`, `post`, etc.), `Post`, `ToneMap` (`None`, `Reinhard`, `Aces`, `Agx`), `Diag` (diagnostics, all off by default) |
+| `options` | `Options` (vsync, latency, quality, resolution scale, backends), `Tune` (feature switches: `light_clusters`, `pbr`, `ibl`, `skinning`, `particle_sort`, `particle_depth_collision`, `post`, etc.), `Post`, `ToneMap` (`None`, `Reinhard`, `Aces`, `Agx`), `Diag` (diagnostics, all off by default) |
 | `particles` | `Spawn`, `Look` (size, colour, stretch, lit, additive, soft, refract), `Forces` (acceleration, wind, linear drag, quadratic drag, floor, optional `Breakup`), `Breakup` (distance flown, drag share before it, sideways kick), `Plane` (point, normal, bounce, friction, optional rectangle, splash), `Splash` (target system, mean count, speed share, spread, reflected or along the surface, speed off the surface, start radius, life, size; `Splash::new`), `MAX_PLANES`, `MAX_SPLASH`, `ParticlesId` |
 | `overlay` | `Frame`, `Vertex`, `Draw`, `TexId`, `TexWrite` |
 | `ext` | `ShaderExt`, `ExtBinding`, `ExtData`: shader extensions (contract in `src/ext.rs`) |
@@ -143,12 +143,12 @@ axes) use `gltf::read`, which returns the meshes, the node tree and the material
 (`Doc`, `Doc::baked`, `Doc::take_images`). Read: base colour factor and texture,
 normal maps (`normalTexture`), metallic-roughness maps (`metallicRoughnessTexture`),
 ambient occlusion maps (`occlusionTexture`), emissive maps (`emissiveTexture`),
-vertex colours, metalness, roughness, emission, alpha blend and cut, double-sided,
+vertex colours, vertex tangents (`TANGENT`), metalness, roughness, emission, alpha blend and cut, double-sided,
 unlit, point and spot lights (`KHR_lights_punctual`), skins (`JOINTS_0`, `WEIGHTS_0`,
 inverse bind matrices), keyframe animations (`Translation`, `Rotation`, `Scale`),
-quantized attributes (`KHR_mesh_quantization`) and texture transforms on the base
-colour texture. Not read yet: morph targets, Draco and meshopt compression. Turn
-the feature off (`default-features = false`) to fill `Scene` from your own loader;
+quantized attributes (`KHR_mesh_quantization`), meshopt compression (`EXT_meshopt_compression`),
+and `KHR_texture_transform` across base colour and PBR textures. Not read yet: morph targets and
+Draco compression. Turn the feature off (`default-features = false`) to fill `Scene` from your own loader;
 `axes` covers the axis change.
 
 ## Particles
@@ -226,8 +226,20 @@ These keep tile-based GPUs (Apple) fast and cost nothing on desktop GPUs:
   indirect bounce from dynamic lights are not implemented yet.
 - Indoor scenes still take their main light from pre-baked lighting (`Scene::bake`).
 - Water has no large ocean waves or shore foam yet.
-- The glTF loader does not read morph targets or Draco/meshopt compression yet.
+- The glTF loader does not read morph targets or Draco compression yet.
 - Large screen-filling mist particles still blend at full resolution (half-resolution particle pass is not added yet).
+
+## Testing & Requirements
+
+- **MSRV**: Rust **1.82+** (edition 2021).
+- **CPU-only unit & loader tests** (no GPU required):
+  ```bash
+  cargo test --lib --test gltf
+  ```
+- **Full GPU integration & golden tests** (requires a hardware GPU or software adapter such as WARP/lavapipe):
+  ```bash
+  cargo test --release
+  ```
 
 ## Screenshots
 

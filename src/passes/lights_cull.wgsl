@@ -44,6 +44,8 @@ struct Frame {
   water2: vec4<f32>,
   shadow_vp2: mat4x4<f32>,
   shadow_px2: vec4<f32>,
+  shadow_vp3: mat4x4<f32>,
+  shadow_px3: vec4<f32>,
   lights: array<LightU, 128>,
   nlight: vec4<f32>,
   spot_vp: array<mat4x4<f32>, 4>,
