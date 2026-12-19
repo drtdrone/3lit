@@ -91,7 +91,7 @@ All scenes are built in code; no asset files are needed.
 | `gltf_view` | Opens a `.glb` / `.gltf` file (or the bundled demo) and orbits it, with its lights (`trilit::gltf`) |
 | `pbr_post_skin` | All-in-one showcase: 48 clustered dynamic lights over water, PBR normal/MR/AO/emissive maps, 3-bone GPU skinning, sorted/colliding particles, HDR bloom + ACES + FXAA |
 | `bench_scene` | Stress benchmark combining all subsystems (3-cascade shadows, 128 clustered lights, IBL orbs, 48 PBR towers, 1,024 bollards, 16 skinned masts, sorted/colliding particles, water, HDR bloom/ACES/FXAA). Supports `--headless-bench <N>` and A/B flags (`--no-clusters`, `--no-ibl`, `--no-post`, `--no-bloom`, `--no-fxaa`, `--no-skin`, `--no-sort`, `--msaa`, `--lights <N>`) |
-| `dusk_hangar` | Deterministic 18 s 3-segment showcase & benchmark («Dusk Lakeside Hangar & Pier»): high-altitude overview (A), low 3 m FPV water & lamp skim (B), and hangar close-up with seaplane, refracting spray, sorted smoke & skinned windsocks (C). Supports `--bench-segments`, `--save-segments <prefix>`, `--shot <file> --frame <N>`, and live FPS HUD |
+| `dusk_hangar` | Deterministic 18 s 3-segment showcase & benchmark («Dusk Lakeside Hangar & Pier») using real CC0 Poly Haven glTF models & 1k PBR textures ([ASSETS.md](assets/dusk_hangar/ASSETS.md)): high-altitude overview (A), low 3 m FPV water & lamp skim (B), and hangar close-up with seaplane, refracting spray, sorted smoke & skinned windsocks (C). Supports `--bench-segments`, `--save-segments <prefix>`, `--shot <file> --frame <N>`, and live FPS HUD |
 | `overlay_ui` | 2D overlay with a live frame-time graph |
 
 Every example also takes `--bench <seconds>`: it runs in a window without display sync and prints

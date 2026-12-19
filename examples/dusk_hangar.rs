@@ -154,6 +154,38 @@ fn plank_normal_img() -> Image {
     Image { w: n, h: n, rgba }
 }
 
+fn asset_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/dusk_hangar")
+}
+
+/// Load a CC0 PBR texture from `assets/dusk_hangar/`, falling back to a procedural texture if missing.
+fn load_img_or(rel: &str, fallback: fn() -> Image) -> Image {
+    let p = asset_dir().join(rel);
+    if let Ok(im) = image::open(&p) {
+        let rgba = im.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        return Image { w, h, rgba: rgba.into_raw() };
+    }
+    eprintln!("note: missing {}, using procedural fallback", p.display());
+    fallback()
+}
+
+/// Load a CC0 glTF model from `assets/dusk_hangar/` and instance it across `instances`.
+fn add_gltf_instanced(sc: &mut Scene, rel: &str, instances: Vec<Mat4>) {
+    let p = asset_dir().join(rel);
+    match trilit::gltf::load(&p) {
+        Ok(model) => {
+            let range = model.add_to(sc, Mat4::IDENTITY);
+            for pi in range {
+                // Preserve glTF node/axis conversion matrix (Y-up -> ENU Z-up) stored by `add_to`.
+                let base = sc.parts[pi].instances.first().copied().unwrap_or(Mat4::IDENTITY);
+                sc.parts[pi].instances = instances.iter().map(|m| *m * base).collect();
+            }
+        }
+        Err(e) => eprintln!("note: skipped glTF {} ({e})", p.display()),
+    }
+}
+
 /// Subtle dark hangar trim emissive map (thin amber strip, leaves corrugated metal dark).
 fn hangar_emissive_img() -> Image {
     let n = 64u32;
@@ -460,10 +492,17 @@ impl Demo for DuskHangar {
     fn scene(&mut self) -> Scene {
         let mut sc = Scene::default();
         sc.env = Some(magic_hour_env());
-        sc.images.push(corrugated_normal_img()); // 0
-        sc.images.push(metal_orm_img());         // 1
-        sc.images.push(plank_normal_img());      // 2
-        sc.images.push(hangar_emissive_img());   // 3
+        // CC0 1k PBR textures from Poly Haven (assets/dusk_hangar/ASSETS.md)
+        sc.images.push(load_img_or("textures/corrugated_iron_02/nor_gl.jpg", corrugated_normal_img));  // 0
+        sc.images.push(load_img_or("textures/corrugated_iron_02/arm.jpg", metal_orm_img));             // 1
+        sc.images.push(load_img_or("textures/brown_planks_05/nor_gl.jpg", plank_normal_img));          // 2
+        sc.images.push(hangar_emissive_img());                                                         // 3
+        sc.images.push(load_img_or("textures/corrugated_iron_02/diffuse.jpg", || Image { w: 1, h: 1, rgba: vec![160, 170, 180, 255] })); // 4
+        sc.images.push(load_img_or("textures/brown_planks_05/diffuse.jpg", || Image { w: 1, h: 1, rgba: vec![110, 82, 58, 255] }));      // 5
+        sc.images.push(load_img_or("textures/brown_planks_05/arm.jpg", metal_orm_img));                                                  // 6
+        sc.images.push(load_img_or("textures/asphalt_02/diffuse.jpg", || Image { w: 1, h: 1, rgba: vec![72, 74, 78, 255] }));            // 7
+        sc.images.push(load_img_or("textures/asphalt_02/nor_gl.jpg", plank_normal_img));                                                 // 8
+        sc.images.push(load_img_or("textures/asphalt_02/arm.jpg", metal_orm_img));                                                       // 9
 
         // 1. Expansive lake water (mode 5)
         let wv = vec![
@@ -484,28 +523,37 @@ impl Demo for DuskHangar {
         let (cv, ci) = cube();
         let (sv, si) = sphere(14);
 
-        // 3. Wooden pier & pilings jutting out over the lake (y = -34 .. +12)
+        // 3. Wooden pier & pilings jutting out over the lake (y = -34 .. +12) — CC0 brown_planks_05 PBR
         let mut pier = vec![Mat4::from_scale_rotation_translation(Vec3::new(7.2, 46.0, 0.45), Quat::IDENTITY, Vec3::new(0.0, -11.0, 0.72))];
         for k in 0..10 {
             let y = -32.0 + k as f32 * 4.6;
             for x in [-3.1f32, 3.1] {
-                pier.push(Mat4::from_scale_rotation_translation(Vec3::new(0.45, 0.45, 3.8), Quat::IDENTITY, Vec3::new(x, y, -0.4)));
+                pier.push(Mat4::from_scale_rotation_translation(Vec3::new(0.45, 0.45, 3.6), Quat::IDENTITY, Vec3::new(x, y, -1.0)));
             }
         }
         sc.parts.push(Part::new(
             "pier", cv.clone(), ci.clone(),
-            Material { base: [0.18, 0.13, 0.09, 1.0], roughness: 0.72, normal_map: Some(2), normal_scale: 0.95, ..Default::default() },
+            Material { base: [0.85, 0.78, 0.72, 1.0], image: Some(5), roughness: 1.0, normal_map: Some(2), normal_scale: 1.0, mr_map: Some(6), ao_map: Some(6), ao_strength: 0.9, pbr_uv: [0.0, 0.0, 2.5, 10.0], ..Default::default() },
             pier,
         ));
 
-        // 4. Metal lakeside hangar (walls + arched corrugated roof + glowing sign/bay)
+        // 3b. Hangar tarmac apron pad — CC0 asphalt_02 PBR
+        sc.parts.push(Part::new(
+            "apron", cv.clone(), ci.clone(),
+            Material { base: [0.82, 0.84, 0.88, 1.0], image: Some(7), roughness: 1.0, normal_map: Some(8), normal_scale: 0.9, mr_map: Some(9), ao_map: Some(9), ao_strength: 0.85, pbr_uv: [0.0, 0.0, 6.0, 6.0], ..Default::default() },
+            vec![Mat4::from_scale_rotation_translation(Vec3::new(34.0, 28.0, 0.16), Quat::IDENTITY, Vec3::new(0.0, 26.0, 0.34))],
+        ));
+
+        // 4. Metal lakeside hangar — CC0 corrugated_iron_02 PBR
         let (rv, ri) = hangar_roof_mesh();
         let metal_wall_mat = Material {
-            base: [0.28, 0.32, 0.38, 1.0],
-            metal: 0.92, roughness: 0.30,
-            normal_map: Some(0), normal_scale: 0.95,
-            mr_map: Some(1), ao_map: Some(1), ao_strength: 0.85,
-            emissive: [1.5, 0.9, 0.4], emissive_map: Some(3),
+            base: [0.76, 0.80, 0.84, 1.0],
+            image: Some(4),
+            metal: 0.85, roughness: 0.95,
+            normal_map: Some(0), normal_scale: 1.1,
+            mr_map: Some(1), ao_map: Some(1), ao_strength: 0.9,
+            emissive: [1.3, 0.8, 0.35], emissive_map: Some(3),
+            pbr_uv: [0.0, 0.0, 3.0, 2.0],
             double: true,
             ..Default::default()
         };
@@ -534,8 +582,6 @@ impl Demo for DuskHangar {
             vec![
                 Mat4::from_scale_rotation_translation(Vec3::new(1.35, 4.4, 1.15), Quat::IDENTITY, Vec3::new(0.0, 21.5, 2.30)), // fuselage
                 Mat4::from_scale_rotation_translation(Vec3::new(0.55, 0.55, 0.55), Quat::IDENTITY, Vec3::new(0.0, 17.0, 2.30)), // nose cone
-                Mat4::from_scale_rotation_translation(Vec3::splat(1.8), Quat::IDENTITY, Vec3::new(-14.5, 22.0, 2.2)),      // fuel sphere
-                Mat4::from_scale_rotation_translation(Vec3::splat(1.5), Quat::IDENTITY, Vec3::new(-14.5, 26.2, 1.9)),
             ],
         ));
         sc.parts.push(Part::new(
@@ -556,19 +602,55 @@ impl Demo for DuskHangar {
             ],
         ));
 
-        // 5. Lamp posts & runway marker poles
-        let mut poles = Vec::new();
+        // 5. Photorealistic CC0 Poly Haven glTF street lamps & lakeside props
+        let mut lamp_inst = Vec::with_capacity(20);
         for k in 0..10 {
             let y = -32.0 + k as f32 * 4.6;
-            for x in [-3.4f32, 3.4] {
-                poles.push(Mat4::from_scale_rotation_translation(Vec3::new(0.14, 0.14, 3.4), Quat::IDENTITY, Vec3::new(x, y, 2.6)));
+            for x in [-3.35f32, 3.35] {
+                lamp_inst.push(Mat4::from_scale_rotation_translation(Vec3::splat(0.95), Quat::IDENTITY, Vec3::new(x, y, 0.92)));
             }
         }
-        sc.parts.push(Part::new(
-            "lamp_poles", cv.clone(), ci.clone(),
-            Material { base: [0.16, 0.18, 0.20, 1.0], metal: 0.8, roughness: 0.4, ..Default::default() },
-            poles,
-        ));
+        add_gltf_instanced(&mut sc, "street_lamp_01/street_lamp_01_1k.gltf", lamp_inst);
+
+        // Fuel propane tanks beside the left hangar wall
+        add_gltf_instanced(&mut sc, "propane_tank/propane_tank_1k.gltf", vec![
+            Mat4::from_scale_rotation_translation(Vec3::splat(2.1), Quat::from_rotation_z(0.4), Vec3::new(-13.2, 20.5, 0.42)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(2.1), Quat::from_rotation_z(-0.2), Vec3::new(-13.2, 22.8, 0.42)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.9), Quat::from_rotation_z(1.1), Vec3::new(-15.0, 21.6, 0.42)),
+        ]);
+
+        // Weathered barrels & wooden cargo crates on the apron & pier
+        add_gltf_instanced(&mut sc, "Barrel_01/Barrel_01_1k.gltf", vec![
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.1), Quat::from_rotation_z(0.3), Vec3::new(8.2, 16.5, 0.42)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.1), Quat::from_rotation_z(1.7), Vec3::new(9.2, 17.1, 0.42)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.1), Quat::from_rotation_z(0.8), Vec3::new(8.6, 17.9, 0.42)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.0), Quat::from_rotation_z(0.5), Vec3::new(-8.3, 17.2, 0.42)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.0), Quat::from_rotation_z(2.1), Vec3::new(-8.9, 18.4, 0.42)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.0), Quat::from_rotation_z(0.2), Vec3::new(2.2, 4.0, 0.94)),
+        ]);
+        add_gltf_instanced(&mut sc, "wooden_crate_01/wooden_crate_01_1k.gltf", vec![
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.2), Quat::from_rotation_z(0.2), Vec3::new(-7.6, 20.5, 0.42)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.1), Quat::from_rotation_z(-0.35), Vec3::new(-7.2, 22.1, 0.42)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.15), Quat::from_rotation_z(0.1), Vec3::new(7.4, 21.0, 0.42)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.0), Quat::from_rotation_z(-0.15), Vec3::new(-2.1, -6.0, 0.94)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(0.9), Quat::from_rotation_z(0.45), Vec3::new(-1.8, -4.6, 0.94)),
+        ]);
+
+        // Mossy rocks scattered along the lake shoreline
+        let mut rock_rng = Rng::new(777);
+        let mut rock_inst = Vec::with_capacity(18);
+        for k in 0..18 {
+            let x = if k < 9 { rock_rng.range(-44.0, -7.0) } else { rock_rng.range(7.0, 44.0) };
+            let y = 6.0 + (x * 0.032).sin() * 6.5 + (x * 0.071).cos() * 2.5 + rock_rng.range(-2.0, 2.5);
+            let z = terrain_height(x, y).max(-0.2);
+            let s = rock_rng.range(1.2, 2.8);
+            rock_inst.push(Mat4::from_scale_rotation_translation(
+                Vec3::new(s, s * rock_rng.range(0.8, 1.2), s * 0.8),
+                Quat::from_rotation_z(rock_rng.range(0.0, std::f32::consts::TAU)),
+                Vec3::new(x, y, z - 0.15),
+            ));
+        }
+        add_gltf_instanced(&mut sc, "rock_moss_set_01/rock_moss_set_01_1k.gltf", rock_inst);
 
         // 6. 2,400 instanced pine trees across surrounding hills (deterministic PRNG)
         let (trv, tri) = pine_tree_mesh();
