@@ -55,21 +55,38 @@ fn bloom_tap(uv: vec2<f32>, thresh: f32) -> vec3<f32> {
   return c * (contrib / max(br, 1e-4));
 }
 
+fn karis_group(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+  let avg = (a + b + c + d) * 0.25;
+  return avg / (1.0 + luma(avg));
+}
+
 @fragment
 fn fs_bloom_extract(i: VOut) -> @location(0) vec4<f32> {
-  // Full 4x4 coverage of the quarter-res footprint (4 bilinear taps = all 16 full-res pixels)
-  // with Karis luminance weighting so small bright lights never blink between sample centers.
+  // 13-tap overlapping CoD:AW (Jimenez 2014) tent downsample with Karis luminance weighting:
+  // overlaps neighboring quarter-res footprints so small/thin lights never pulse across 4x4 boundaries.
   let tx = vec2<f32>(1.0) / vec2<f32>(textureDimensions(t_src));
   let thresh = pu.p0.z;
-  let c0 = bloom_tap(i.uv + vec2<f32>(-tx.x, -tx.y), thresh);
-  let c1 = bloom_tap(i.uv + vec2<f32>( tx.x, -tx.y), thresh);
-  let c2 = bloom_tap(i.uv + vec2<f32>(-tx.x,  tx.y), thresh);
-  let c3 = bloom_tap(i.uv + vec2<f32>( tx.x,  tx.y), thresh);
-  let w0 = 1.0 / (1.0 + luma(c0));
-  let w1 = 1.0 / (1.0 + luma(c1));
-  let w2 = 1.0 / (1.0 + luma(c2));
-  let w3 = 1.0 / (1.0 + luma(c3));
-  let out_c = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3) / max(w0 + w1 + w2 + w3, 1e-4);
+  let uv = i.uv;
+  let a = bloom_tap(uv + vec2<f32>(-2.0 * tx.x, -2.0 * tx.y), thresh);
+  let b = bloom_tap(uv + vec2<f32>(       0.0,  -2.0 * tx.y), thresh);
+  let c = bloom_tap(uv + vec2<f32>( 2.0 * tx.x, -2.0 * tx.y), thresh);
+  let d = bloom_tap(uv + vec2<f32>(-2.0 * tx.x,         0.0), thresh);
+  let e = bloom_tap(uv,                                       thresh);
+  let f = bloom_tap(uv + vec2<f32>( 2.0 * tx.x,         0.0), thresh);
+  let g = bloom_tap(uv + vec2<f32>(-2.0 * tx.x,  2.0 * tx.y), thresh);
+  let h = bloom_tap(uv + vec2<f32>(       0.0,   2.0 * tx.y), thresh);
+  let k = bloom_tap(uv + vec2<f32>( 2.0 * tx.x,  2.0 * tx.y), thresh);
+  let j = bloom_tap(uv + vec2<f32>(-tx.x, -tx.y), thresh);
+  let l = bloom_tap(uv + vec2<f32>( tx.x, -tx.y), thresh);
+  let m = bloom_tap(uv + vec2<f32>(-tx.x,  tx.y), thresh);
+  let n = bloom_tap(uv + vec2<f32>( tx.x,  tx.y), thresh);
+
+  let g0 = karis_group(j, l, m, n);
+  let g1 = karis_group(a, b, d, e);
+  let g2 = karis_group(b, c, e, f);
+  let g3 = karis_group(d, e, g, h);
+  let g4 = karis_group(e, f, h, k);
+  let out_c = g0 * 0.5 + (g1 + g2 + g3 + g4) * 0.125;
   return vec4<f32>(out_c, 1.0);
 }
 

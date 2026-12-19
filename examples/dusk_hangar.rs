@@ -859,15 +859,17 @@ impl Demo for DuskHangar {
             }
         }
         let pend_range = add_gltf_instanced(&mut sc, "hanging_industrial_lamp/hanging_industrial_lamp_1k.gltf", pendant_inst);
-        // Make industrial pendant glass dome glow warm white-amber (prim 1 = glass dome)
+        // Make industrial pendant glass dome glow warm white-amber (prim 1 = glass dome);
+        // layer: 2 prevents the thin wire guard from sub-pixel occluding the dome at distance under MSAA 1.
         for pi in pend_range {
             if let Some(prim) = sc.parts[pi].prims.get_mut(1) {
                 prim.mat.base = [1.0, 0.90, 0.72, 1.0];
-                prim.mat.emissive = [2.6, 1.85, 0.95];
+                prim.mat.emissive = [2.1, 1.50, 0.78];
                 prim.mat.image = None;
                 prim.mat.mr_map = None;
                 prim.mat.blend = false;
                 prim.mat.roughness = 0.25;
+                prim.mat.layer = 2;
             }
         }
 
