@@ -223,6 +223,8 @@ pub struct Renderer {
     fix: crate::passes::fixed_shadow::FixedShadows, fix_lights_shadowed: Vec<u32>,
     /// Reflection probes (set_probes) and their prefilter pipeline
     probe_kit: crate::passes::probes::Kit, probes: crate::passes::probes::Probes,
+    /// Probe faces captured per frame (set_probe_budget)
+    probe_budget: usize,
     refl: crate::scene::Reflections,
     /// Optional water surface height [m] for shoreline/piling/rock wetness darkening & gloss (`set_wetness_level`)
     wetness: Option<f32>,
@@ -743,7 +745,7 @@ impl Renderer {
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.post.active(), &post);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, shadow_opaque_pipe, shadow_clear_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, refl: Default::default(), wetness: None, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, refl: Default::default(), wetness: None, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -1500,8 +1502,8 @@ impl Renderer {
     /// shader extensions (for example a facade material)
     pub fn set_reflections(&mut self, r: crate::scene::Reflections) { self.refl = r; }
     /// Box-projected reflection probes (see `scene::Probe`), replacing the previous set; kept across scenes and captured
-    /// again for each scene. `size` = face size in pixels (64..=512; 256 is a good default). Each probe takes 6 frames to
-    /// capture (one face per frame, every part that does not move drawn once per face) and is used once its capture is done.
+    /// again for each scene. `size` = face size in pixels (64..=512; 256 is a good default). Each probe takes 6 faces to
+    /// capture (one face per frame by default, see `set_probe_budget`; every part that does not move drawn once per face) and is used once its capture is done.
     /// Memory: 8 bytes × 6 × size² × 4/3 per probe (256 px ≈ 4.2 MB). At most `MAX_PROBES`
     pub fn set_probes(&mut self, probes: &[crate::scene::Probe], size: u32) {
         let probes = &probes[..probes.len().min(crate::passes::probes::MAX_PROBES)];
@@ -1514,6 +1516,10 @@ impl Renderer {
         self.probes.set(&self.queue, probes);
         self.probes.rev = self.scene.as_ref().map_or(u64::MAX, |sc| sc.rev);
     }
+    /// Probe faces captured per frame (default 1, at most `MAX_FACES_PER_FRAME`). Each face draws every part that does not
+    /// move once, so raise it only while frame time does not matter (a loading screen: 36 fills 6 probes per frame) and set
+    /// it back to 1 for play, where one face per frame keeps capture cost out of frame-time spikes
+    pub fn set_probe_budget(&mut self, faces: usize) { self.probe_budget = faces.clamp(1, crate::passes::probes::MAX_FACES_PER_FRAME); }
     /// Captures every probe again (lighting or time of day changed); the old captures stay in use until the new ones are done
     pub fn recapture_probes(&mut self) { self.probes.queue_all(); }
     /// Probe faces still to capture (0 once every probe is up to date)
@@ -1716,7 +1722,7 @@ impl Renderer {
                     Pass::Scene => {
                         if !self.probes.pending.is_empty() {
                             let res = crate::passes::probes::Res { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, sky: &self.sky_pipe, scene_bg: &self.tg.scene_bg, clear };
-                            crate::passes::probes::record(&mut enc, &self.queue, sc, &mut self.probes, &self.probe_kit, &res);
+                            crate::passes::probes::record(&mut enc, &self.queue, sc, &mut self.probes, &self.probe_kit, &res, self.probe_budget);
                         }
                         // Scene target: (with MSAA, multisample → resolve) scene image (off when drawn smaller, otherwise the surface)
                         // Diagnostics (NATIVE_BENCH=n): draw the scene pass n times to keep the GPU busy and time only the last (background windows lower clocks and make values unstable)

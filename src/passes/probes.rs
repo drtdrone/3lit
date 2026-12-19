@@ -8,8 +8,10 @@ use glam::{Mat4, Vec3};
 
 /// Roughness mips per probe: mip m holds roughness (m / (MIPS - 1))², so shading reads mip sqrt(roughness) × (MIPS - 1)
 pub(crate) const MIPS: u32 = 5;
-/// Faces captured per frame: each draws every static part once
+/// Faces captured per frame by default: each draws every static part once
 pub(crate) const FACES_PER_FRAME: usize = 1;
+/// Upper bound of `Renderer::set_probe_budget` (8 probes per frame); one frame uniform buffer per face slot
+pub const MAX_FACES_PER_FRAME: usize = 48;
 /// Probes at most
 pub const MAX_PROBES: usize = 64;
 /// Capture camera of each face: forward and up (right = forward × up). probes.wgsl `cap_sample` reads with the same bases
@@ -76,7 +78,7 @@ impl Probes {
             dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[], texture_binding_view_dimension: None }).create_view(&Default::default());
         let ms = (msaa > 1).then(|| mk(fmt, "probe-capture-ms"));
         let depth = mk(DEPTH, "probe-capture-depth");
-        let frame_bufs = (0..FACES_PER_FRAME).map(|_| device.create_buffer(&wgpu::BufferDescriptor { label: Some("probe-frame"), size: std::mem::size_of::<FrameU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })).collect();
+        let frame_bufs = (0..MAX_FACES_PER_FRAME).map(|_| device.create_buffer(&wgpu::BufferDescriptor { label: Some("probe-frame"), size: std::mem::size_of::<FrameU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })).collect();
         let mut pre_bgs = Vec::with_capacity((cap * mips) as usize);
         for p in 0..cap { for m in 0..mips {
             let dst = tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), base_mip_level: m, mip_level_count: Some(1), base_array_layer: 6 * p, array_layer_count: Some(6), ..Default::default() });
@@ -111,9 +113,11 @@ pub(crate) struct Res<'a> {
     pub sky: &'a wgpu::RenderPipeline, pub scene_bg: &'a wgpu::BindGroup, pub clear: [f64; 3],
 }
 
-/// Captures up to FACES_PER_FRAME pending faces, and prefilters a probe once its sixth face is drawn
-pub(crate) fn record(enc: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, sc: &SceneGpu, pr: &mut Probes, kit: &Kit, r: &Res) {
-    let take = pr.pending.len().min(FACES_PER_FRAME).min(pr.frame_bgs.len());
+/// Captures up to `budget` pending faces, and prefilters a probe once its sixth face is drawn. Faces of one frame share the
+/// six capture layers; this is safe because each probe's prefilter is recorded right after its sixth face, before a later
+/// face can overwrite the layers
+pub(crate) fn record(enc: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, sc: &SceneGpu, pr: &mut Probes, kit: &Kit, r: &Res, budget: usize) {
+    let take = pr.pending.len().min(budget.max(1)).min(pr.frame_bgs.len());
     let poff = if sc.outdoor { 0 } else { 6 };
     for slot in 0..take {
         let (p, face) = pr.pending.remove(0);

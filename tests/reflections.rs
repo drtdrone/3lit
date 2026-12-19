@@ -201,6 +201,32 @@ fn probe_reflection_matches_planar_mirror() {
     }
 }
 
+#[test]
+fn probe_budget_captures_several_faces_per_frame() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let ground = Reflections { ground: Some(ReflGround { z: 0.0, albedo: [0.3, 0.3, 0.3] }), single_origin: None };
+    let v = view(5.0);
+    // two probes so one frame's faces cross from the first probe's prefilter into the second probe's capture
+    let pair = [PROBE, PROBE];
+    let shot = |budget: usize, frames: usize, name: &str| {
+        let mut r = renderer();
+        r.set_scene(&scene(true));
+        r.set_reflections(ground);
+        r.set_probe_budget(budget);
+        r.set_probes(&pair, 256);
+        for k in 0..frames {
+            r.frame(Some(&v), None, None).expect("frame");
+            assert_eq!(r.probes_pending(), 12usize.saturating_sub(budget * (k + 1)), "budget {budget}, frame {k}");
+        }
+        grab(&mut r, &v, name).0
+    };
+    let one = shot(1, 12, "probe_budget_1");
+    let many = shot(12, 1, "probe_budget_12");
+    let d = one.pixels().zip(many.pixels()).map(|(p, q)| (0..3).map(|c| (p[c] as i32 - q[c] as i32).unsigned_abs()).max().unwrap()).max().unwrap();
+    assert!(d <= 1, "capturing twelve faces in one frame gave a different picture (max channel difference {d})");
+    assert!(blue_on_wall(&many, &v).0.is_some(), "probes captured in one frame are not used");
+}
+
 /// Probe scene with the given panes, drawn from `eye` looking at the wall centre at `at_z` once the probe is captured
 fn pane_shot(name: &str, panes: Panes, eye: Vec3, at_z: f32) -> (image::RgbaImage, View, PathBuf) {
     let at = Vec3::new(0.0, 0.0, at_z);
