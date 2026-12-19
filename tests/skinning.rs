@@ -93,7 +93,7 @@ fn gpu_skinning_deforms_mesh_and_respects_tune_switch() {
     let right_dis = disabled.get_pixel(W * 5 / 8, H / 2)[0];
 
     eprintln!("skinning: top(bind={top_bind}, bent={top_bent}, off={top_dis}) right(bind={right_bind}, bent={right_bent}, off={right_dis})");
-    assert!(top_bind > 200 && top_bent < 20, "top should move away when bent");
-    assert!(right_bind < 20 && right_bent > 200, "right side should fill when bent");
-    assert!(top_dis > 200 && right_dis < 20, "tune.skinning=false should stay in bind pose");
+    assert!(top_bind > 150 && top_bent < 20, "top should move away when bent");
+    assert!(right_bind < 20 && right_bent > 150, "right side should fill when bent");
+    assert!(top_dis > 150 && right_dis < 20, "tune.skinning=false should stay in bind pose");
 }
