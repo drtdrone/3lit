@@ -50,7 +50,8 @@ struct Mat {
   imp: vec4<f32>,      // impostor (half extent, center height, 0, variant) / for water (shallow water color rgb, turbidity) / for extension modes defined by the extension
   ext: array<vec4<f32>, 22>, // extension material values (mode 6 and up, ext.rs)
   dith: vec4<f32>,     // x, y = screen-door range [lo, hi) of swap_noise kept (cross-fades between groups; [0, 1) = all)
-  pbr: vec4<f32>,      // (roughness, normal_scale, ao_strength, pbr_flags: bit0=nrm bit1=mr bit2=ao bit3=emi)
+  pbr: vec4<f32>,      // (roughness, normal_scale, ao_strength, pbr_flags: bit0=nrm bit1=mr bit2=ao bit3=emi bit4=vertex_tangent)
+  pbr_uv: vec4<f32>,   // (offset_u, offset_v, scale_u, scale_v) for Mode 0 PBR maps
   skin: vec4<u32>,     // x = joint palette offset + 1 (0 = unskinned), y = joint count
 };
 @group(0) @binding(0) var<uniform> fr: Frame;
@@ -189,6 +190,11 @@ fn vs_in(v: VIn) -> VOutI {
   o.uv = v.uv;
   o.lp = vec3<f32>(v.pos.x, v.pos.z, -v.pos.y);
   o.ln = vec3<f32>(v.nrm.x, v.nrm.z, -v.nrm.y);
+  if (mmode() < 0.5 && mat.flags.x < 1.5 && (u32(mat.pbr.w) & 16u) != 0u) {
+    let m = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+    o.lp = (m * vec4<f32>(v.ext.xyz, 0.0)).xyz;
+    o.ln = vec3<f32>(v.ext.w, 0.0, 0.0);
+  }
   let vo = vary(v.m3);
   o.vo = u32(vo.x * 32767.0) | (u32(vo.y * 32767.0) << 15u) | (select(0u, 1u, vo.z > 0.5) << 30u);
   o.col = v.col * vec4<f32>(v.icol.rgb, select(1.0, v.icol.a, mmode() < 0.5));
@@ -297,6 +303,11 @@ fn vs(v: VIn) -> VOut {
   } else if (mmode() > 0.5 && mmode() < 2.5) { o.col = tree_col(v); o.vo = vec3<f32>(tree_mix(v), 0.0, 0.0); }
   o.lp = vec3<f32>(v.pos.x, v.pos.z, -v.pos.y);
   o.ln = vec3<f32>(v.nrm.x, v.nrm.z, -v.nrm.y);
+  if (mmode() < 0.5 && mat.flags.x < 1.5 && (u32(mat.pbr.w) & 16u) != 0u) {
+    let m = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+    o.lp = (m * vec4<f32>(v.ext.xyz, 0.0)).xyz;
+    o.ln = vec3<f32>(v.ext.w, 0.0, 0.0);
+  }
   if (mmode() < 0.5 || mmode() > 2.5) { o.vo = vary(v.m3); }
   ext_vs(v, &o);
   return o;
@@ -498,17 +509,21 @@ fn shade_in(i: VOutI, ff: bool) -> vec4<f32> {
   let base = surface(mat.base * i.col, i.uv, i.lp, i.ln, vo);
   if (mat.photo.z > 0.5) { return base; }
   let pf = select(0u, u32(mat.pbr.w), mmode() < 0.5);
-  if ((pf & 1u) != 0u) { n = perturb_normal(n, i.wpos, i.uv, mat.pbr.y); }
+  let puv = i.uv * mat.pbr_uv.zw + mat.pbr_uv.xy;
+  if ((pf & 1u) != 0u) {
+    if ((pf & 16u) != 0u && mat.flags.x < 1.5) { n = perturb_normal_tangent(n, i.lp, i.ln.x, puv, mat.pbr.y); }
+    else { n = perturb_normal(n, i.wpos, puv, mat.pbr.y); }
+  }
   var metal = mat.emissive.w;
   var rough = select(1.0, mat.pbr.x, mat.pbr.x > 0.0);
   if ((pf & 2u) != 0u) {
-    let mr = textureSample(t_mr, s_rep, i.uv);
+    let mr = textureSample(t_mr, s_rep, puv);
     rough *= mr.g;
     metal *= mr.b;
   }
   metal = clamp(metal, 0.0, 1.0);
-  let ao = select(1.0, mix(1.0, textureSample(t_ao, s_rep, i.uv).r, mat.pbr.z), (pf & 4u) != 0u);
-  let emi = select(mat.emissive.rgb, mat.emissive.rgb * textureSample(t_emi, s_rep, i.uv).rgb, (pf & 8u) != 0u);
+  let ao = select(1.0, mix(1.0, textureSample(t_ao, s_rep, puv).r, mat.pbr.z), (pf & 4u) != 0u);
+  let emi = select(mat.emissive.rgb, mat.emissive.rgb * textureSample(t_emi, s_rep, puv).rgb, (pf & 8u) != 0u);
   let recv = !mflag(0u);
   let irr = indoor_irr(i.wpos, n);
   let amb = irr * fr.lamp.rgb * ao;
@@ -665,6 +680,15 @@ fn water_dyn_spec(nW: vec3<f32>, V: vec3<f32>, p: vec3<f32>, ndv: f32, a2: f32) 
   return e;
 }
 
+/// MikkTSpace vertex-tangent normal mapping (when glTF TANGENT attribute is present).
+fn perturb_normal_tangent(N: vec3<f32>, t_in: vec3<f32>, sign_w: f32, uv: vec2<f32>, scale: f32) -> vec3<f32> {
+  let T = normalize(t_in - N * dot(t_in, N) + vec3<f32>(1e-6, 0.0, 0.0));
+  let B = cross(N, T) * select(-1.0, 1.0, sign_w >= 0.0);
+  var map_n = textureSample(t_nrm, s_rep, uv).xyz * 2.0 - 1.0;
+  map_n = vec3<f32>(map_n.xy * scale, map_n.z);
+  return normalize(T * map_n.x + B * map_n.y + N * map_n.z);
+}
+
 /// Screen-space derivative tangent frame for tangent-space normal maps (no per-vertex tangent required, screen-Y invariant).
 fn perturb_normal(N: vec3<f32>, p: vec3<f32>, uv: vec2<f32>, scale: f32) -> vec3<f32> {
   let dp1 = dpdx(p);
@@ -755,17 +779,21 @@ fn shade(i: VOut, ff: bool) -> vec4<f32> {
   if (mmode() > 2.5 && mmode() < 3.5) { base = vec4<f32>(i.col.rgb + i.col.a * textureSample(t_base, s_rep, i.uv).rgb, 1.0); }
   else { base = surface(mat.base * i.col, i.uv, i.lp, i.ln, i.vo); }
   let pf = select(0u, u32(mat.pbr.w), mmode() < 0.5);
-  if ((pf & 1u) != 0u) { n = perturb_normal(n, i.wpos, i.uv, mat.pbr.y); }
+  let puv = i.uv * mat.pbr_uv.zw + mat.pbr_uv.xy;
+  if ((pf & 1u) != 0u) {
+    if ((pf & 16u) != 0u && mat.flags.x < 1.5) { n = perturb_normal_tangent(n, i.lp, i.ln.x, puv, mat.pbr.y); }
+    else { n = perturb_normal(n, i.wpos, puv, mat.pbr.y); }
+  }
   var metal = mat.emissive.w;
   var rough = select(1.0, mat.pbr.x, mat.pbr.x > 0.0);
   if ((pf & 2u) != 0u) {
-    let mr = textureSample(t_mr, s_rep, i.uv);
+    let mr = textureSample(t_mr, s_rep, puv);
     rough *= mr.g;
     metal *= mr.b;
   }
   metal = clamp(metal, 0.0, 1.0);
-  let ao = select(1.0, mix(1.0, textureSample(t_ao, s_rep, i.uv).r, mat.pbr.z), (pf & 4u) != 0u);
-  let emi = select(mat.emissive.rgb, mat.emissive.rgb * textureSample(t_emi, s_rep, i.uv).rgb, (pf & 8u) != 0u);
+  let ao = select(1.0, mix(1.0, textureSample(t_ao, s_rep, puv).r, mat.pbr.z), (pf & 4u) != 0u);
+  let emi = select(mat.emissive.rgb, mat.emissive.rgb * textureSample(t_emi, s_rep, puv).rgb, (pf & 8u) != 0u);
   let diffuse = base.rgb * (1.0 - metal);
   var d = diffuse;
   // ground macro variation: a prebuilt 256² texture read at two scales (173 m, 1130 m), strength 0.6. Layer count depends on quality tier (macro_hi.w)

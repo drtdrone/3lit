@@ -193,20 +193,62 @@ pub fn bake(prims: &[Prim], m: Mat4) -> Vec<Prim> {
     }).collect()
 }
 
-const SUPPORTED: [&str; 5] = ["KHR_materials_unlit", "KHR_lights_punctual", "KHR_materials_emissive_strength", "KHR_mesh_quantization", "KHR_texture_transform"];
+const SUPPORTED: [&str; 6] = ["KHR_materials_unlit", "KHR_lights_punctual", "KHR_materials_emissive_strength", "KHR_mesh_quantization", "KHR_texture_transform", "EXT_meshopt_compression"];
+
+/// Decodes `EXT_meshopt_compression` buffer views using `meshopt::ffi` (ATTRIBUTES, TRIANGLES, INDICES + OCTAHEDRAL/QUATERNION/EXPONENTIAL filters).
+fn decode_meshopt_views(doc: &gltf::Document, buffers: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>, String> {
+    let mut out = vec![None; doc.views().count()];
+    for v in doc.views() {
+        let Some(ext) = v.extension_value("EXT_meshopt_compression") else { continue };
+        let b_idx = ext.get("buffer").and_then(|x| x.as_u64()).ok_or_else(|| format!("view {}: meshopt missing buffer", v.index()))? as usize;
+        let b_off = ext.get("byteOffset").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+        let b_len = ext.get("byteLength").and_then(|x| x.as_u64()).ok_or_else(|| format!("view {}: meshopt missing byteLength", v.index()))? as usize;
+        let stride = ext.get("byteStride").and_then(|x| x.as_u64()).ok_or_else(|| format!("view {}: meshopt missing byteStride", v.index()))? as usize;
+        let count = ext.get("count").and_then(|x| x.as_u64()).ok_or_else(|| format!("view {}: meshopt missing count", v.index()))? as usize;
+        let mode = ext.get("mode").and_then(|x| x.as_str()).ok_or_else(|| format!("view {}: meshopt missing mode", v.index()))?;
+        let filter = ext.get("filter").and_then(|x| x.as_str()).unwrap_or("NONE");
+        let src_buf = buffers.get(b_idx).ok_or_else(|| format!("view {}: meshopt buffer {b_idx} out of range", v.index()))?;
+        let src = src_buf.get(b_off..b_off + b_len).ok_or_else(|| format!("view {}: meshopt slice out of range", v.index()))?;
+        let mut dst = vec![0u8; count.checked_mul(stride).ok_or("meshopt size overflow")?];
+        let rc = unsafe {
+            match mode {
+                "ATTRIBUTES" => meshopt::ffi::meshopt_decodeVertexBuffer(dst.as_mut_ptr() as *mut _, count, stride, src.as_ptr(), src.len()),
+                "TRIANGLES" => meshopt::ffi::meshopt_decodeIndexBuffer(dst.as_mut_ptr() as *mut _, count, stride, src.as_ptr(), src.len()),
+                "INDICES" => meshopt::ffi::meshopt_decodeIndexSequence(dst.as_mut_ptr() as *mut _, count, stride, src.as_ptr(), src.len()),
+                _ => return Err(format!("view {}: unknown meshopt mode {mode}", v.index())),
+            }
+        };
+        if rc != 0 { return Err(format!("view {}: meshopt decode failed ({rc})", v.index())); }
+        unsafe {
+            match filter {
+                "NONE" => {}
+                "OCTAHEDRAL" => meshopt::ffi::meshopt_decodeFilterOct(dst.as_mut_ptr() as *mut _, count, stride),
+                "QUATERNION" => meshopt::ffi::meshopt_decodeFilterQuat(dst.as_mut_ptr() as *mut _, count, stride),
+                "EXPONENTIAL" => meshopt::ffi::meshopt_decodeFilterExp(dst.as_mut_ptr() as *mut _, count, stride),
+                _ => return Err(format!("view {}: unknown meshopt filter {filter}", v.index())),
+            }
+        }
+        out[v.index()] = Some(dst);
+    }
+    Ok(out)
+}
 
 /// Reads a vertex attribute as floats: f32, or integer components (normalized or not, as `KHR_mesh_quantization` allows)
-fn read_attr<const N: usize>(acc: &gltf::Accessor, buffers: &[Vec<u8>]) -> Result<Vec<[f32; N]>, String> {
+fn read_attr<const N: usize>(acc: &gltf::Accessor, buffers: &[Vec<u8>], decoded: &[Option<Vec<u8>>]) -> Result<Vec<[f32; N]>, String> {
     use gltf::accessor::DataType as D;
     if acc.dimensions().multiplicity() != N { return Err(format!("accessor {}: expected {N} components", acc.index())); }
     if acc.sparse().is_some() { return Err(format!("accessor {}: sparse accessors are not supported", acc.index())); }
     let Some(view) = acc.view() else { return Ok(vec![[0.0; N]; acc.count()]) };
     let size = acc.data_type().size();
     let stride = view.stride().unwrap_or(size * N);
-    let buf = buffers.get(view.buffer().index()).ok_or_else(|| format!("accessor {}: no such buffer", acc.index()))?;
-    let base = view.offset() + acc.offset();
+    let (buf, base, limit) = if let Some(Some(db)) = decoded.get(view.index()) {
+        (db.as_slice(), acc.offset(), db.len())
+    } else {
+        let b = buffers.get(view.buffer().index()).ok_or_else(|| format!("accessor {}: no such buffer", acc.index()))?;
+        (b.as_slice(), view.offset() + acc.offset(), (view.offset() + view.length()).min(b.len()))
+    };
     let end = base + stride * acc.count().saturating_sub(1) + size * N;
-    if acc.count() > 0 && (end > buf.len() || end > view.offset() + view.length()) { return Err(format!("accessor {}: out of its buffer view", acc.index())); }
+    if acc.count() > 0 && end > limit { return Err(format!("accessor {}: out of its buffer view", acc.index())); }
     let norm = acc.normalized();
     let mut out = vec![[0.0f32; N]; acc.count()];
     for (i, o) in out.iter_mut().enumerate() {
@@ -231,8 +273,10 @@ fn build_doc(bytes: &[u8], dir: Option<&Path>, opt: Options) -> Result<Doc, Stri
     // errors the file is read without validation (the attributes are unused); every other validation error stops loading.
     let g = match gltf::Gltf::from_slice(bytes) {
         Ok(g) => g,
-        Err(gltf::Error::Validation(errs)) if errs.iter().all(|(p, _)| p.as_str().contains(".attributes[")) =>
-            gltf::Gltf::from_slice_without_validation(bytes).map_err(|e| e.to_string())?,
+        Err(gltf::Error::Validation(errs)) if errs.iter().all(|(p, e)| {
+            p.as_str().contains(".attributes[")
+                || (p.as_str().starts_with("extensionsRequired[") && matches!(e, gltf::json::validation::Error::Unsupported))
+        }) => gltf::Gltf::from_slice_without_validation(bytes).map_err(|e| e.to_string())?,
         Err(e) => return Err(e.to_string()),
     };
     let doc = &g.document;
@@ -256,12 +300,19 @@ fn build_doc(bytes: &[u8], dir: Option<&Path>, opt: Options) -> Result<Doc, Stri
     };
     let mut buffers = Vec::new();
     for b in doc.buffers() {
-        buffers.push(match b.source() {
-            gltf::buffer::Source::Bin => g.blob.clone().ok_or("GLB has no BIN chunk")?,
+        let fallback = b.extension_value("EXT_meshopt_compression").and_then(|e| e.get("fallback")).and_then(|x| x.as_bool()).unwrap_or(false);
+        let data = match b.source() {
+            gltf::buffer::Source::Bin => match &g.blob {
+                Some(blob) => blob.clone(),
+                None if fallback => Vec::new(),
+                None => return Err("GLB has no BIN chunk".into()),
+            },
             gltf::buffer::Source::Uri(u) => file(u)?,
-        });
-        if buffers.last().unwrap().len() < b.length() { return Err(format!("buffer {} is shorter than declared", b.index())); }
+        };
+        if !fallback && data.len() < b.length() { return Err(format!("buffer {} is shorter than declared", b.index())); }
+        buffers.push(data);
     }
+    let decoded = decode_meshopt_views(doc, &buffers)?;
 
     // Images are decoded once, on first use by a material
     let mut images = Vec::new();
@@ -339,7 +390,7 @@ fn build_doc(bytes: &[u8], dir: Option<&Path>, opt: Options) -> Result<Doc, Stri
         if let Some(sk) = doc.skins().nth(si) {
             let joints: Vec<usize> = sk.joints().map(|j| j.index()).collect();
             let inverse_bind: Vec<Mat4> = match sk.inverse_bind_matrices() {
-                Some(acc) => read_attr::<16>(&acc, &buffers)?.into_iter().map(|m| Mat4::from_cols_array(&m)).collect(),
+                Some(acc) => read_attr::<16>(&acc, &buffers, &decoded)?.into_iter().map(|m| Mat4::from_cols_array(&m)).collect(),
                 None => vec![Mat4::IDENTITY; joints.len()],
             };
             skins.push((mi, crate::skin::Skin { joints, inverse_bind, nodes: joint_nodes.clone(), mesh_node: Some(mni) }));
@@ -359,22 +410,22 @@ fn build_doc(bytes: &[u8], dir: Option<&Path>, opt: Options) -> Result<Doc, Stri
                     crate::skin::Interp::Linear
                 }
             };
-            let times: Vec<f32> = read_attr::<1>(&smp.input(), &buffers)?.into_iter().map(|v| v[0]).collect();
+            let times: Vec<f32> = read_attr::<1>(&smp.input(), &buffers, &decoded)?.into_iter().map(|v| v[0]).collect();
             if let Some(&last) = times.last() { duration = duration.max(last); }
             let target = ch.target();
             let node = target.node().index();
             let (path, values) = match target.property() {
                 gltf::animation::Property::Translation => (
                     crate::skin::ChannelPath::Translation,
-                    read_attr::<3>(&smp.output(), &buffers)?.into_iter().flatten().collect(),
+                    read_attr::<3>(&smp.output(), &buffers, &decoded)?.into_iter().flatten().collect(),
                 ),
                 gltf::animation::Property::Scale => (
                     crate::skin::ChannelPath::Scale,
-                    read_attr::<3>(&smp.output(), &buffers)?.into_iter().flatten().collect(),
+                    read_attr::<3>(&smp.output(), &buffers, &decoded)?.into_iter().flatten().collect(),
                 ),
                 gltf::animation::Property::Rotation => (
                     crate::skin::ChannelPath::Rotation,
-                    read_attr::<4>(&smp.output(), &buffers)?.into_iter().flatten().collect(),
+                    read_attr::<4>(&smp.output(), &buffers, &decoded)?.into_iter().flatten().collect(),
                 ),
                 gltf::animation::Property::MorphTargetWeights => continue,
             };
@@ -395,9 +446,9 @@ fn build_doc(bytes: &[u8], dir: Option<&Path>, opt: Options) -> Result<Doc, Stri
             if pr.mode() != gltf::mesh::Mode::Triangles { warnings.push(format!("mesh {} primitive {}: mode {:?} skipped", mesh.index(), pr.index(), pr.mode())); continue; }
             if pr.morph_targets().next().is_some() { warnings.push(format!("mesh {}: morph targets ignored", mesh.index())); }
             let Some(pa) = pr.get(&gltf::Semantic::Positions) else { warnings.push(format!("mesh {} primitive {}: no POSITION, skipped", mesh.index(), pr.index())); continue };
-            let pos: Vec<[f32; 3]> = read_attr(&pa, &buffers)?;
+            let pos: Vec<[f32; 3]> = read_attr(&pa, &buffers, &decoded)?;
             let idx: Vec<u32> = match pr.indices() {
-                Some(a) => { if a.dimensions().multiplicity() != 1 { return Err(format!("accessor {}: indices must be scalars", a.index())); } read_attr::<1>(&a, &buffers)?.into_iter().map(|i| i[0] as u32).collect() }
+                Some(a) => { if a.dimensions().multiplicity() != 1 { return Err(format!("accessor {}: indices must be scalars", a.index())); } read_attr::<1>(&a, &buffers, &decoded)?.into_iter().map(|i| i[0] as u32).collect() }
                 None => (0..pos.len() as u32).collect(),
             };
             if idx.len() % 3 != 0 { return Err(format!("mesh {} primitive {}: index count is not a multiple of 3", mesh.index(), pr.index())); }
@@ -405,24 +456,45 @@ fn build_doc(bytes: &[u8], dir: Option<&Path>, opt: Options) -> Result<Doc, Stri
             let nrm: Vec<[f32; 3]> = match pr.get(&gltf::Semantic::Normals) {
                 Some(a) => {
                     // zero-length normals in the file are replaced by ones computed from the faces
-                    let n: Vec<Option<Vec3>> = read_attr::<3>(&a, &buffers)?.into_iter().map(|n| Vec3::from(n).try_normalize()).collect();
+                    let n: Vec<Option<Vec3>> = read_attr::<3>(&a, &buffers, &decoded)?.into_iter().map(|n| Vec3::from(n).try_normalize()).collect();
                     let s = if n.iter().any(|v| v.is_none()) { smooth_normals(&pos, &idx) } else { vec![] };
                     n.iter().enumerate().map(|(i, v)| v.map(|v| v.into()).unwrap_or_else(|| s[i])).collect()
                 }
                 None => smooth_normals(&pos, &idx),
             };
-            let uv: Vec<[f32; 2]> = match pr.get(&gltf::Semantic::TexCoords(0)) { Some(a) => read_attr(&a, &buffers)?, None => vec![[0.0; 2]; pos.len()] };
+            let uv: Vec<[f32; 2]> = match pr.get(&gltf::Semantic::TexCoords(0)) { Some(a) => read_attr(&a, &buffers, &decoded)?, None => vec![[0.0; 2]; pos.len()] };
             if [nrm.len(), uv.len()].iter().any(|&n| n != pos.len()) { return Err(format!("mesh {} primitive {}: attribute counts differ", mesh.index(), pr.index())); }
             let col: Vec<[f32; 4]> = match pr.get(&gltf::Semantic::Colors(0)) {
-                Some(a) if a.dimensions().multiplicity() == 3 => read_attr::<3>(&a, &buffers)?.into_iter().map(|c| [c[0], c[1], c[2], 1.0]).collect(),
-                Some(a) => read_attr(&a, &buffers)?,
+                Some(a) if a.dimensions().multiplicity() == 3 => read_attr::<3>(&a, &buffers, &decoded)?.into_iter().map(|c| [c[0], c[1], c[2], 1.0]).collect(),
+                Some(a) => read_attr(&a, &buffers, &decoded)?,
                 None => vec![[1.0; 4]; pos.len()],
             };
             if col.len() != pos.len() { return Err(format!("mesh {} primitive {}: attribute counts differ", mesh.index(), pr.index())); }
             let m = pr.material();
             let pbr = m.pbr_metallic_roughness();
-            // KHR_texture_transform on the base colour texture is baked into the UVs (offset + rotation + scale)
-            let xf = pbr.base_color_texture().and_then(|t| t.texture_transform()).map(|t| (t.offset(), t.rotation(), t.scale()));
+            // KHR_texture_transform: bake base colour (or shared PBR) transform into UVs; if PBR maps have a distinct transform, pass offset/scale in Material::pbr_uv
+            let parse_xf = |v: Option<&gltf::json::Value>| -> Option<([f32; 2], f32, [f32; 2])> {
+                let obj = v?;
+                let arr2 = |k, def: [f32; 2]| obj.get(k).and_then(|a| a.as_array()).filter(|a| a.len() >= 2)
+                    .map(|a| [a[0].as_f64().unwrap_or(def[0] as f64) as f32, a[1].as_f64().unwrap_or(def[1] as f64) as f32])
+                    .unwrap_or(def);
+                let rot = obj.get("rotation").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                Some((arr2("offset", [0.0, 0.0]), rot, arr2("scale", [1.0, 1.0])))
+            };
+            let base_xf = pbr.base_color_texture().and_then(|t| t.texture_transform()).map(|t| (t.offset(), t.rotation(), t.scale()));
+            let pbr_xf = m.normal_texture().and_then(|t| parse_xf(t.extension_value("KHR_texture_transform")))
+                .or_else(|| pbr.metallic_roughness_texture().and_then(|t| t.texture_transform()).map(|t| (t.offset(), t.rotation(), t.scale())))
+                .or_else(|| m.occlusion_texture().and_then(|t| parse_xf(t.extension_value("KHR_texture_transform"))))
+                .or_else(|| m.emissive_texture().and_then(|t| t.texture_transform()).map(|t| (t.offset(), t.rotation(), t.scale())));
+            let xf = base_xf.or(pbr_xf);
+            let pbr_uv = match (base_xf, pbr_xf) {
+                (Some(b), Some(p)) if b != p => {
+                    let sx = if b.2[0].abs() > 1e-6 { p.2[0] / b.2[0] } else { p.2[0] };
+                    let sy = if b.2[1].abs() > 1e-6 { p.2[1] / b.2[1] } else { p.2[1] };
+                    [p.0[0] - b.0[0] * sx, p.0[1] - b.0[1] * sy, sx, sy]
+                }
+                _ => [0.0; 4],
+            };
             let uv_at = |i: usize| -> [f32; 2] {
                 let [u, v] = uv[i];
                 match xf {
@@ -431,19 +503,29 @@ fn build_doc(bytes: &[u8], dir: Option<&Path>, opt: Options) -> Result<Doc, Stri
                 }
             };
             let joints0: Option<Vec<[f32; 4]>> = match pr.get(&gltf::Semantic::Joints(0)) {
-                Some(a) => Some(read_attr::<4>(&a, &buffers)?),
+                Some(a) => Some(read_attr::<4>(&a, &buffers, &decoded)?),
                 None => None,
             };
             let weights0: Option<Vec<[f32; 4]>> = match pr.get(&gltf::Semantic::Weights(0)) {
-                Some(a) => Some(read_attr::<4>(&a, &buffers)?),
+                Some(a) => Some(read_attr::<4>(&a, &buffers, &decoded)?),
                 None => None,
             };
+            let tangents: Option<Vec<[f32; 4]>> = if joints0.is_none() {
+                match pr.get(&gltf::Semantic::Tangents) {
+                    Some(a) => Some(read_attr::<4>(&a, &buffers, &decoded)?),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let has_tangent = tangents.is_some();
             let verts = (0..pos.len()).map(|i| {
-                let ext = match (&joints0, &weights0) {
-                    (Some(js), Some(ws)) => crate::skin::pack_skin_ext(
+                let ext = match (&joints0, &weights0, &tangents) {
+                    (Some(js), Some(ws), _) => crate::skin::pack_skin_ext(
                         [js[i][0] as u16, js[i][1] as u16, js[i][2] as u16, js[i][3] as u16],
                         ws[i],
                     ),
+                    (_, _, Some(ts)) => ts[i],
                     _ => [0.0; 4],
                 };
                 Vertex { pos: pos[i], nrm: nrm[i], uv: uv_at(i), col: col[i], ext }
@@ -495,7 +577,7 @@ fn build_doc(bytes: &[u8], dir: Option<&Path>, opt: Options) -> Result<Doc, Stri
             let roughness = if mr_map.is_some() || rf < 0.999 || metal > 0.001 { rf.clamp(0.04, 1.0) } else { 0.0 };
             let mat = Material { base: pbr.base_color_factor(), emissive: [e[0] * es, e[1] * es, e[2] * es], metal, roughness,
                 blend, cut, double: m.double_sided(), unlit: m.unlit(), image: tex,
-                normal_map, normal_scale, mr_map, ao_map, ao_strength, emissive_map, ..Default::default() };
+                normal_map, normal_scale, mr_map, ao_map, ao_strength, emissive_map, pbr_uv, has_tangent, ..Default::default() };
             out.prims.push(Prim { verts, idx, mat });
             out.materials.push(m.name().map(str::to_string));
         }

@@ -33,6 +33,10 @@ pub struct Material { pub base: [f32; 4], pub emissive: [f32; 3], pub metal: f32
     pub ao_map: Option<usize>, pub ao_strength: f32,
     /// Mode 0 emissive texture (sRGB Rgba8UnormSrgb, multiplied by `emissive`)
     pub emissive_map: Option<usize>,
+    /// Optional UV offset & scale `[off_u, off_v, scale_u, scale_v]` for Mode 0 PBR maps (`normal_map`, `mr_map`, `ao_map`, `emissive_map`). All-zero defaults to `[0, 0, 1, 1]`
+    pub pbr_uv: [f32; 4],
+    /// When true (Mode 0, unskinned), `Vertex::ext` holds a MikkTSpace vertex tangent `(tx, ty, tz, handedness)` instead of using screen-space derivatives for normal mapping
+    pub has_tangent: bool,
     pub decal: bool,
     pub cut: f32, pub double: bool, pub unlit: bool, pub add: bool, pub ground: bool,
     /// Priority among coplanar overlaps (0 = base). Higher values win the depth test by being pulled forward in proportion to distance (render.rs LAYER_PULL)

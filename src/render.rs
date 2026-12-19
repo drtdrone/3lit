@@ -40,7 +40,7 @@ enum ExtRes { Buf(wgpu::Buffer), Tex(wgpu::TextureView) }
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct MatU { base: [f32; 4], emissive: [f32; 4], flags: [f32; 4], photo: [f32; 4], extra: [f32; 4], imp: [f32; 4], ext: [[f32; 4]; 22], dith: [f32; 4], pbr: [f32; 4], skin: [u32; 4] }
+struct MatU { base: [f32; 4], emissive: [f32; 4], flags: [f32; 4], photo: [f32; 4], extra: [f32; 4], imp: [f32; 4], ext: [[f32; 4]; 22], dith: [f32; 4], pbr: [f32; 4], pbr_uv: [f32; 4], skin: [u32; 4] }
 /// Byte offset of MatU::skin (rewritten when attaching a skeletal skin)
 const SKIN_OFF: u64 = std::mem::offset_of!(MatU, skin) as u64;
 /// Maximum joint matrices stored in the GPU skinning palette buffer (4096 × 64 B = 256 KB)
@@ -965,7 +965,8 @@ impl Renderer {
                 ((m.normal_map.is_some() as u32)
                     | ((m.mr_map.is_some() as u32) << 1)
                     | ((m.ao_map.is_some() as u32) << 2)
-                    | ((m.emissive_map.is_some() as u32) << 3)) as f32
+                    | ((m.emissive_map.is_some() as u32) << 3)
+                    | ((m.has_tangent as u32) << 4)) as f32
             } else {
                 0.0
             };
@@ -975,7 +976,8 @@ impl Renderer {
                 if m.ao_strength > 0.0 { m.ao_strength } else { 1.0 },
                 pbr_flags,
             ];
-            let mu = MatU { base: m.base, emissive: [m.emissive[0], m.emissive[1], m.emissive[2], m.metal], flags: [mode, size, gain, m.cut], photo: [turn, vary, m.unlit as u8 as f32, m.ground as u8 as f32], extra: [layer_pull(m.layer), m.mode as f32, m.swap[0], m.swap[1]], imp: if m.mode == 0 { [m.imp[0], m.imp[1], (m.no_receive as u8 | (m.billboard as u8) << 1) as f32, m.imp[3]] } else { m.imp }, ext: m.ext, dith: [0.0, 1.0, 0.0, 0.0], pbr, skin: [0; 4] };
+            let pbr_uv = if m.pbr_uv[2] == 0.0 && m.pbr_uv[3] == 0.0 { [m.pbr_uv[0], m.pbr_uv[1], 1.0, 1.0] } else { m.pbr_uv };
+            let mu = MatU { base: m.base, emissive: [m.emissive[0], m.emissive[1], m.emissive[2], m.metal], flags: [mode, size, gain, m.cut], photo: [turn, vary, m.unlit as u8 as f32, m.ground as u8 as f32], extra: [layer_pull(m.layer), m.mode as f32, m.swap[0], m.swap[1]], imp: if m.mode == 0 { [m.imp[0], m.imp[1], (m.no_receive as u8 | (m.billboard as u8) << 1) as f32, m.imp[3]] } else { m.imp }, ext: m.ext, dith: [0.0, 1.0, 0.0, 0.0], pbr, pbr_uv, skin: [0; 4] };
             let mb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&mu), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST });
             let mat = {
                 let tvw = m.image.or(m.photo.as_ref().map(|p| p.image)).and_then(|i| img_views.get(i)).map(|v| &v.srgb).unwrap_or(&self.white);

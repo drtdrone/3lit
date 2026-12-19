@@ -106,7 +106,7 @@ fn pbr_textures_load_and_renumber() {
         "buffers": [{{"byteLength": 60, "uri": "{bin}"}}],
         "bufferViews": [{{"buffer": 0, "byteOffset": 0, "byteLength": 36}}, {{"buffer": 0, "byteOffset": 36, "byteLength": 24}}],
         "accessors": [
-            {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}},
+            {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]}},
             {{"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"}}
         ]
     }}"#);
@@ -134,4 +134,79 @@ fn pbr_textures_load_and_renumber() {
     assert_eq!(mat2.mr_map, Some(4));
     assert_eq!(mat2.ao_map, Some(4));
     assert_eq!(mat2.emissive_map, Some(5));
+}
+
+#[test]
+fn meshopt_compression_and_tangent_and_pbr_uv_transform() {
+    // Encode 3 vertex positions (3 * 12 = 36 bytes) and 3 u32 indices using meshopt
+    let verts_in: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let idx_in: [u32; 3] = [0, 1, 2];
+    let v_enc = meshopt::encode_vertex_buffer(&verts_in).expect("encode verts");
+    let i_enc = meshopt::encode_index_buffer(&idx_in, 3).expect("encode idx");
+    // Uncompressed tangents (3 * 16 = 48 bytes) + uvs (3 * 8 = 24 bytes)
+    let tan_in: [[f32; 4]; 3] = [[1.0, 0.0, 0.0, 1.0]; 3];
+    let uv_in: [[f32; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+    let mut bin = Vec::new();
+    let v_off = bin.len(); bin.extend_from_slice(&v_enc);
+    let i_off = bin.len(); bin.extend_from_slice(&i_enc);
+    while bin.len() % 4 != 0 { bin.push(0); }
+    let t_off = bin.len(); for t in &tan_in { for f in t { bin.extend_from_slice(&f.to_le_bytes()); } }
+    let u_off = bin.len(); for u in &uv_in { for f in u { bin.extend_from_slice(&f.to_le_bytes()); } }
+
+    fn b64(data: &[u8]) -> String {
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut s = String::new();
+        for c in data.chunks(3) {
+            let n = ((c[0] as u32) << 16) | ((*c.get(1).unwrap_or(&0) as u32) << 8) | (*c.get(2).unwrap_or(&0) as u32);
+            s.push(T[((n >> 18) & 63) as usize] as char);
+            s.push(T[((n >> 12) & 63) as usize] as char);
+            s.push(if c.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+            s.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+        }
+        s
+    }
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    let bin_uri = format!("data:application/octet-stream;base64,{}", b64(&bin));
+    let json = format!(r#"{{
+        "asset": {{"version": "2.0"}},
+        "extensionsUsed": ["EXT_meshopt_compression", "KHR_texture_transform"],
+        "extensionsRequired": ["EXT_meshopt_compression"],
+        "scene": 0,
+        "scenes": [{{"nodes": [0]}}],
+        "nodes": [{{"mesh": 0}}],
+        "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0, "TANGENT": 2, "TEXCOORD_0": 3}}, "indices": 1, "material": 0}}]}}],
+        "materials": [{{
+            "name": "mopt",
+            "pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}}},
+            "normalTexture": {{"index": 0, "extensions": {{"KHR_texture_transform": {{"offset": [0.5, 0.25], "scale": [4.0, 2.0]}}}}}}
+        }}],
+        "textures": [{{"source": 0}}],
+        "images": [{{"uri": "{png}"}}],
+        "buffers": [
+            {{"byteLength": {}, "uri": "{bin_uri}"}},
+            {{"byteLength": 48, "extensions": {{"EXT_meshopt_compression": {{"fallback": true}}}}}}
+        ],
+        "bufferViews": [
+            {{"buffer": 1, "byteOffset": 0, "byteLength": 36, "byteStride": 12, "extensions": {{"EXT_meshopt_compression": {{"buffer": 0, "byteOffset": {v_off}, "byteLength": {}, "byteStride": 12, "count": 3, "mode": "ATTRIBUTES"}}}}}},
+            {{"buffer": 1, "byteOffset": 36, "byteLength": 12, "extensions": {{"EXT_meshopt_compression": {{"buffer": 0, "byteOffset": {i_off}, "byteLength": {}, "byteStride": 4, "count": 3, "mode": "TRIANGLES"}}}}}},
+            {{"buffer": 0, "byteOffset": {t_off}, "byteLength": 48}},
+            {{"buffer": 0, "byteOffset": {u_off}, "byteLength": 24}}
+        ],
+        "accessors": [
+            {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]}},
+            {{"bufferView": 1, "componentType": 5125, "count": 3, "type": "SCALAR"}},
+            {{"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC4"}},
+            {{"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC2"}}
+        ]
+    }}"#, bin.len(), v_enc.len(), i_enc.len());
+    let m = trilit::gltf::from_slice(json.as_bytes(), None, "mopt_test", trilit::gltf::Options::default()).expect("decode meshopt gltf");
+    assert!(m.warnings.is_empty(), "unexpected warnings: {:?}", m.warnings);
+    let pr = &m.parts[0].prims[0];
+    assert_eq!(pr.idx, vec![0, 1, 2]);
+    assert_eq!(pr.verts[1].pos, [1.0, 0.0, 0.0]);
+    assert_eq!(pr.verts[2].pos, [0.0, 1.0, 0.0]);
+    assert!(pr.mat.has_tangent, "vertex TANGENT should set has_tangent=true");
+    assert_eq!(pr.verts[0].ext, [1.0, 0.0, 0.0, 1.0]);
+    // KHR_texture_transform on normalTexture was baked into UV since baseColor had no transform
+    assert!((pr.verts[1].uv[0] - 4.5).abs() < 1e-5 && (pr.verts[2].uv[1] - 2.25).abs() < 1e-5, "got {:?}", pr.verts[1].uv);
 }

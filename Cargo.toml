@@ -18,7 +18,7 @@ bytemuck = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 half = "2"
 meshopt = "0.7.0"
-gltf = { version = "1.4", default-features = false, features = ["utils", "names", "KHR_lights_punctual", "KHR_materials_unlit", "KHR_materials_emissive_strength", "KHR_texture_transform"], optional = true }
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "extensions", "KHR_lights_punctual", "KHR_materials_unlit", "KHR_materials_emissive_strength", "KHR_texture_transform"], optional = true }
 
 [features]
 default = ["gltf"]
