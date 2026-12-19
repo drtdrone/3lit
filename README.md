@@ -14,14 +14,18 @@ and for dense indoor scenes, at high frame rates.
 ## Features
 
 - Sun with two shadow cascades (near and far), hemisphere sky light, exponential and linear fog
+- Dynamic point and spot lights (up to 128 per frame, up to 4 shadowed spots) culled per 16×9×24 frustum cluster (Clustered Forward+ compute pass)
+- Mode 0 PBR materials: base colour, tangent-space normal maps (screen-space tangent frame), metallic-roughness maps with Cook-Torrance GGX specular, ambient occlusion maps, and emissive maps
+- Skeletal animation and GPU linear-blend skinning (`skin::Skin`, `skin::Clip`, `update_joints`), loaded directly from glTF skins and animations
 - Instancing with per-instance colours; automatic level-of-detail meshes (meshoptimizer)
 - Static batching of small parts (`merge::merge_static`) and per-part culling (frustum, shadow, pixel size)
 - Streaming: groups of parts upload over several frames within a time budget, nearest first
 - Tree rendering: leaves, bark, and octahedral impostors baked on the GPU
-- Water (lake and river shading with flow, foam and sun glints), near-camera grass, volumetric clouds
-- GPU particles: a compute pass moves them (gravity, linear and quadratic drag toward the wind, jet breakup after a distance flown, up to 8 collision planes or rectangles, splashes spawned on the GPU into up to 3 other systems: a crown along the surface, bouncing drops, mist), camera-facing or velocity-stretched quads draw only the live ones; soft edges against surfaces, clear water drops that refract the scene behind them, reflect the sky and catch sun glints and rainbow colours
+- Water (lake and river shading with flow, foam, sun glints, and dynamic light specular reflections), near-camera grass, volumetric clouds
+- GPU particles: a compute pass moves them (gravity, linear and quadratic drag toward the wind, jet breakup after a distance flown, up to 8 collision planes or rectangles, optional scene depth-buffer collision, splashes spawned on the GPU into up to 3 other systems), optional GPU bitonic back-to-front depth sorting, camera-facing or velocity-stretched quads draw only the live ones; soft edges against surfaces, clear water drops that refract the scene behind them, reflect the sky and catch sun glints and rainbow colours
 - Shader extensions: append your own WGSL material, ground and surface hooks
-- Optional copy of the opaque scene for refraction and heat-haze materials
+- Optional copy of the opaque scene for refraction and heat-haze materials (works both with and without MSAA)
+- Optional HDR post-processing pipeline (`options::Post`): quarter-res bloom, tone mapping (Reinhard, ACES, AgX), and FXAA
 - 2D overlay layer for any UI library (positions, colours and textures per frame)
 - Headless rendering to PNG, GPU pass timings, automatic resolution scaling
 
@@ -85,6 +89,7 @@ All scenes are built in code; no asset files are needed.
 | `lights` | Coloured point lights and a sweeping flashlight with shadows at dusk (`set_lights`) |
 | `particles` | A clear water jet against a glass wall: refraction, wall splash into drops, floor splash into mist (`--sun behind` for the rainbow side) |
 | `gltf_view` | Opens a `.glb` / `.gltf` file (or the bundled demo) and orbits it, with its lights (`trilit::gltf`) |
+| `pbr_post_skin` | All-in-one showcase: 48 clustered dynamic lights over water, PBR normal/MR/AO/emissive maps, 3-bone GPU skinning, sorted/colliding particles, HDR bloom + ACES + FXAA |
 | `overlay_ui` | 2D overlay with a live frame-time graph |
 
 Every example also takes `--bench <seconds>`: it runs in a window without display sync and prints
@@ -96,9 +101,10 @@ the frame time and the GPU time of each pass.
 
 | Module | Contents |
 |---|---|
-| `render::Renderer` | `new_window`, `start_window` (build on a worker thread), `new_headless`; `set_scene`, `clear_scene`, `frame`, `resize`, `set_scale`; part handles (`part`, `update_instances`, `update_instance_colors`, `update_instance_alpha` (fades blended, alpha-cut and alpha-to-coverage materials; below 0.5 no shadow), `add_part`, `remove_part`); streaming groups (`add_group`, `add_group_urgent`, `remove_group`, `group_state`, `set_group_dither` (screen-door cross-fade between two groups with complementary ranges, view and shadow passes, dithered pipeline variant only while fading), `set_upload_budget`); `set_lighting`, `set_lights`, `set_clouds`, `set_grass`, `set_scene_copy`; particles (`add_particles`, `emit_particles`, `advance_particles`, `set_particle_look`, `set_particle_forces`, `set_particle_planes`, `set_particle_splash`, `remove_particles`); `draw_stats`, `gpu_pass` |
-| `scene` | `Scene`, `Part`, `Prim`, `Vertex`, `Material` (`no_cast`, `no_receive`, `display` (display-space blending for thin overlays, like WebGL), `billboard` (`Billboard::Face` / `Axis` camera-facing quads) and the rest), `Image`, `Env` (sun, sky, fog, shadows), `Light` and `Spot` (dynamic point and spot lights), `CloudNoise`, `GrassField`, `ImpBake` |
-| `options` | `Options` (vsync, latency, quality, resolution scale, backends), `Tune` (feature switches; defaults are the normal behaviour), `Diag` (diagnostics, all off by default) |
+| `render::Renderer` | `new_window`, `start_window` (build on a worker thread), `new_headless`; `set_scene`, `clear_scene`, `frame`, `resize`, `set_scale`; part handles (`part`, `update_instances`, `update_instance_colors`, `update_instance_alpha` (fades blended, alpha-cut and alpha-to-coverage materials; below 0.5 no shadow), `add_part`, `remove_part`); skinning (`set_part_skin`, `update_joints`, `update_joints_at`); streaming groups (`add_group`, `add_group_urgent`, `remove_group`, `group_state`, `set_group_dither` (screen-door cross-fade between two groups with complementary ranges, view and shadow passes, dithered pipeline variant only while fading), `set_upload_budget`); `set_lighting`, `set_lights`, `set_clouds`, `set_grass`, `set_scene_copy`, `set_post`; particles (`add_particles`, `emit_particles`, `advance_particles`, `set_particle_look`, `set_particle_forces`, `set_particle_planes`, `set_particle_splash`, `set_particle_sort`, `set_particle_depth_collision`, `remove_particles`); `draw_stats`, `gpu_pass` |
+| `scene` | `Scene` (`skins` for skeletal rigs), `Part`, `Prim`, `Vertex`, `Material` (`roughness`, `normal_map`/`normal_scale`, `mr_map`, `ao_map`/`ao_strength`, `emissive_map`, `no_cast`, `no_receive`, `display`, `billboard` and the rest), `Image`, `Env` (sun, sky, fog, shadows), `Light` and `Spot` (dynamic point and spot lights), `CloudNoise`, `GrassField`, `ImpBake` |
+| `skin` | `Skin`, `JointNode`, `Clip`, `Channel`, `ChannelPath`, `Interp`, `pack_skin_ext` (skeletal hierarchy evaluation & GPU skinning helpers) |
+| `options` | `Options` (vsync, latency, quality, resolution scale, backends), `Tune` (feature switches: `light_clusters`, `pbr`, `skinning`, `particle_sort`, `particle_depth_collision`, `post`, etc.), `Post`, `ToneMap` (`None`, `Reinhard`, `Aces`, `Agx`), `Diag` (diagnostics, all off by default) |
 | `particles` | `Spawn`, `Look` (size, colour, stretch, lit, additive, soft, refract), `Forces` (acceleration, wind, linear drag, quadratic drag, floor, optional `Breakup`), `Breakup` (distance flown, drag share before it, sideways kick), `Plane` (point, normal, bounce, friction, optional rectangle, splash), `Splash` (target system, mean count, speed share, spread, reflected or along the surface, speed off the surface, start radius, life, size; `Splash::new`), `MAX_PLANES`, `MAX_SPLASH`, `ParticlesId` |
 | `overlay` | `Frame`, `Vertex`, `Draw`, `TexId`, `TexWrite` |
 | `ext` | `ShaderExt`, `ExtBinding`, `ExtData`: shader extensions (contract in `src/ext.rs`) |
@@ -109,9 +115,13 @@ the frame time and the GPU time of each pass.
 | `gltf` | glTF 2.0 loading (feature `gltf`, on by default): `load`, `from_slice`, `Model::add_to`; lower level `read`, `Doc` |
 
 Mode 0 is the general material that any ordinary model uses: base colour or
-texture, metalness, emission, alpha cut or blend, double-sided, unlit. Modes 1
-to 5 are built-in special cases you only use on purpose (tree leaves, tree
-bark, height-map terrain, impostor, water). Extensions use mode 6 and above.
+texture, roughness and metalness (with optional metallic-roughness, normal,
+ambient occlusion and emissive textures and Cook-Torrance GGX specular),
+emission, alpha cut or blend, double-sided, unlit. When all PBR map slots are
+`None` and `roughness == 0.0`, Mode 0 runs the lightweight Lambert-only path
+for full backward compatibility. Modes 1 to 5 are built-in special cases you
+only use on purpose (tree leaves, tree bark, height-map terrain, impostor,
+water). Extensions use mode 6 and above.
 
 ## Loading glTF
 
@@ -128,13 +138,16 @@ renderer.set_lights(&lights);
 Each mesh becomes one part and every node using it one instance, already turned
 from Y-up to Z-up. Loaders with their own rules (named nodes, material names, other
 axes) use `gltf::read`, which returns the meshes, the node tree and the material names
-(`Doc`, `Doc::baked`, `Doc::take_images`). Read: base colour factor and texture, vertex colours, metalness,
-emission, alpha blend and cut, double-sided, unlit, point and spot lights
-(`KHR_lights_punctual`), quantized attributes (`KHR_mesh_quantization`) and
-texture transforms on the base colour texture. Not read yet: normal, occlusion,
-metal-roughness and emissive textures, roughness, skins, morph targets, animation,
-Draco and meshopt compression. Turn the feature off (`default-features = false`) to
-fill `Scene` from your own loader; `axes` covers the axis change.
+(`Doc`, `Doc::baked`, `Doc::take_images`). Read: base colour factor and texture,
+normal maps (`normalTexture`), metallic-roughness maps (`metallicRoughnessTexture`),
+ambient occlusion maps (`occlusionTexture`), emissive maps (`emissiveTexture`),
+vertex colours, metalness, roughness, emission, alpha blend and cut, double-sided,
+unlit, point and spot lights (`KHR_lights_punctual`), skins (`JOINTS_0`, `WEIGHTS_0`,
+inverse bind matrices), keyframe animations (`Translation`, `Rotation`, `Scale`),
+quantized attributes (`KHR_mesh_quantization`) and texture transforms on the base
+colour texture. Not read yet: morph targets, Draco and meshopt compression. Turn
+the feature off (`default-features = false`) to fill `Scene` from your own loader;
+`axes` covers the axis change.
 
 ## Particles
 
@@ -166,7 +179,28 @@ renderer.set_particle_splash(jet, &[Splash { count: 2.4, speed: [0.15, 0.3], spr
 drops: they bend the scene behind them, reflect the sky at grazing angles and catch the sun
 (front reflection, light through the drop, and one internal reflection split into three colours, which
 gives the rainbow near 42° when the sun is behind the camera). Both read the scene copy, so call
-`set_scene_copy(true)` once.
+`set_scene_copy(true)` once. For dense alpha-blended smoke or mist, call `set_particle_sort(id, true)`
+for GPU bitonic back-to-front sorting, and `set_particle_depth_collision(id, restitution)` (`> 0` bounce,
+`< 0` kill, requires `set_scene_copy(true)`) to collide particles against arbitrary opaque scene geometry.
+
+## Post-processing
+
+Post-processing is off by default so linear values pass straight to the sRGB surface as before.
+Enabling any stage in `Options::tune.post` routes the scene through an HDR `Rgba16Float` target and runs
+Bloom → Tone Mapping → FXAA in the Blit pass (also adjustable at runtime with `Renderer::set_post`):
+
+```rust
+use trilit::render::{Options, Post, ToneMap};
+
+let mut opt = Options::default();
+opt.tune.post = Post {
+    tone_map: ToneMap::Aces, // None, Reinhard, Aces, Agx
+    exposure: 1.0,
+    bloom: 0.2,
+    bloom_threshold: 1.0,
+    fxaa: true,
+};
+```
 
 ## Design rules
 
@@ -178,20 +212,20 @@ These keep tile-based GPUs (Apple) fast and cost nothing on desktop GPUs:
 - MSAA is off by default on Metal, where the multisample targets cost a lot
   of tile memory and bandwidth. Turn it on with
   `Options { tune: Tune { msaa: Some(true), ..Default::default() }, .. }`.
-  The scene copy (refraction, heat haze) currently needs MSAA off.
+  The scene copy (refraction, heat haze, soft particles) works with MSAA enabled
+  as well (resolving multisampled depth automatically).
 
 ## Status
 
-3lit is young and its API will change. Known gaps:
+3lit is young and its API will change. Remaining known gaps:
 
-- Dynamic point and spot lights (up to 128 drawn per frame): up to 4 spot lights cast shadows
-  (`Light::shadow`), point lights do not, water ignores them, there is no indirect light from them,
-  and every pixel loops over all of them (no clustered culling yet), so keep the count small.
+- Dynamic point and spot lights (up to 128 drawn per frame, clustered per 16×9×24 frustum grid):
+  up to 4 spot lights cast shadows (`Light::shadow`); omnidirectional point-light shadows and
+  indirect bounce from dynamic lights are not implemented yet.
 - Indoor scenes still take their main light from pre-baked lighting (`Scene::bake`).
 - Water has no large ocean waves or shore foam yet.
-- The glTF loader reads the general material only (no normal maps, no roughness) and no animation.
-- Particles are not sorted, collide with planes only (not with meshes), and large overlapping
-  mist is limited by blending at full resolution.
+- The glTF loader does not read morph targets or Draco/meshopt compression yet.
+- Large screen-filling mist particles still blend at full resolution (half-resolution particle pass is not added yet).
 
 ## Screenshots
 

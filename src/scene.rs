@@ -68,8 +68,8 @@ pub struct Part { pub name: String, pub prims: Vec<Prim>, pub instances: Vec<Mat
 /// Dynamic point or spot light, set every frame with `Renderer::set_lights`.
 /// `color` is linear and `intensity` uses the same scale as `Env::sun`: at 1 m a light of intensity 1 lights a facing
 /// surface as much as a sun of strength 1. Light falls off with the square of distance and fades to zero at `range` \[m\].
-/// Lights add to the sun and sky outdoors and to baked light indoors. Spot lights can cast shadows (`shadow`). Every lit pixel loops over all drawn lights:
-/// use them for moving or switchable lights; keep fixed ceiling lights baked
+/// Lights add to the sun and sky outdoors and to baked light indoors. Spot lights can cast shadows (`shadow`).
+/// Active lights are culled per 16×9×24 view-frustum cluster on the GPU (`Tune::light_clusters`)
 #[derive(Clone, Copy, Debug)]
 pub struct Light { pub pos: [f32; 3], pub color: [f32; 3], pub intensity: f32, pub range: f32, pub spot: Option<Spot>,
     /// Spot lights only: cast shadows (up to 4 shadowed spots per frame, the ones giving the most light at the camera; cones wider than about 150° are clipped to that)

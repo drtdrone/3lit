@@ -13,14 +13,17 @@
 //!   Mesh vertices stay as stored; the rotation is part of each instance matrix.
 //! - Each mesh becomes one `Part`, and every node that uses the mesh becomes one instance of it (shared meshes are drawn instanced).
 //!   Part names are `<file stem>/<mesh name or index>`.
-//! - Materials: base colour factor and texture, vertex colour `COLOR_0`, metallic factor, emissive factor
-//!   (with `KHR_materials_emissive_strength`), alpha mode (`BLEND` = blended, `MASK` = cut at `alphaCutoff`), double sided,
-//!   `KHR_materials_unlit`. Roughness, normal, occlusion, metal-roughness and emissive textures are not used
-//!   (the renderer's general material has no slot for them yet); samplers are ignored; `KHR_texture_transform` on the base colour texture is applied.
+//! - Materials: base colour factor and texture, tangent-space normal maps (`normalTexture`), metallic-roughness maps
+//!   (`metallicRoughnessTexture`), ambient occlusion maps (`occlusionTexture`), emissive maps (`emissiveTexture`),
+//!   vertex colour `COLOR_0`, metallic/roughness factors, emissive factor (with `KHR_materials_emissive_strength`),
+//!   alpha mode (`BLEND` = blended, `MASK` = cut at `alphaCutoff`), double sided, `KHR_materials_unlit`.
+//!   Samplers are ignored; `KHR_texture_transform` on the base colour texture is applied.
 //! - Lights (`KHR_lights_punctual`): point and spot lights become `scene::Light`s. glTF intensity is in candela;
 //!   `Options::light_scale` turns it into the renderer's sun scale (default 1/1000, so a 1000 cd lamp lights like a sun of 1 at 1 m).
 //!   Lights without a range get one where their light falls below 1/1000 of the sun scale. Directional lights are skipped.
-//! - Not loaded: skins, morph targets, animations, cameras, non-triangle primitives, `EXT_mesh_gpu_instancing`,
+//! - Skins & animations: `JOINTS_0` / `WEIGHTS_0`, skins (`inverseBindMatrices`, joint hierarchy), and keyframe animation
+//!   clips (`Translation`, `Rotation`, `Scale`) are loaded into `Model::skins` and `Model::clips`.
+//! - Not loaded: morph targets, cameras, non-triangle primitives, `EXT_mesh_gpu_instancing`,
 //!   compressed meshes (Draco, meshopt). Each skipped feature adds a line to `Model::warnings`.
 //! - Vertex attributes may be quantized (`KHR_mesh_quantization`, as written by gltfpack); sparse accessors are not supported.
 //! - Buffers and images may be in the GLB, in files next to a `.gltf`, or in base64 `data:` URIs. Images: PNG, JPEG, WebP.
