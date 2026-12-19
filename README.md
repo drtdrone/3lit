@@ -97,6 +97,8 @@ the frame time and the GPU time of each pass.
 
 ![examples](docs/examples.jpg)
 
+![pbr_post_skin showcase](docs/pbr_post_skin.jpg)
+
 ## API overview
 
 | Module | Contents |
