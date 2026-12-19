@@ -1,17 +1,18 @@
 //! Showcase & 3-segment reproducible benchmark:
 //! "Dusk Lakeside Hangar & Pier"
 //!
-//! Combines every major 3lit feature in a magic-hour scene with fixed-seed PRNG
-//! and fixed timestep (`dt = 1.0 / 60.0`):
-//! - Segment A (0–6 s, frames 0..360): high-altitude overview (shadows, 2,400 trees, clusters)
-//! - Segment B (6–13 s, frames 360..780): low FPV skim over the lake through pier lamps & spotlights
-//! - Segment C (13–18 s, frames 780..1080): hangar close-up through fountain spray, exhaust smoke & skinned windsocks
+//! Combines every major 3lit rendering subsystem in a magic-hour lakeside aviation scene
+//! built from CC0 1k PBR textures & glTF assets (`assets/dusk_hangar/ASSETS.md`) with
+//! fixed-seed PRNG and fixed timestep (`dt = 1.0 / 60.0`):
+//! - Segment A (0–6 s, frames 0..360): high-altitude overview (3-cascade shadows, 2,400 3-species conifers, clustered lights)
+//! - Segment B (6–13 s, frames 360..780): low FPV skim over depth-tinted water past moored floatplane, pier streetlamps & spotlights
+//! - Segment C (13–18 s, frames 780..1080): hangar close-up framing DHC-2 bush floatplane, steel trusses, water jet, chimney smoke & skinned windsocks
 //!
 //! Examples:
 //!   cargo run --release --example dusk_hangar
 //!   cargo run --release --example dusk_hangar -- --bench-segments --size 1280x720
 //!   cargo run --release --example dusk_hangar -- --bench-segments --save-segments /tmp/dusk
-//!   cargo run --release --example dusk_hangar -- --shot out.png --frame 560
+//!   cargo run --release --example dusk_hangar -- --shot out.png --frame 580
 //!
 //! Feature toggles for A/B comparison:
 //!   --no-clusters   --no-ibl   --no-post   --no-bloom   --no-fxaa   --no-skin   --no-sort   --msaa
@@ -19,10 +20,11 @@
 mod common;
 use common::*;
 use glam::{Mat4, Quat, Vec3};
+use trilit::axes::Y_UP_TO_ENU;
 use trilit::overlay::{Draw, Frame, TexId, TexWrite, Vertex as OvVertex};
 use trilit::particles::{Forces, Look, ParticlesId, Spawn};
 use trilit::render::{Options, Post, Renderer, ToneMap, View, NPASS, PASSES};
-use trilit::scene::{Env, Image, Light, Material, Part, Scene, Spot, Vertex};
+use trilit::scene::{CloudNoise, Env, GrassField, GrassMask, Image, Light, Material, Part, Prim, Scene, Spot, Vertex};
 use trilit::skin::{pack_skin_ext, Channel, ChannelPath, Clip, Interp, JointNode, Skin};
 use trilit::world::PartId;
 
@@ -31,6 +33,12 @@ const SEG_A_END: u32 = 360;
 const SEG_B_END: u32 = 780;
 const TOTAL_FRAMES: u32 = 1080;
 const HUD_N: usize = 120;
+
+const N_PIER_LAMPS: usize = 20;
+const N_HANGAR_LAMPS: usize = 6;
+const N_BUOYS: usize = 72; // 36 port/starboard pairs strictly in open lake water
+const N_SPOTS: usize = 4;
+const N_MARKS: usize = N_PIER_LAMPS + N_HANGAR_LAMPS + N_BUOYS + N_SPOTS;
 
 #[derive(Clone)]
 struct Cfg {
@@ -62,7 +70,7 @@ fn parse_cfg() -> Cfg {
         bench_segments: false,
         size: (1280, 720),
         shot: None,
-        frame: 560,
+        frame: 580,
         save_prefix: None,
     };
     let mut it = std::env::args().skip(1);
@@ -94,139 +102,119 @@ fn parse_cfg() -> Cfg {
     c
 }
 
-/// Corrugated metal tangent-space normal map (64x64 linear).
-fn corrugated_normal_img() -> Image {
-    let n = 64u32;
-    let mut rgba = Vec::with_capacity((n * n * 4) as usize);
-    for y in 0..n {
-        for x in 0..n {
-            let rib = (x as f32 / n as f32) * std::f32::consts::TAU * 8.0;
-            let nx = (rib.cos() * 0.55).clamp(-1.0, 1.0);
-            let ny = (((y as f32 / n as f32) * std::f32::consts::TAU * 2.0).cos() * 0.08).clamp(-1.0, 1.0);
-            let nz = (1.0 - nx * nx - ny * ny).max(0.05).sqrt();
-            rgba.extend_from_slice(&[
-                ((nx * 0.5 + 0.5) * 255.0) as u8,
-                ((ny * 0.5 + 0.5) * 255.0) as u8,
-                ((nz * 0.5 + 0.5) * 255.0) as u8,
-                255,
-            ]);
-        }
-    }
-    Image { w: n, h: n, rgba }
-}
-
-/// Corrugated metal ORM (R = AO in valleys, G = roughness variation, B = brushed metal).
-fn metal_orm_img() -> Image {
-    let n = 64u32;
-    let mut rgba = Vec::with_capacity((n * n * 4) as usize);
-    for y in 0..n {
-        for x in 0..n {
-            let rib = ((x as f32 / n as f32) * std::f32::consts::TAU * 8.0).sin() * 0.5 + 0.5;
-            let seam = (y % 32 == 0) as u8;
-            let ao = if seam != 0 { 95 } else { (150.0 + rib * 105.0) as u8 };
-            let rough = (75.0 + (1.0 - rib) * 65.0 + (y % 7) as f32 * 4.0).min(240.0) as u8;
-            let metal = if seam != 0 { 160 } else { 235 };
-            rgba.extend_from_slice(&[ao, rough, metal, 255]);
-        }
-    }
-    Image { w: n, h: n, rgba }
-}
-
-/// Weathered wooden pier plank normal map.
-fn plank_normal_img() -> Image {
-    let n = 64u32;
-    let mut rgba = Vec::with_capacity((n * n * 4) as usize);
-    for y in 0..n {
-        for x in 0..n {
-            let seam = if y % 8 == 0 { 1.0_f32 } else { 0.0_f32 };
-            let grain = ((x as f32 * 0.35 + (y as f32 * 0.9).sin() * 1.5).sin() * 0.14).clamp(-1.0, 1.0);
-            let ny = if seam > 0.5 { -0.7 } else { grain * 0.4 };
-            let nx = grain * 0.25;
-            let nz = (1.0 - nx * nx - ny * ny).max(0.1).sqrt();
-            rgba.extend_from_slice(&[
-                ((nx * 0.5 + 0.5) * 255.0) as u8,
-                ((ny * 0.5 + 0.5) * 255.0) as u8,
-                ((nz * 0.5 + 0.5) * 255.0) as u8,
-                255,
-            ]);
-        }
-    }
-    Image { w: n, h: n, rgba }
-}
-
 fn asset_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/dusk_hangar")
 }
 
-/// Load a CC0 PBR texture from `assets/dusk_hangar/`, falling back to a procedural texture if missing.
-fn load_img_or(rel: &str, fallback: fn() -> Image) -> Image {
+fn solid_img(rgba: [u8; 4]) -> Image {
+    Image { w: 1, h: 1, rgba: rgba.to_vec() }
+}
+
+/// Load a CC0 PBR texture from `assets/dusk_hangar/`, falling back to a 1x1 color if missing.
+fn load_img_or(rel: &str, fallback_rgba: [u8; 4]) -> Image {
     let p = asset_dir().join(rel);
     if let Ok(im) = image::open(&p) {
         let rgba = im.to_rgba8();
         let (w, h) = rgba.dimensions();
         return Image { w, h, rgba: rgba.into_raw() };
     }
-    eprintln!("note: missing {}, using procedural fallback", p.display());
-    fallback()
+    eprintln!("note: missing {}, using solid fallback", p.display());
+    solid_img(fallback_rgba)
 }
 
-/// Load a CC0 glTF model from `assets/dusk_hangar/` and instance it across `instances`.
-fn add_gltf_instanced(sc: &mut Scene, rel: &str, instances: Vec<Mat4>) {
+/// Load a single-object CC0 glTF model and place it at `instances`, preserving its Y-up -> ENU transform.
+fn add_gltf_instanced(sc: &mut Scene, rel: &str, instances: Vec<Mat4>) -> std::ops::Range<usize> {
+    let start = sc.parts.len();
     let p = asset_dir().join(rel);
     match trilit::gltf::load(&p) {
         Ok(model) => {
             let range = model.add_to(sc, Mat4::IDENTITY);
-            for pi in range {
-                // Preserve glTF node/axis conversion matrix (Y-up -> ENU Z-up) stored by `add_to`.
+            for pi in range.clone() {
                 let base = sc.parts[pi].instances.first().copied().unwrap_or(Mat4::IDENTITY);
                 sc.parts[pi].instances = instances.iter().map(|m| *m * base).collect();
             }
+            range
         }
-        Err(e) => eprintln!("note: skipped glTF {} ({e})", p.display()),
+        Err(e) => {
+            eprintln!("note: skipped glTF {} ({e})", p.display());
+            start..start
+        }
     }
 }
 
-/// Subtle dark hangar trim emissive map (thin amber strip, leaves corrugated metal dark).
-fn hangar_emissive_img() -> Image {
-    let n = 64u32;
-    let mut rgba = Vec::with_capacity((n * n * 4) as usize);
-    for y in 0..n {
-        for _x in 0..n {
-            if y == 31 || y == 32 {
-                rgba.extend_from_slice(&[255, 175, 80, 255]);
-            } else {
-                rgba.extend_from_slice(&[0, 0, 0, 255]);
+/// Load individual meshes from a multi-variant CC0 glTF kit (`modular_wooden_pier`, `rock_moss_set_01`,
+/// `shrub_02`, `conifer_set`), baking `local_bake` (in glTF Y-up space -> ENU) into each chosen mesh.
+fn add_gltf_kit_meshes(
+    sc: &mut Scene,
+    rel: &str,
+    prefix: &str,
+    picks: &[(usize, Mat4, Vec<Mat4>, Option<Vec<[f32; 3]>>)],
+    foliage_mode1: bool,
+) {
+    let p = asset_dir().join(rel);
+    let Ok(mut doc) = trilit::gltf::read(&p, Default::default()) else {
+        eprintln!("note: skipped kit glTF {}", p.display());
+        return;
+    };
+    doc.take_images(&mut sc.images);
+    for (mesh_idx, gltf_local, instances, icol) in picks {
+        if *mesh_idx >= doc.meshes.len() || instances.is_empty() {
+            continue;
+        }
+        let mut prims = doc.baked(*mesh_idx, Y_UP_TO_ENU * *gltf_local);
+        if foliage_mode1 {
+            for pr in &mut prims {
+                if pr.mat.cut > 0.0 {
+                    // Use trilit's dedicated foliage shader (mip-alpha preservation, no plastic Fresnel glaze)
+                    pr.mat.mode = 1;
+                    pr.mat.roughness = 0.0;
+                    pr.mat.mr_map = None;
+                }
             }
         }
+        sc.parts.push(Part {
+            name: format!("{prefix}_{mesh_idx}"),
+            prims,
+            instances: instances.clone(),
+            icol: icol.clone(),
+            lods: vec![],
+            lod_auto: true,
+        });
     }
-    Image { w: n, h: n, rgba }
 }
 
-/// Smooth terrain height around the lakeside hangar bay (z < 0 is lake floor).
+/// Smooth terrain height around the lakeside hangar bay (`z < 0` is submerged lakebed).
 fn terrain_height(x: f32, y: f32) -> f32 {
-    // Flat hangar apron around x in [-26, 26], y in [10, 56]
+    // Level hangar apron & slipway transition around x in [-24, 24], y in [10, 52]
     let apron_x = (x.abs() - 22.0).max(0.0);
-    let apron_y = if y < 12.0 { 12.0 - y } else if y > 54.0 { y - 54.0 } else { 0.0 };
+    let apron_y = if y < 11.5 { 11.5 - y } else if y > 50.0 { y - 50.0 } else { 0.0 };
     let apron_d = apron_x.hypot(apron_y);
-    let shore_y = 6.0 + (x * 0.032).sin() * 6.5 + (x * 0.071).cos() * 2.5;
-    let hills = ((x * 0.018).sin() * (y * 0.016).cos() * 14.0
-        + (x * 0.041 + 1.3).cos() * (y * 0.037).sin() * 5.0).max(0.0);
-    // Keep front bay open to the lake (south, y < shore_y)
+
+    // Gentle natural cove shoreline curving around the bay
+    let cove = ((x / 65.0).powi(2)).min(1.6) * -7.5;
+    let shore_y = 8.5 + cove + (x * 0.035).sin() * 4.2 + (x * 0.082).cos() * 1.8;
+
+    let ridge = ((x * 0.015).sin() * (y * 0.014).cos() * 16.0
+        + (x * 0.037 + 1.1).cos() * (y * 0.031).sin() * 6.0
+        + (x * 0.075).sin() * (y * 0.068 + 0.7).cos() * 2.2)
+        .max(0.0);
+
     let raw = if y < shore_y {
-        let depth = (shore_y - y) * 0.22;
-        (-depth).max(-4.5)
+        let depth = (shore_y - y) * 0.24;
+        (-depth).max(-6.8)
     } else {
-        let rise = (y - shore_y) * 0.14;
-        let side_bank = ((x.abs() - 38.0).max(0.0) * 0.16).min(18.0);
-        0.4 + rise + hills * ((y - shore_y) / 60.0).clamp(0.0, 1.0) + side_bank * 0.5
+        let d = y - shore_y;
+        let rise = d * 0.165;
+        let flank = ((x.abs() - 34.0).max(0.0) * 0.18).min(22.0);
+        0.36 + rise + ridge * (d / 55.0).clamp(0.0, 1.0) + flank * (d / 28.0).clamp(0.0, 1.0) * 0.55
     };
-    let flat_w = (-apron_d * 0.12).exp();
-    raw * (1.0 - flat_w) + 0.4 * flat_w
+    let flat_w = (-apron_d * 0.16).exp();
+    raw * (1.0 - flat_w) + 0.38 * flat_w
 }
 
 fn terrain_mesh() -> (Vec<Vertex>, Vec<u32>) {
-    let n = 120usize;
-    let half = 240.0f32;
+    let n = 140usize;
+    let half = 250.0f32;
     let step = (half * 2.0) / n as f32;
     let mut v = Vec::with_capacity((n + 1) * (n + 1));
     let mut idx = Vec::with_capacity(n * n * 6);
@@ -235,18 +223,20 @@ fn terrain_mesh() -> (Vec<Vertex>, Vec<u32>) {
             let x = -half + ix as f32 * step;
             let y = -half + iy as f32 * step;
             let z = terrain_height(x, y);
-            let hx = terrain_height(x + 1.5, y) - terrain_height(x - 1.5, y);
-            let hy = terrain_height(x, y + 1.5) - terrain_height(x, y - 1.5);
-            let nrm = Vec3::new(-hx, -hy, 3.0).normalize();
-            let col = if z < 0.15 {
-                [0.18, 0.15, 0.11, 1.0] // damp shoreline sand/pebbles
-            } else if z < 1.2 && x.abs() < 34.0 && y > 6.0 && y < 60.0 {
-                [0.24, 0.25, 0.26, 1.0] // hangar tarmac/gravel
+            let hx = terrain_height(x + 1.4, y) - terrain_height(x - 1.4, y);
+            let hy = terrain_height(x, y + 1.4) - terrain_height(x, y - 1.4);
+            let nrm = Vec3::new(-hx, -hy, 2.8).normalize();
+            //Modulate CC0 forest_ground_04 texture with natural elevation & wet shoreline darkening
+            let col = if z < 0.05 {
+                [0.42, 0.40, 0.36, 1.0] // wet submerged pebbles/sand
+            } else if z < 0.48 {
+                let f = ((z - 0.05) / 0.43).clamp(0.0, 1.0);
+                [0.48 + 0.34 * f, 0.46 + 0.36 * f, 0.40 + 0.34 * f, 1.0]
             } else {
-                let g = ((z * 0.04).clamp(0.0, 1.0)) * 0.08;
-                [0.14 + g * 0.4, 0.22 + g * 0.6, 0.10, 1.0] // dusk pine/grass hillside
+                let h_tint = (z / 28.0).clamp(0.0, 1.0);
+                [0.82 - 0.14 * h_tint, 0.86 - 0.08 * h_tint, 0.76 - 0.10 * h_tint, 1.0]
             };
-            v.push(Vertex { pos: [x, y, z], nrm: nrm.into(), uv: [x / 20.0, y / 20.0], col, ext: [0.0; 4] });
+            v.push(Vertex { pos: [x, y, z], nrm: nrm.into(), uv: [x / 5.5, y / 5.5], col, ext: [0.0; 4] });
         }
     }
     let row = (n + 1) as u32;
@@ -259,176 +249,156 @@ fn terrain_mesh() -> (Vec<Vertex>, Vec<u32>) {
     (v, idx)
 }
 
-/// Arched corrugated metal hangar shell centered at origin, open facing -Y (south toward the pier).
-fn hangar_roof_mesh() -> (Vec<Vertex>, Vec<u32>) {
-    let segs = 18usize;
-    let half_w = 10.5f32;
-    let half_d = 9.0f32;
-    let wall_h = 5.2f32;
-    let arch_h = 3.8f32;
-    let mut v = Vec::new();
-    let mut idx = Vec::new();
-    // Arch cross-section extruded along Y (-half_d .. +half_d)
-    for iy in 0..=1 {
-        let y = if iy == 0 { -half_d } else { half_d };
-        for s in 0..=segs {
-            let f = s as f32 / segs as f32;
-            let ang = f * std::f32::consts::PI;
-            let x = ang.cos() * half_w;
-            let z = wall_h + ang.sin() * arch_h;
-            let nrm = Vec3::new(ang.cos(), 0.0, ang.sin()).normalize();
-            v.push(Vertex { pos: [x, y, z], nrm: nrm.into(), uv: [f * 6.0, iy as f32 * 4.0], col: [1.0; 4], ext: [0.0; 4] });
+/// Subdivided lake water mesh (`mode: 5`) encoding real water depth (`col.x`) & shoreline foam (`col.w`).
+fn lake_water_mesh() -> (Vec<Vertex>, Vec<u32>) {
+    let n = 128usize;
+    let half = 300.0f32;
+    let step = (half * 2.0) / n as f32;
+    let mut v = Vec::with_capacity((n + 1) * (n + 1));
+    let mut idx = Vec::with_capacity(n * n * 6);
+    for iy in 0..=n {
+        for ix in 0..=n {
+            let x = -half + ix as f32 * step;
+            let y = -half + iy as f32 * step;
+            let bed = terrain_height(x, y);
+            let depth = (0.02 - bed).clamp(0.0, 7.0);
+            let foam = if depth > 0.02 && depth < 0.55 {
+                (1.0 - (depth - 0.02) / 0.53).powi(2) * 0.38
+            } else {
+                0.0
+            };
+            v.push(Vertex {
+                pos: [x, y, 0.0],
+                nrm: [0.0, 0.0, 1.0],
+                uv: [(x + half) / (half * 2.0), (y + half) / (half * 2.0)],
+                col: [depth, 0.0, 0.0, foam],
+                ext: [0.0; 4],
+            });
         }
     }
-    let r = (segs + 1) as u32;
-    for s in 0..segs as u32 {
-        idx.extend([s, s + 1, r + s + 1, s, r + s + 1, r + s]);
+    let row = (n + 1) as u32;
+    for iy in 0..n as u32 {
+        for ix in 0..n as u32 {
+            let a = iy * row + ix;
+            idx.extend([a, a + 1, a + row + 1, a, a + row + 1, a + row]);
+        }
     }
     (v, idx)
 }
 
-/// Alpha-cutout feathery pine bough card texture (128×128 RGBA) for realistic conifer foliage.
-fn pine_needle_img() -> Image {
-    let n = 128u32;
-    let mut rgba = vec![0u8; (n * n * 4) as usize];
-    for y in 0..n {
-        let v = y as f32 / (n - 1) as f32; // 0 = base (trunk), 1 = tip
-        for x in 0..n {
-            let u = x as f32 / (n - 1) as f32 - 0.5; // -0.5..0.5
-            let ax = u.abs();
-            // Tapered branch silhouette with jagged sub-frond lobes
-            let lobe = ((v * 24.0 + ax * 14.0).sin() * 0.5 + 0.5) * 0.14
-                + ((v * 48.0 - ax * 28.0).sin() * 0.5 + 0.5) * 0.08;
-            let width = (1.0 - v * 0.86) * (0.34 + lobe);
-            // Individual pine needle stipple along the edge
-            let h = ((x * 73856093) ^ (y * 19349663)).wrapping_mul(2654435761) >> 24;
-            let jitter = (h as f32 / 255.0 - 0.5) * 0.09;
-            let inside = ax < (width + jitter) && v > 0.03 && v < 0.98;
-            let stem = ax < 0.025 * (1.0 - v * 0.7) && v < 0.88;
-            let i = ((y * n + x) * 4) as usize;
-            if stem {
-                rgba[i..i + 4].copy_from_slice(&[44, 30, 18, 255]);
-            } else if inside {
-                let edge = (ax / width.max(0.01)).clamp(0.0, 1.0);
-                let shade = 0.58 + 0.42 * v - 0.14 * (1.0 - edge) + (h as f32 / 255.0 - 0.5) * 0.18;
-                let r = (24.0 * shade).clamp(8.0, 100.0) as u8;
-                let g = (108.0 * shade + 18.0 * edge).clamp(28.0, 195.0) as u8;
-                let b = (34.0 * shade).clamp(10.0, 110.0) as u8;
-                rgba[i..i + 4].copy_from_slice(&[r, g, b, 255]);
-            }
-        }
+/// Helper to append a closed cylinder/frustum along Z to `(v, idx)`.
+fn push_cyl_z(v: &mut Vec<Vertex>, idx: &mut Vec<u32>, center_xy: [f32; 2], z0: f32, z1: f32, r0: f32, r1: f32, sides: usize, col: [f32; 4]) {
+    let base = v.len() as u32;
+    for k in 0..sides {
+        let a = k as f32 * std::f32::consts::TAU / sides as f32;
+        let (ca, sa) = (a.cos(), a.sin());
+        let n = Vec3::new(ca, sa, (r0 - r1) / (z1 - z0).max(1e-3)).normalize();
+        v.push(Vertex { pos: [center_xy[0] + ca * r0, center_xy[1] + sa * r0, z0], nrm: n.into(), uv: [k as f32 / sides as f32, 0.0], col, ext: [0.0; 4] });
+        v.push(Vertex { pos: [center_xy[0] + ca * r1, center_xy[1] + sa * r1, z1], nrm: n.into(), uv: [k as f32 / sides as f32, 1.0], col, ext: [0.0; 4] });
     }
-    Image { w: n, h: n, rgba }
+    for k in 0..sides as u32 {
+        let kn = (k + 1) % sides as u32;
+        let (a0, a1) = (base + k * 2, base + k * 2 + 1);
+        let (b0, b1) = (base + kn * 2, base + kn * 2 + 1);
+        idx.extend([a0, b0, b1, a0, b1, a1]);
+    }
 }
 
-/// Furrowed dark pine bark texture (64×64 RGBA).
-fn pine_bark_img() -> Image {
-    let n = 64u32;
-    let mut rgba = Vec::with_capacity((n * n * 4) as usize);
-    for y in 0..n {
-        for x in 0..n {
-            let ridge = ((x as f32 * 0.65 + (y as f32 * 0.25).sin() * 1.4).sin() * 0.5 + 0.5) * 0.45
-                + ((y as f32 * 0.9).sin() * 0.5 + 0.5) * 0.12;
-            let s = 0.55 + ridge;
-            rgba.extend_from_slice(&[
-                (62.0 * s) as u8,
-                (41.0 * s) as u8,
-                (28.0 * s) as u8,
-                255,
-            ]);
+/// Proper airport windsock mast (`height` m from base footing up to swivel arm & steel throat ring at `(0, 0, height)`).
+fn windsock_mast_mesh(height: f32) -> (Vec<Vertex>, Vec<u32>) {
+    let mut v = Vec::new();
+    let mut idx = Vec::new();
+    // Concrete footing pedestal
+    push_cyl_z(&mut v, &mut idx, [-0.18, 0.0], -0.15, 0.25, 0.22, 0.18, 10, [0.48, 0.49, 0.50, 1.0]);
+    // Aviation red-and-white striped tapered steel mast pole at x = -0.18 (so throat ring sits at x = 0.0!)
+    let bands = 6usize;
+    for b in 0..bands {
+        let f0 = b as f32 / bands as f32;
+        let f1 = (b + 1) as f32 / bands as f32;
+        let z0 = 0.22 + f0 * (height - 0.05);
+        let z1 = 0.22 + f1 * (height - 0.05);
+        let r0 = 0.065 * (1.0 - 0.38 * f0);
+        let r1 = 0.065 * (1.0 - 0.38 * f1);
+        let col = if b % 2 == 0 { [0.90, 0.91, 0.93, 1.0] } else { [0.82, 0.18, 0.10, 1.0] };
+        push_cyl_z(&mut v, &mut idx, [-0.18, 0.0], z0, z1, r0, r1, 10, col);
+    }
+    // Horizontal swivel arm from pole (-0.18, 0, height) to throat hoop (0.0, 0, height) + circular steel throat hoop
+    let hoop_sides = 14usize;
+    let r_hoop = 0.43f32;
+    let r_tube = 0.022f32;
+    let base = v.len() as u32;
+    for i in 0..hoop_sides {
+        let th = i as f32 * std::f32::consts::TAU / hoop_sides as f32;
+        let c_pt = Vec3::new(0.0, th.cos() * r_hoop, height + th.sin() * r_hoop);
+        let rad = Vec3::new(0.0, th.cos(), th.sin());
+        for j in 0..6 {
+            let ph = j as f32 * std::f32::consts::TAU / 6.0;
+            let n = (rad * ph.cos() + Vec3::X * ph.sin()).normalize();
+            let p = c_pt + n * r_tube;
+            v.push(Vertex { pos: p.into(), nrm: n.into(), uv: [0.0, 0.0], col: [0.22, 0.24, 0.27, 1.0], ext: [0.0; 4] });
         }
     }
-    Image { w: n, h: n, rgba }
+    for i in 0..hoop_sides as u32 {
+        let i_n = (i + 1) % hoop_sides as u32;
+        for j in 0..6u32 {
+            let j_n = (j + 1) % 6;
+            let a = base + i * 6 + j;
+            let b = base + i_n * 6 + j;
+            let c = base + i_n * 6 + j_n;
+            let d = base + i * 6 + j_n;
+            idx.extend([a, b, c, a, c, d]);
+        }
+    }
+    // Diagonal struts from pole top (-0.18, 0, height) to top/bottom of throat hoop
+    for sgn in [-1.0f32, 1.0] {
+        let b = v.len() as u32;
+        let p0 = Vec3::new(-0.18, 0.0, height + sgn * 0.12);
+        let p1 = Vec3::new(0.0, 0.0, height + sgn * r_hoop);
+        for (p, dz) in [(p0, -0.018), (p0, 0.018), (p1, 0.018), (p1, -0.018)] {
+            v.push(Vertex { pos: [p.x, p.y, p.z + dz], nrm: [0.0, 1.0, 0.0], uv: [0.0, 0.0], col: [0.25, 0.27, 0.30, 1.0], ext: [0.0; 4] });
+        }
+        idx.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
+    }
+    (v, idx)
 }
 
-/// Multi-tier organic pine tree: tapered bark trunk + 5 drooping whorls of alpha-cut needle branch cards.
-fn pine_tree_mesh() -> (Vec<Vertex>, Vec<u32>, Vec<Vertex>, Vec<u32>) {
-    let mut tv = Vec::new();
-    let mut ti = Vec::new();
-    let mut bv = Vec::new();
-    let mut bi = Vec::new();
-
-    // 1. Tapered 7-sided trunk
-    let sides = 7usize;
-    for s in 0..=2 {
-        let f = s as f32 / 2.0;
-        let z = f * 8.4;
-        let r = 0.30 * (1.0 - f * 0.80);
-        for k in 0..sides {
-            let a = k as f32 * std::f32::consts::TAU / sides as f32;
-            let (ca, sa) = (a.cos(), a.sin());
-            tv.push(Vertex { pos: [ca * r, sa * r, z], nrm: [ca, sa, 0.08], uv: [k as f32 / sides as f32 * 2.0, f * 4.0], col: [1.0; 4], ext: [0.0; 4] });
-        }
+/// Floating marine channel navigation buoy (submerged counter-weight + painted float drum + cage tower + lens seat at z = 0.88).
+fn marine_buoy_mesh() -> (Vec<Vertex>, Vec<u32>) {
+    let mut v = Vec::new();
+    let mut idx = Vec::new();
+    // Dark submerged ballast skirt (z = -0.35 .. 0.04)
+    push_cyl_z(&mut v, &mut idx, [0.0, 0.0], -0.35, 0.04, 0.26, 0.44, 12, [0.12, 0.13, 0.15, 1.0]);
+    // Painted main float drum (tinted by per-instance `icol`: port red / starboard cyan-green)
+    push_cyl_z(&mut v, &mut idx, [0.0, 0.0], 0.04, 0.30, 0.44, 0.42, 12, [0.95, 0.95, 0.95, 1.0]);
+    push_cyl_z(&mut v, &mut idx, [0.0, 0.0], 0.30, 0.38, 0.42, 0.26, 12, [0.85, 0.85, 0.85, 1.0]);
+    // Steel lattice mast & lantern pedestal (z = 0.38 .. 0.80)
+    for k in 0..4 {
+        let a = k as f32 * std::f32::consts::FRAC_PI_2 + 0.4;
+        push_cyl_z(&mut v, &mut idx, [a.cos() * 0.15, a.sin() * 0.15], 0.36, 0.78, 0.022, 0.018, 6, [0.22, 0.24, 0.27, 1.0]);
     }
-    for s in 0..2u32 {
-        for k in 0..sides as u32 {
-            let kn = (k + 1) % sides as u32;
-            let (a0, a1) = (s * sides as u32 + k, (s + 1) * sides as u32 + k);
-            let (b0, b1) = (s * sides as u32 + kn, (s + 1) * sides as u32 + kn);
-            ti.extend([a0, b0, b1, a0, b1, a1]);
-        }
-    }
-
-    // 2. Five drooping radial whorls of alpha-cut pine branch cards + crown spike card
-    let tiers = [
-        (1.6f32, 3.4f32, 2.25f32, 0.72f32, 7usize, 0.0f32, 0.72f32),
-        (2.8,    3.0,    2.05,    0.64,    7,      0.45,   0.80),
-        (4.1,    2.55,   1.75,    0.55,    6,      0.20,   0.90),
-        (5.4,    2.05,   1.40,    0.44,    6,      0.72,   0.98),
-        (6.6,    1.50,   1.05,    0.30,    5,      0.35,   1.08),
-        (7.7,    1.05,   0.78,    0.18,    4,      0.62,   1.14),
-    ];
-    for (z0, len, half_w, droop, count, phase, ao) in tiers {
-        for k in 0..count {
-            let a = phase + k as f32 * std::f32::consts::TAU / count as f32;
-            let dir = Vec3::new(a.cos(), a.sin(), 0.0);
-            let side = Vec3::new(-a.sin(), a.cos(), 0.0);
-            let tip = dir * len + Vec3::new(0.0, 0.0, z0 - droop);
-            let root = dir * 0.14 + Vec3::new(0.0, 0.0, z0);
-            let p0 = root - side * (half_w * 0.55);
-            let p1 = root + side * (half_w * 0.55);
-            let p2 = tip + side * (half_w * 0.42);
-            let p3 = tip - side * (half_w * 0.42);
-            let n_up = (dir * 0.35 + Vec3::Z).normalize();
-            let base = bv.len() as u32;
-            bv.push(Vertex { pos: p0.into(), nrm: n_up.into(), uv: [0.0, 0.0], col: [ao * 0.78, ao * 0.80, ao * 0.78, 1.0], ext: [0.0; 4] });
-            bv.push(Vertex { pos: p1.into(), nrm: n_up.into(), uv: [1.0, 0.0], col: [ao * 0.78, ao * 0.80, ao * 0.78, 1.0], ext: [0.0; 4] });
-            bv.push(Vertex { pos: p2.into(), nrm: n_up.into(), uv: [1.0, 1.0], col: [ao, ao * 1.04, ao * 0.96, 1.0], ext: [0.0; 4] });
-            bv.push(Vertex { pos: p3.into(), nrm: n_up.into(), uv: [0.0, 1.0], col: [ao, ao * 1.04, ao * 0.96, 1.0], ext: [0.0; 4] });
-            bi.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
-        }
-    }
-    // Crossed upright crown tip cards
-    for ang in [0.0f32, std::f32::consts::FRAC_PI_2] {
-        let side = Vec3::new(ang.cos(), ang.sin(), 0.0) * 0.58;
-        let base = bv.len() as u32;
-        let nrm = Vec3::new(-ang.sin(), ang.cos(), 0.25).normalize();
-        bv.push(Vertex { pos: (-side + Vec3::new(0.0, 0.0, 7.6)).into(), nrm: nrm.into(), uv: [0.0, 0.0], col: [0.95; 4], ext: [0.0; 4] });
-        bv.push(Vertex { pos: ( side + Vec3::new(0.0, 0.0, 7.6)).into(), nrm: nrm.into(), uv: [1.0, 0.0], col: [0.95; 4], ext: [0.0; 4] });
-        bv.push(Vertex { pos: ( side + Vec3::new(0.0, 0.0, 9.6)).into(), nrm: nrm.into(), uv: [1.0, 1.0], col: [1.12, 1.15, 1.06, 1.0], ext: [0.0; 4] });
-        bv.push(Vertex { pos: (-side + Vec3::new(0.0, 0.0, 9.6)).into(), nrm: nrm.into(), uv: [0.0, 1.0], col: [1.12, 1.15, 1.06, 1.0], ext: [0.0; 4] });
-        bi.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
-    }
-    (tv, ti, bv, bi)
+    push_cyl_z(&mut v, &mut idx, [0.0, 0.0], 0.76, 0.84, 0.17, 0.15, 10, [0.18, 0.20, 0.22, 1.0]);
+    (v, idx)
 }
 
 /// 3-bone GPU-skinned windsock swaying along +X in the dusk breeze.
 fn skinned_windsock() -> (Vec<Vertex>, Vec<u32>, Skin, Clip) {
-    let segs = 9usize;
-    let sides = 8usize;
+    let segs = 12usize;
+    let sides = 12usize;
     let mut v = Vec::new();
     let mut idx = Vec::new();
     for s in 0..=segs {
         let f = s as f32 / segs as f32;
-        let x = f * 2.8;
-        let r = 0.42 * (1.0 - 0.55 * f);
+        let x = f * 2.75;
+        let r = 0.42 * (1.0 - 0.56 * f);
         let (j0, j1, w1) = if f < 0.5 { (0u16, 1u16, f * 2.0) } else { (1u16, 2u16, (f - 0.5) * 2.0) };
         let ext = pack_skin_ext([j0, j1, 0, 0], [1.0 - w1, w1, 0.0, 0.0]);
-        let stripe = if (s / 2) % 2 == 0 { [0.95, 0.28, 0.08, 1.0] } else { [0.96, 0.94, 0.90, 1.0] };
+        // Aviation 5-band international orange & white stripes
+        let band = ((f * 4.99) as usize) % 2;
+        let stripe = if band == 0 { [0.92, 0.24, 0.05, 1.0] } else { [0.94, 0.92, 0.88, 1.0] };
         for k in 0..sides {
             let a = k as f32 * std::f32::consts::TAU / sides as f32;
             let (ca, sa) = (a.cos(), a.sin());
-            v.push(Vertex { pos: [x, ca * r, sa * r], nrm: [0.0, ca, sa], uv: [f, k as f32 / sides as f32], col: stripe, ext });
+            v.push(Vertex { pos: [x, ca * r, sa * r], nrm: [0.08, ca, sa], uv: [f, k as f32 / sides as f32], col: stripe, ext });
         }
         if s < segs {
             let b0 = (s * sides) as u32;
@@ -453,45 +423,138 @@ fn skinned_windsock() -> (Vec<Vertex>, Vec<u32>, Skin, Clip) {
         ],
         mesh_node: None,
     };
-    let q_u = Quat::from_rotation_y(-0.22) * Quat::from_rotation_z(0.18);
-    let q_d = Quat::from_rotation_y(0.28) * Quat::from_rotation_z(-0.22);
+    let q_u = Quat::from_euler_approx(0.18, -0.14);
+    let q_d = Quat::from_euler_approx(-0.16, 0.22);
     let clip = Clip {
-        name: "flutter".into(),
-        duration: 2.0,
+        name: "breeze".into(),
+        duration: 2.4,
         channels: vec![
             Channel {
                 node: 1, path: ChannelPath::Rotation, interp: Interp::Linear,
-                times: vec![0.0, 0.5, 1.0, 1.5, 2.0],
-                values: [0.0, 0.0, 0.0, 1.0, q_u.x, q_u.y, q_u.z, q_u.w, 0.0, 0.0, 0.0, 1.0, q_d.x, q_d.y, q_d.z, q_d.w, 0.0, 0.0, 0.0, 1.0].to_vec(),
+                times: vec![0.0, 0.6, 1.2, 1.8, 2.4],
+                values: [0.0, 0.08, 0.0, 0.997, q_u.x, q_u.y, q_u.z, q_u.w, 0.0, 0.10, 0.0, 0.995, q_d.x, q_d.y, q_d.z, q_d.w, 0.0, 0.08, 0.0, 0.997].to_vec(),
             },
             Channel {
                 node: 2, path: ChannelPath::Rotation, interp: Interp::Linear,
-                times: vec![0.0, 0.5, 1.0, 1.5, 2.0],
-                values: [0.0, 0.0, 0.0, 1.0, q_d.x, q_d.y, q_d.z, q_d.w, 0.0, 0.0, 0.0, 1.0, q_u.x, q_u.y, q_u.z, q_u.w, 0.0, 0.0, 0.0, 1.0].to_vec(),
+                times: vec![0.0, 0.6, 1.2, 1.8, 2.4],
+                values: [0.0, 0.10, 0.0, 0.995, q_d.x, q_d.y, q_d.z, q_d.w, 0.0, 0.12, 0.0, 0.993, q_u.x, q_u.y, q_u.z, q_u.w, 0.0, 0.10, 0.0, 0.995].to_vec(),
             },
         ],
     };
     (v, idx, skin, clip)
 }
 
+trait QuatExt {
+    fn from_euler_approx(yaw_z: f32, pitch_y: f32) -> Quat;
+}
+impl QuatExt for Quat {
+    fn from_euler_approx(yaw_z: f32, pitch_y: f32) -> Quat {
+        Quat::from_rotation_z(yaw_z) * Quat::from_rotation_y(pitch_y)
+    }
+}
+
+/// Deterministic 3D Worley/value noise for scattered golden evening volumetric clouds.
+fn evening_clouds() -> CloudNoise {
+    let hash3 = |x: i32, y: i32, z: i32| -> f32 {
+        let mut h = (x.wrapping_mul(374761393))
+            .wrapping_add(y.wrapping_mul(668265263))
+            .wrapping_add(z.wrapping_mul(1274126177));
+        h = (h ^ (h >> 13)).wrapping_mul(1103515245);
+        ((h ^ (h >> 16)) as u32 & 0xFFFF) as f32 / 65535.0
+    };
+    let vnoise = |fx: f32, fy: f32, fz: f32, per: i32| -> f32 {
+        let ix = fx.floor() as i32;
+        let iy = fy.floor() as i32;
+        let iz = fz.floor() as i32;
+        let tx = fx - ix as f32;
+        let ty = fy - iy as f32;
+        let tz = fz - iz as f32;
+        let sx = tx * tx * (3.0 - 2.0 * tx);
+        let sy = ty * ty * (3.0 - 2.0 * ty);
+        let sz = tz * tz * (3.0 - 2.0 * tz);
+        let w = |v: i32| v.rem_euclid(per);
+        let mut acc = 0.0;
+        for dz in 0..=1 {
+            for dy in 0..=1 {
+                for dx in 0..=1 {
+                    let wt = (if dx == 1 { sx } else { 1.0 - sx })
+                        * (if dy == 1 { sy } else { 1.0 - sy })
+                        * (if dz == 1 { sz } else { 1.0 - sz });
+                    acc += wt * hash3(w(ix + dx), w(iy + dy), w(iz + dz));
+                }
+            }
+        }
+        acc
+    };
+
+    let mut weather = Vec::with_capacity(512 * 512);
+    for y in 0..512 {
+        for x in 0..512 {
+            let u = x as f32 / 512.0;
+            let v = y as f32 / 512.0;
+            let n = vnoise(u * 6.0, v * 6.0, 0.5, 6) * 0.62
+                + vnoise(u * 14.0, v * 14.0, 2.3, 14) * 0.28
+                + vnoise(u * 28.0, v * 28.0, 5.1, 28) * 0.10;
+            weather.push((n.clamp(0.0, 1.0) * 255.0) as u8);
+        }
+    }
+    let mut shape = Vec::with_capacity(64 * 64 * 64);
+    for z in 0..64 {
+        for y in 0..64 {
+            for x in 0..64 {
+                let (u, v, w) = (x as f32 / 64.0, y as f32 / 64.0, z as f32 / 64.0);
+                let n = vnoise(u * 4.0, v * 4.0, w * 4.0, 4) * 0.55
+                    + vnoise(u * 8.0, v * 8.0, w * 8.0, 8) * 0.30
+                    + vnoise(u * 16.0, v * 16.0, w * 16.0, 16) * 0.15;
+                shape.push((n.clamp(0.0, 1.0) * 255.0) as u8);
+            }
+        }
+    }
+    CloudNoise { weather, shape, threshold: 0.56 }
+}
+
+/// Shoreline grass blade clump for `Renderer::set_grass`.
+fn grass_clump() -> (Vec<f32>, Vec<u32>) {
+    let mut rng = Rng::new(71);
+    let (mut v, mut idx) = (Vec::new(), Vec::new());
+    for b in 0..9u32 {
+        let (x, z) = (rng.range(-0.06, 0.06), rng.range(-0.06, 0.06));
+        let a = rng.f() * std::f32::consts::TAU;
+        let (dx, dz) = (a.cos() * 0.014, a.sin() * 0.014);
+        let (nx, nz) = (-a.sin(), a.cos());
+        let order = b as f32 / 9.0;
+        let (ph, hgt) = (rng.f(), rng.range(0.55, 1.05));
+        let dry = if rng.f() < 0.22 { 0.45 } else { 0.08 };
+        for (px, py, pz, t) in [(x - dx, 0.0, z - dz, 0.0), (x + dx, 0.0, z + dz, 0.0), (x + dx * 1.4, hgt, z + dz * 1.4, 1.0)] {
+            v.extend([px, py, pz, nx, 0.35, nz, t, order, ph, 0.45, 0.72, 0.82, 0.62, dry]);
+        }
+        idx.extend([b * 3, b * 3 + 1, b * 3 + 2]);
+    }
+    (v, idx)
+}
+
 fn magic_hour_env() -> Env {
     Env {
-        sun_dir: Vec3::new(-0.78, 0.56, 0.14).normalize().into(),
-        sun: [2.4, 1.15, 0.52],
-        hemi_sky: [0.055, 0.085, 0.22],
-        hemi_ground: [0.015, 0.014, 0.022],
+        // Low golden-hour sun setting over the western lake hills, casting long crisp shadows across pier & hangar
+        sun_dir: Vec3::new(-0.76, 0.62, 0.145).normalize().into(),
+        sun: [3.60, 1.55, 0.62],
+        hemi_sky: [0.055, 0.095, 0.22],
+        hemi_ground: [0.016, 0.015, 0.020],
         shadow: true,
-        shadow_half: 20.0,
-        shadow_half2: 80.0,
-        shadow_half3: 240.0,
+        shadow_half: 22.0,
+        shadow_half2: 85.0,
+        shadow_half3: 250.0,
         shadow_size: 2048,
-        zenith: [0.008, 0.022, 0.085],
-        horizon: [0.46, 0.14, 0.07],
-        sun_disc: [14.0, 5.2, 1.4],
+        zenith: [0.008, 0.024, 0.11],
+        horizon: [0.58, 0.19, 0.065],
+        sun_disc: [18.0, 7.2, 2.0],
         sun_visible: 1.0,
+        cloud: [0.85, 0.44, 0.24],
+        cover: 0.38,
+        // Crisp atmospheric depth haze (never milky grey!)
         fog_mode: 2,
-        fog: [0.032, 0.030, 0.062],
-        fog_a: 0.0028,
+        fog: [0.036, 0.032, 0.064],
+        fog_a: 0.00135,
         ..Env::default()
     }
 }
@@ -500,25 +563,25 @@ fn magic_hour_env() -> Env {
 fn camera_at(frame: u32) -> (Vec3, Vec3, f32, u8) {
     let k = frame % TOTAL_FRAMES;
     if k < SEG_A_END {
-        // Segment A (0..6 s): high-altitude overview of lake, hangar, pier & forest
+        // Segment A (0..6 s): high-altitude sweeping helicopter overview of cove, channel buoys, pier, floatplanes, hangar & oak forest
         let u = k as f32 / SEG_A_END as f32;
-        let a = -2.25 + u * 1.15;
-        let eye = Vec3::new(a.cos() * 92.0, a.sin() * 82.0 + 6.0, 54.0 - u * 14.0);
-        (eye, Vec3::new(0.0, 12.0, 2.0), 50.0, 0)
+        let a = -2.22 + u * 1.10;
+        let eye = Vec3::new(a.cos() * 88.0, a.sin() * 78.0 + 2.0, 48.0 - u * 12.0);
+        (eye, Vec3::new(0.0, 8.0, 2.5), 50.0, 0)
     } else if k < SEG_B_END {
-        // Segment B (6..13 s): low FPV skim at 3 m over the water alongside pier lamps & spotlights
+        // Segment B (6..13 s): low FPV drone skim at ~3 m over the water between moored floatplane (left) and glowing timber pier (right)
         let u = (k - SEG_A_END) as f32 / (SEG_B_END - SEG_A_END) as f32;
         let s = u * u * (3.0 - 2.0 * u);
-        let eye = Vec3::new(-11.5 + (s * 2.2).sin() * 3.8, -50.0 + s * 52.0, 3.2 + (u * 3.14).sin() * 1.0);
-        let at = Vec3::new(0.8, eye.y + 20.0, 2.6);
-        (eye, at, 58.0, 1)
+        let eye = Vec3::new(-6.6 + (s * 2.0).sin() * 1.6, -46.0 + s * 48.0, 3.0 + (u * 3.14).sin() * 0.85);
+        let at = Vec3::new(-0.8, eye.y + 22.0, 2.7);
+        (eye, at, 56.0, 1)
     } else {
-        // Segment C (13..18 s): oblique hangar close-up framing arch, seaplane, fountain spray, smoke & windsocks
+        // Segment C (13..18 s): cinematic hangar dolly framing bush floatplane, steel trusses, dock water jet, chimney smoke & windsocks
         let u = (k - SEG_B_END) as f32 / (TOTAL_FRAMES - SEG_B_END) as f32;
         let s = u * u * (3.0 - 2.0 * u);
-        let eye = Vec3::new(-16.5 + s * 28.0, 4.0 + s * 2.5, 4.8 + (u * 3.14).sin() * 1.4);
-        let at = Vec3::new(0.0, 22.0, 3.8);
-        (eye, at, 54.0, 2)
+        let eye = Vec3::new(-13.5 + s * 24.0, 5.5 + s * 3.0, 4.1 + (u * 3.14).sin() * 1.1);
+        let at = Vec3::new(0.0, 22.2, 2.8);
+        (eye, at, 50.0, 2)
     }
 }
 
@@ -529,10 +592,13 @@ struct DuskHangar {
     clip: Option<Clip>,
     joints: Vec<Mat4>,
     socks: Option<PartId>,
+    buoys: Option<PartId>,
     marks: Option<PartId>,
     lights: Vec<Light>,
+    buoy_mats: Vec<Mat4>,
     mark_mats: Vec<Mat4>,
     spray: Option<ParticlesId>,
+    mist: Option<ParticlesId>,
     smoke: Option<ParticlesId>,
     // Live window FPS HUD
     hud_ms: [f32; HUD_N],
@@ -548,12 +614,28 @@ struct DuskHangar {
 impl DuskHangar {
     fn new(cfg: Cfg) -> Self {
         Self {
-            cfg, frame_k: 0, skin: None, clip: None, joints: Vec::new(),
-            socks: None, marks: None, lights: Vec::new(), mark_mats: Vec::new(),
-            spray: None, smoke: None,
-            hud_ms: [0.0; HUD_N], hud_k: 0, hud_last: None,
-            hud_verts: Vec::new(), hud_idx: Vec::new(), hud_tex: false,
-            fps_acc: 0.0, fps_n: 0,
+            cfg,
+            frame_k: 0,
+            skin: None,
+            clip: None,
+            joints: Vec::new(),
+            socks: None,
+            buoys: None,
+            marks: None,
+            lights: Vec::with_capacity(128),
+            buoy_mats: Vec::with_capacity(N_BUOYS),
+            mark_mats: Vec::with_capacity(N_MARKS),
+            spray: None,
+            mist: None,
+            smoke: None,
+            hud_ms: [0.0; HUD_N],
+            hud_k: 0,
+            hud_last: None,
+            hud_verts: Vec::new(),
+            hud_idx: Vec::new(),
+            hud_tex: false,
+            fps_acc: 0.0,
+            fps_n: 0,
         }
     }
 
@@ -578,8 +660,8 @@ impl Demo for DuskHangar {
         if self.cfg.post {
             opt.tune.post = Post {
                 tone_map: ToneMap::Agx,
-                exposure: 1.0,
-                bloom: if self.cfg.bloom { 0.24 } else { 0.0 },
+                exposure: 0.96,
+                bloom: if self.cfg.bloom { 0.22 } else { 0.0 },
                 bloom_threshold: 0.95,
                 fxaa: self.cfg.fxaa,
             };
@@ -590,247 +672,452 @@ impl Demo for DuskHangar {
     fn scene(&mut self) -> Scene {
         let mut sc = Scene::default();
         sc.env = Some(magic_hour_env());
-        // CC0 1k PBR textures from Poly Haven (assets/dusk_hangar/ASSETS.md)
-        sc.images.push(load_img_or("textures/corrugated_iron_02/nor_gl.jpg", corrugated_normal_img));  // 0
-        sc.images.push(load_img_or("textures/corrugated_iron_02/arm.jpg", metal_orm_img));             // 1
-        sc.images.push(load_img_or("textures/brown_planks_05/nor_gl.jpg", plank_normal_img));          // 2
-        sc.images.push(hangar_emissive_img());                                                         // 3
-        sc.images.push(load_img_or("textures/corrugated_iron_02/diffuse.jpg", || Image { w: 1, h: 1, rgba: vec![160, 170, 180, 255] })); // 4
-        sc.images.push(load_img_or("textures/brown_planks_05/diffuse.jpg", || Image { w: 1, h: 1, rgba: vec![110, 82, 58, 255] }));      // 5
-        sc.images.push(load_img_or("textures/brown_planks_05/arm.jpg", metal_orm_img));                                                  // 6
-        sc.images.push(load_img_or("textures/asphalt_02/diffuse.jpg", || Image { w: 1, h: 1, rgba: vec![72, 74, 78, 255] }));            // 7
-        sc.images.push(load_img_or("textures/asphalt_02/nor_gl.jpg", plank_normal_img));                                                 // 8
-        sc.images.push(load_img_or("textures/asphalt_02/arm.jpg", metal_orm_img));                                                       // 9
-        sc.images.push(pine_needle_img());                                                                                               // 10
-        sc.images.push(pine_bark_img());                                                                                                 // 11
 
-        // 1. Expansive lake water (mode 5)
-        let wv = vec![
-            Vertex { pos: [-320.0, -320.0, 0.0], nrm: [0.0, 0.0, 1.0], uv: [0.0, 0.0], col: [4.5, 0.0, 0.0, 0.0], ext: [0.0; 4] },
-            Vertex { pos: [ 320.0, -320.0, 0.0], nrm: [0.0, 0.0, 1.0], uv: [1.0, 0.0], col: [4.5, 0.0, 0.0, 0.0], ext: [0.0; 4] },
-            Vertex { pos: [ 320.0,  320.0, 0.0], nrm: [0.0, 0.0, 1.0], uv: [1.0, 1.0], col: [4.5, 0.0, 0.0, 0.0], ext: [0.0; 4] },
-            Vertex { pos: [-320.0,  320.0, 0.0], nrm: [0.0, 0.0, 1.0], uv: [0.0, 1.0], col: [4.5, 0.0, 0.0, 0.0], ext: [0.0; 4] },
-        ];
-        let mut wmat = Material { base: [0.02, 0.055, 0.095, 1.0], mode: 5, blend: true, ..Default::default() };
-        wmat.swap = [1.0, 0.0];
-        wmat.imp = [0.04, 0.10, 0.14, 0.3];
-        sc.parts.push(Part::new("lake", wv, vec![0, 1, 2, 0, 2, 3], wmat, vec![Mat4::IDENTITY]));
+        // Base CC0 1k PBR ground & tarmac textures (assets/dusk_hangar/ASSETS.md)
+        sc.images.push(load_img_or("textures/forest_ground_04/diffuse.jpg", [78, 72, 56, 255])); // 0
+        sc.images.push(load_img_or("textures/forest_ground_04/nor_gl.jpg",  [128, 128, 255, 255])); // 1
+        sc.images.push(load_img_or("textures/forest_ground_04/arm.jpg",     [220, 220, 0, 255])); // 2
+        sc.images.push(load_img_or("textures/asphalt_02/diffuse.jpg",       [68, 70, 74, 255])); // 3
+        sc.images.push(load_img_or("textures/asphalt_02/nor_gl.jpg",        [128, 128, 255, 255])); // 4
+        sc.images.push(load_img_or("textures/asphalt_02/arm.jpg",           [220, 200, 0, 255])); // 5
 
-        // 2. Terrain shoreline & surrounding hills
-        let (tv, ti) = terrain_mesh();
-        sc.parts.push(Part::new("terrain", tv, ti, Material { base: [1.0; 4], ..Default::default() }, vec![Mat4::IDENTITY]));
-
-        let (cv, ci) = cube();
-        let (sv, si) = sphere(14);
-
-        // 3. Wooden pier & pilings jutting out over the lake (y = -34 .. +12) — CC0 brown_planks_05 PBR
-        let mut pier = vec![Mat4::from_scale_rotation_translation(Vec3::new(7.2, 46.0, 0.45), Quat::IDENTITY, Vec3::new(0.0, -11.0, 0.72))];
-        for k in 0..10 {
-            let y = -32.0 + k as f32 * 4.6;
-            for x in [-3.1f32, 3.1] {
-                pier.push(Mat4::from_scale_rotation_translation(Vec3::new(0.45, 0.45, 3.6), Quat::IDENTITY, Vec3::new(x, y, -1.0)));
-            }
-        }
-        sc.parts.push(Part::new(
-            "pier", cv.clone(), ci.clone(),
-            Material { base: [0.85, 0.78, 0.72, 1.0], image: Some(5), roughness: 1.0, normal_map: Some(2), normal_scale: 1.0, mr_map: Some(6), ao_map: Some(6), ao_strength: 0.9, pbr_uv: [0.0, 0.0, 2.5, 10.0], ..Default::default() },
-            pier,
-        ));
-
-        // 3b. Hangar tarmac apron pad — CC0 asphalt_02 PBR
-        sc.parts.push(Part::new(
-            "apron", cv.clone(), ci.clone(),
-            Material { base: [0.82, 0.84, 0.88, 1.0], image: Some(7), roughness: 1.0, normal_map: Some(8), normal_scale: 0.9, mr_map: Some(9), ao_map: Some(9), ao_strength: 0.85, pbr_uv: [0.0, 0.0, 6.0, 6.0], ..Default::default() },
-            vec![Mat4::from_scale_rotation_translation(Vec3::new(34.0, 28.0, 0.16), Quat::IDENTITY, Vec3::new(0.0, 26.0, 0.34))],
-        ));
-
-        // 4. Metal lakeside hangar — CC0 corrugated_iron_02 PBR
-        let (rv, ri) = hangar_roof_mesh();
-        let metal_wall_mat = Material {
-            base: [0.76, 0.80, 0.84, 1.0],
-            image: Some(4),
-            metal: 0.85, roughness: 0.95,
-            normal_map: Some(0), normal_scale: 1.1,
-            mr_map: Some(1), ao_map: Some(1), ao_strength: 0.9,
-            emissive: [1.3, 0.8, 0.35], emissive_map: Some(3),
-            pbr_uv: [0.0, 0.0, 3.0, 2.0],
-            double: true,
+        // 1. Subdivided depth-aware lake water (`mode: 5`)
+        let (wv, wi) = lake_water_mesh();
+        let wmat = Material {
+            base: [0.015, 0.045, 0.068, 1.0],
+            mode: 5,
+            blend: true,
+            swap: [1.0, 0.0],
+            imp: [0.035, 0.095, 0.125, 0.42],
+            layer: 1,
             ..Default::default()
         };
-        sc.parts.push(Part::new("hangar_roof", rv, ri, metal_wall_mat.clone(), vec![Mat4::from_translation(Vec3::new(0.0, 28.0, 0.4))]));
-        let walls = vec![
-            Mat4::from_scale_rotation_translation(Vec3::new(0.6, 18.0, 5.4), Quat::IDENTITY, Vec3::new(-10.2, 28.0, 3.1)), // left
-            Mat4::from_scale_rotation_translation(Vec3::new(0.6, 18.0, 5.4), Quat::IDENTITY, Vec3::new( 10.2, 28.0, 3.1)), // right
-            Mat4::from_scale_rotation_translation(Vec3::new(21.0, 0.6, 6.2), Quat::IDENTITY, Vec3::new(0.0, 37.0, 3.5)),   // back
-        ];
-        sc.parts.push(Part::new("hangar_walls", cv.clone(), ci.clone(), metal_wall_mat, walls));
+        sc.parts.push(Part::new("lake", wv, wi, wmat, vec![Mat4::IDENTITY]));
 
-        // Glowing warm interior beacon & neon roof sign (HDR Bloom showcase)
+        // 2. Forested hills & cove shoreline — CC0 `forest_ground_04` PBR
+        let (tv, ti) = terrain_mesh();
         sc.parts.push(Part::new(
-            "hangar_sign", cv.clone(), ci.clone(),
-            Material { base: [1.0, 0.8, 0.4, 1.0], emissive: [8.0, 4.0, 1.2], unlit: true, ..Default::default() },
+            "terrain",
+            tv,
+            ti,
+            Material {
+                base: [1.0; 4],
+                image: Some(0),
+                normal_map: Some(1),
+                normal_scale: 0.85,
+                mr_map: Some(2),
+                ao_map: Some(2),
+                ao_strength: 0.85,
+                roughness: 0.95,
+                ground: true,
+                ..Default::default()
+            },
+            vec![Mat4::IDENTITY],
+        ));
+
+        let (cv, ci) = cube();
+        let (sv, si) = sphere(12);
+
+        // 3. Hangar tarmac apron + concrete slipway ramp into the lake — CC0 `asphalt_02` PBR
+        let asphalt_mat = Material {
+            base: [0.80, 0.82, 0.86, 1.0],
+            image: Some(3),
+            roughness: 0.92,
+            normal_map: Some(4),
+            normal_scale: 0.9,
+            mr_map: Some(5),
+            ao_map: Some(5),
+            ao_strength: 0.85,
+            pbr_uv: [0.0, 0.0, 7.0, 7.0],
+            ..Default::default()
+        };
+        sc.parts.push(Part::new(
+            "apron",
+            cv.clone(),
+            ci.clone(),
+            asphalt_mat.clone(),
             vec![
-                Mat4::from_scale_rotation_translation(Vec3::new(11.0, 0.25, 0.42), Quat::IDENTITY, Vec3::new(0.0, 19.0, 6.1)),
-                Mat4::from_scale_rotation_translation(Vec3::new(0.5, 0.5, 0.5), Quat::IDENTITY, Vec3::new(0.0, 28.0, 9.5)),
+                Mat4::from_scale_rotation_translation(Vec3::new(38.0, 28.0, 0.18), Quat::IDENTITY, Vec3::new(0.0, 26.0, 0.32)),
+                // Concrete/asphalt seaplane slipway ramp sloping gently into the bay beside the pier
+                Mat4::from_scale_rotation_translation(
+                    Vec3::new(9.5, 9.0, 0.22),
+                    Quat::from_rotation_x(0.095),
+                    Vec3::new(-9.5, 9.2, 0.02),
+                ),
             ],
         ));
 
-        // Reflective metallic fuel tanks & seaplane parked at hangar entrance (shows procedural sky IBL)
+        // Painted aviation-yellow taxi lead-in stripe & steel seaplane beaching dolly under Hangar Seaplane #1
         sc.parts.push(Part::new(
-            "ibl_chrome", sv.clone(), si.clone(),
-            Material { base: [0.92, 0.94, 0.97, 1.0], metal: 1.0, roughness: 0.08, ..Default::default() },
+            "dolly_and_markings",
+            cv.clone(),
+            ci.clone(),
+            Material { base: [0.88, 0.66, 0.12, 1.0], metal: 0.35, roughness: 0.45, ..Default::default() },
             vec![
-                Mat4::from_scale_rotation_translation(Vec3::new(1.35, 4.4, 1.15), Quat::IDENTITY, Vec3::new(0.0, 21.5, 2.30)), // fuselage
-                Mat4::from_scale_rotation_translation(Vec3::new(0.55, 0.55, 0.55), Quat::IDENTITY, Vec3::new(0.0, 17.0, 2.30)), // nose cone
+                Mat4::from_scale_rotation_translation(Vec3::new(0.18, 8.5, 0.015), Quat::IDENTITY, Vec3::new(0.0, 16.0, 0.415)),
+                // Steel floatplane beaching trolley frame under Seaplane #1 (x = +-1.52, y = 22.8)
+                Mat4::from_scale_rotation_translation(Vec3::new(3.6, 4.4, 0.10), Quat::IDENTITY, Vec3::new(0.0, 22.8, 0.52)),
+                Mat4::from_scale_rotation_translation(Vec3::new(0.20, 4.8, 0.14), Quat::IDENTITY, Vec3::new(-1.52, 22.8, 0.56)),
+                Mat4::from_scale_rotation_translation(Vec3::new(0.20, 4.8, 0.14), Quat::IDENTITY, Vec3::new( 1.52, 22.8, 0.56)),
+                // Towbar extending forward from dolly
+                Mat4::from_scale_rotation_translation(Vec3::new(0.10, 2.2, 0.07), Quat::IDENTITY, Vec3::new(0.0, 19.5, 0.48)),
             ],
         ));
+        // Rubber dolly wheels + dockside water-pump hydrant stand
         sc.parts.push(Part::new(
-            "plane_parts", cv.clone(), ci.clone(),
-            Material { base: [0.78, 0.82, 0.88, 1.0], metal: 0.90, roughness: 0.18, ..Default::default() },
+            "dark_hardware",
+            cv.clone(),
+            ci.clone(),
+            Material { base: [0.11, 0.12, 0.14, 1.0], metal: 0.65, roughness: 0.45, ..Default::default() },
             vec![
-                Mat4::from_scale_rotation_translation(Vec3::new(11.6, 1.5, 0.22), Quat::IDENTITY, Vec3::new(0.0, 20.8, 3.45)),  // main wing
-                Mat4::from_scale_rotation_translation(Vec3::new(3.8, 0.8, 0.16), Quat::IDENTITY, Vec3::new(0.0, 25.4, 2.75)),   // h-tail
-                Mat4::from_scale_rotation_translation(Vec3::new(0.20, 1.5, 2.1), Quat::IDENTITY, Vec3::new(0.0, 25.4, 3.55)),   // v-fin
-                Mat4::from_scale_rotation_translation(Vec3::new(0.65, 5.4, 0.52), Quat::IDENTITY, Vec3::new(-2.0, 20.6, 0.85)), // left float
-                Mat4::from_scale_rotation_translation(Vec3::new(0.65, 5.4, 0.52), Quat::IDENTITY, Vec3::new( 2.0, 20.6, 0.85)), // right float
-                Mat4::from_scale_rotation_translation(Vec3::new(4.2, 0.22, 0.22), Quat::IDENTITY, Vec3::new(0.0, 20.6, 1.15)),  // float crossbar
-                Mat4::from_scale_rotation_translation(Vec3::new(0.20, 0.20, 2.2), Quat::IDENTITY, Vec3::new(-2.0, 20.6, 2.25)), // strut L (float->wing)
-                Mat4::from_scale_rotation_translation(Vec3::new(0.20, 0.20, 2.2), Quat::IDENTITY, Vec3::new( 2.0, 20.6, 2.25)), // strut R (float->wing)
-                Mat4::from_scale_rotation_translation(Vec3::new(0.22, 0.22, 1.3), Quat::IDENTITY, Vec3::new(-0.9, 20.6, 1.70)), // body strut L
-                Mat4::from_scale_rotation_translation(Vec3::new(0.22, 0.22, 1.3), Quat::IDENTITY, Vec3::new( 0.9, 20.6, 1.70)), // body strut R
-                Mat4::from_scale_rotation_translation(Vec3::new(2.5, 0.10, 0.20), Quat::IDENTITY, Vec3::new(0.0, 16.8, 2.30)),  // prop
+                Mat4::from_scale_rotation_translation(Vec3::new(0.18, 0.44, 0.44), Quat::IDENTITY, Vec3::new(-1.78, 24.6, 0.52)),
+                Mat4::from_scale_rotation_translation(Vec3::new(0.18, 0.44, 0.44), Quat::IDENTITY, Vec3::new( 1.78, 24.6, 0.52)),
+                Mat4::from_scale_rotation_translation(Vec3::new(0.18, 0.44, 0.44), Quat::IDENTITY, Vec3::new(-1.78, 21.0, 0.52)),
+                Mat4::from_scale_rotation_translation(Vec3::new(0.18, 0.44, 0.44), Quat::IDENTITY, Vec3::new( 1.78, 21.0, 0.52)),
+                // Pier-head searchlight steel pedestals (at y = -33.6, x = +-3.25)
+                Mat4::from_scale_rotation_translation(Vec3::new(0.16, 0.16, 1.25), Quat::IDENTITY, Vec3::new(-3.25, -33.6, 1.54)),
+                Mat4::from_scale_rotation_translation(Vec3::new(0.16, 0.16, 1.25), Quat::IDENTITY, Vec3::new( 3.25, -33.6, 1.54)),
+                // Dockside washdown pump hydrant on left pier edge (y = -8.5, x = -3.45)
+                Mat4::from_scale_rotation_translation(Vec3::new(0.22, 0.22, 0.56), Quat::IDENTITY, Vec3::new(-3.45, -8.5, 1.20)),
+                Mat4::from_scale_rotation_translation(Vec3::new(0.32, 0.10, 0.10), Quat::from_rotation_y(-0.45), Vec3::new(-3.62, -8.5, 1.44)),
             ],
         ));
 
-        // 5. Photorealistic CC0 Poly Haven glTF street lamps & lakeside props
-        let mut lamp_inst = Vec::with_capacity(20);
+        // 4. Authentic CC0 `modular_wooden_pier` timber sections (deck top aligned to ENU z = 0.92 m, pilings down to -2.68 m)
+        // Local bake centers each 2.51m x 3.38m section and places plank top at local z = 0.0.
+        let pier_bake = Mat4::from_translation(Vec3::new(-0.975, -2.648, 1.355));
+        let mut pier_sec2 = Vec::new();
+        let mut pier_sec3 = Vec::new();
+        let mut pier_end = Vec::new();
+        let n_bays = 14usize;
+        for b in 0..n_bays {
+            let y = -32.4 + b as f32 * 3.34;
+            for sx in [-1.76f32, 1.76] {
+                let m = Mat4::from_scale_rotation_translation(Vec3::new(1.42, 1.01, 1.0), Quat::IDENTITY, Vec3::new(sx, y, 0.92));
+                if b == 0 {
+                    pier_end.push(m);
+                } else if b % 2 == 0 {
+                    pier_sec2.push(m);
+                } else {
+                    pier_sec3.push(m);
+                }
+            }
+        }
+        add_gltf_kit_meshes(
+            &mut sc,
+            "modular_wooden_pier/modular_wooden_pier_1k.gltf",
+            "pier",
+            &[
+                (2, pier_bake, pier_end, None),
+                (3, pier_bake, pier_sec2, None),
+                (4, pier_bake, pier_sec3, None),
+            ],
+            false,
+        );
+
+        // 5. Architectural Steel-Truss Lakeside Hangar (`hangar/lakeside_hangar.gltf`)
+        add_gltf_instanced(&mut sc, "hangar/lakeside_hangar.gltf", vec![
+            Mat4::from_translation(Vec3::new(0.0, 28.0, 0.40)),
+        ]);
+
+        // 6. Two Showroom DHC-2 Bush Floatplanes (`seaplane/bush_seaplane.gltf`):
+        //    #1 parked on beaching dolly at hangar threshold; #2 moored on the lake left of the pier!
+        add_gltf_instanced(&mut sc, "seaplane/bush_seaplane.gltf", vec![
+            Mat4::from_translation(Vec3::new(0.0, 22.8, 0.62)),
+            Mat4::from_scale_rotation_translation(Vec3::ONE, Quat::from_rotation_z(0.32), Vec3::new(-13.8, -20.5, -0.20)),
+        ]);
+
+        // 7. Photorealistic CC0 Poly Haven Lamps, Searchlights & Maintenance Props
+        // 20 cast-iron street lamps lining the wooden pier
+        let mut lamp_inst = Vec::with_capacity(N_PIER_LAMPS);
         for k in 0..10 {
-            let y = -32.0 + k as f32 * 4.6;
-            for x in [-3.35f32, 3.35] {
+            let y = -31.8 + k as f32 * 4.65;
+            for x in [-3.30f32, 3.30] {
                 lamp_inst.push(Mat4::from_scale_rotation_translation(Vec3::splat(0.95), Quat::IDENTITY, Vec3::new(x, y, 0.92)));
             }
         }
         add_gltf_instanced(&mut sc, "street_lamp_01/street_lamp_01_1k.gltf", lamp_inst);
 
-        // Fuel propane tanks beside the left hangar wall
-        add_gltf_instanced(&mut sc, "propane_tank/propane_tank_1k.gltf", vec![
-            Mat4::from_scale_rotation_translation(Vec3::splat(2.1), Quat::from_rotation_z(0.4), Vec3::new(-13.2, 20.5, 0.42)),
-            Mat4::from_scale_rotation_translation(Vec3::splat(2.1), Quat::from_rotation_z(-0.2), Vec3::new(-13.2, 22.8, 0.42)),
-            Mat4::from_scale_rotation_translation(Vec3::splat(1.9), Quat::from_rotation_z(1.1), Vec3::new(-15.0, 21.6, 0.42)),
+        // 6 hanging industrial high-bay pendant lamps suspended from the hangar's steel tie-beams
+        let mut pendant_inst = Vec::with_capacity(N_HANGAR_LAMPS);
+        for y in [20.5f32, 25.5, 30.5] {
+            for x in [-4.2f32, 4.2] {
+                pendant_inst.push(Mat4::from_translation(Vec3::new(x, y, 6.28)));
+            }
+        }
+        add_gltf_instanced(&mut sc, "hanging_industrial_lamp/hanging_industrial_lamp_1k.gltf", pendant_inst);
+
+        // 4 portable searchlights mounted on hangar header corners & pier-head pedestals
+        add_gltf_instanced(&mut sc, "portable_searchlight/portable_searchlight_1k.gltf", vec![
+            Mat4::from_scale_rotation_translation(Vec3::splat(2.6), Quat::from_rotation_z(0.2),  Vec3::new(-9.0, 17.6, 6.15)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(2.6), Quat::from_rotation_z(-0.2), Vec3::new( 9.0, 17.6, 6.15)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(2.4), Quat::from_rotation_z(2.9),  Vec3::new(-3.25, -33.6, 2.22)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(2.4), Quat::from_rotation_z(-2.9), Vec3::new( 3.25, -33.6, 2.22)),
         ]);
 
-        // Weathered barrels & wooden cargo crates on the apron & pier
+        // Aircraft maintenance tool carts, fuel propane tanks, barrels & cargo crates
+        add_gltf_instanced(&mut sc, "tool_cart/tool_cart_1k.gltf", vec![
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.15), Quat::from_rotation_z(0.55), Vec3::new(-7.4, 23.2, 0.41)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.15), Quat::from_rotation_z(-1.2), Vec3::new( 7.8, 25.0, 0.41)),
+        ]);
+        add_gltf_instanced(&mut sc, "propane_tank/propane_tank_1k.gltf", vec![
+            Mat4::from_scale_rotation_translation(Vec3::splat(2.0), Quat::from_rotation_z(0.4),  Vec3::new(-13.4, 21.0, 0.41)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(2.0), Quat::from_rotation_z(-0.2), Vec3::new(-13.4, 23.1, 0.41)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.85), Quat::from_rotation_z(1.1), Vec3::new(-14.9, 22.0, 0.41)),
+        ]);
         add_gltf_instanced(&mut sc, "Barrel_01/Barrel_01_1k.gltf", vec![
-            Mat4::from_scale_rotation_translation(Vec3::splat(1.1), Quat::from_rotation_z(0.3), Vec3::new(8.2, 16.5, 0.42)),
-            Mat4::from_scale_rotation_translation(Vec3::splat(1.1), Quat::from_rotation_z(1.7), Vec3::new(9.2, 17.1, 0.42)),
-            Mat4::from_scale_rotation_translation(Vec3::splat(1.1), Quat::from_rotation_z(0.8), Vec3::new(8.6, 17.9, 0.42)),
-            Mat4::from_scale_rotation_translation(Vec3::splat(1.0), Quat::from_rotation_z(0.5), Vec3::new(-8.3, 17.2, 0.42)),
-            Mat4::from_scale_rotation_translation(Vec3::splat(1.0), Quat::from_rotation_z(2.1), Vec3::new(-8.9, 18.4, 0.42)),
-            Mat4::from_scale_rotation_translation(Vec3::splat(1.0), Quat::from_rotation_z(0.2), Vec3::new(2.2, 4.0, 0.94)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.05), Quat::from_rotation_z(0.3), Vec3::new( 8.6, 19.4, 0.41)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.05), Quat::from_rotation_z(1.7), Vec3::new( 9.5, 20.0, 0.41)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.05), Quat::from_rotation_z(0.8), Vec3::new( 8.9, 20.8, 0.41)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.00), Quat::from_rotation_z(0.5), Vec3::new(-8.6, 19.6, 0.41)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(0.95), Quat::from_rotation_z(0.2), Vec3::new( 2.35, 3.8, 0.93)),
         ]);
         add_gltf_instanced(&mut sc, "wooden_crate_01/wooden_crate_01_1k.gltf", vec![
-            Mat4::from_scale_rotation_translation(Vec3::splat(1.2), Quat::from_rotation_z(0.2), Vec3::new(-7.6, 20.5, 0.42)),
-            Mat4::from_scale_rotation_translation(Vec3::splat(1.1), Quat::from_rotation_z(-0.35), Vec3::new(-7.2, 22.1, 0.42)),
-            Mat4::from_scale_rotation_translation(Vec3::splat(1.15), Quat::from_rotation_z(0.1), Vec3::new(7.4, 21.0, 0.42)),
-            Mat4::from_scale_rotation_translation(Vec3::splat(1.0), Quat::from_rotation_z(-0.15), Vec3::new(-2.1, -6.0, 0.94)),
-            Mat4::from_scale_rotation_translation(Vec3::splat(0.9), Quat::from_rotation_z(0.45), Vec3::new(-1.8, -4.6, 0.94)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.15), Quat::from_rotation_z(0.2),   Vec3::new(-8.2, 21.4, 0.41)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.05), Quat::from_rotation_z(-0.35), Vec3::new(-7.9, 22.3, 0.41)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.10), Quat::from_rotation_z(0.12),  Vec3::new( 8.2, 22.4, 0.41)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(0.95), Quat::from_rotation_z(-0.15), Vec3::new(-2.25, -5.2, 0.93)),
+            Mat4::from_scale_rotation_translation(Vec3::splat(0.88), Quat::from_rotation_z(0.42),  Vec3::new(-2.05, -3.9, 0.93)),
         ]);
 
-        // Mossy rocks pushed outward left/right along the shoreline (keep hangar entrance & pier clear)
+        // 8. Individual CC0 `rock_moss_set_01` boulders strictly along outer rocky banks (|x| >= 23 m -> ZERO overlap with buoys or pier!)
         let mut rock_rng = Rng::new(777);
-        let mut rock_inst = Vec::with_capacity(18);
-        for k in 0..18 {
-            let x = if k < 9 { rock_rng.range(-58.0, -24.0) } else { rock_rng.range(24.0, 58.0) };
-            let y = 6.0 + (x * 0.032).sin() * 6.5 + (x * 0.071).cos() * 2.5 + rock_rng.range(-2.0, 2.5);
-            let z = terrain_height(x, y).max(-0.2);
-            let s = rock_rng.range(1.2, 2.8);
-            rock_inst.push(Mat4::from_scale_rotation_translation(
-                Vec3::new(s, s * rock_rng.range(0.8, 1.2), s * 0.8),
+        let mut rock_bins: [Vec<Mat4>; 6] = Default::default();
+        for k in 0..54 {
+            let x = if k < 27 { rock_rng.range(-78.0, -23.5) } else { rock_rng.range(23.5, 78.0) };
+            let cove = ((x / 65.0).powi(2)).min(1.6) * -7.5;
+            let shore_y = 8.5 + cove + (x * 0.035).sin() * 4.2 + (x * 0.082).cos() * 1.8;
+            let y = shore_y + rock_rng.range(-2.2, 4.5);
+            let z = terrain_height(x, y);
+            let s = rock_rng.range(1.0, 2.2);
+            rock_bins[k % 6].push(Mat4::from_scale_rotation_translation(
+                Vec3::new(s, s * rock_rng.range(0.82, 1.18), s * rock_rng.range(0.75, 1.05)),
                 Quat::from_rotation_z(rock_rng.range(0.0, std::f32::consts::TAU)),
-                Vec3::new(x, y, z - 0.15),
+                Vec3::new(x, y, z - 0.12),
             ));
         }
-        add_gltf_instanced(&mut sc, "rock_moss_set_01/rock_moss_set_01_1k.gltf", rock_inst);
+        let rock_picks: Vec<_> = (0..6).map(|mi| (mi, Mat4::IDENTITY, rock_bins[mi].clone(), None)).collect();
+        add_gltf_kit_meshes(&mut sc, "rock_moss_set_01/rock_moss_set_01_1k.gltf", "shore_rock", &rock_picks, false);
 
-        // 6. 2,400 instanced alpha-cut pine trees across surrounding hills (deterministic PRNG)
-        let (trv, tri, bv, bi) = pine_tree_mesh();
+        // 9. Individual CC0 `shrub_02` foliage underbrush along shoreline boulders & treeline
+        let mut shrub_rng = Rng::new(1414);
+        let mut shrub_bins: [Vec<Mat4>; 4] = Default::default();
+        for k in 0..112 {
+            let x = if k % 2 == 0 { shrub_rng.range(-85.0, -20.5) } else { shrub_rng.range(20.5, 85.0) };
+            let y = shrub_rng.range(4.0, 68.0);
+            let z = terrain_height(x, y);
+            if z < 0.45 { continue; }
+            let s = shrub_rng.range(0.9, 1.75);
+            shrub_bins[k % 4].push(Mat4::from_scale_rotation_translation(
+                Vec3::new(s, s, s * shrub_rng.range(0.85, 1.15)),
+                Quat::from_rotation_z(shrub_rng.range(0.0, std::f32::consts::TAU)),
+                Vec3::new(x, y, z - 0.05),
+            ));
+        }
+        // Preserve each shrub's upright glTF rotation (`-90 deg` / variant pose without gallery X offset)
+        let shrub_rot = Mat4::from_quat(Quat::from_xyzw(0.10, -0.71, 0.0, 0.70).normalize());
+        let shrub_picks: Vec<_> = (0..4).map(|mi| (mi, shrub_rot, shrub_bins[mi].clone(), None)).collect();
+        add_gltf_kit_meshes(&mut sc, "shrub_02/shrub_02_1k.gltf", "shrub", &shrub_picks, true);
+
+        // 10. Royalty-Free Oak Forest (`oak_trees/oak_trees.gltf`: mature `oak_tall` + under-canopy `oak_sapling`)
         let mut rng = Rng::new(20261219);
-        let mut tree_inst = Vec::with_capacity(2400);
-        let mut tree_cols = Vec::with_capacity(2400);
-        for _ in 0..2400 {
-            let mut x = rng.range(-190.0, 190.0);
-            let mut y = rng.range(12.0, 195.0);
-            // Keep hangar bay & apron clear
-            if x.abs() < 26.0 && y < 56.0 {
-                x = if x < 0.0 { x - 28.0 } else { x + 28.0 };
+        let mut oak_tall_inst = Vec::with_capacity(340);
+        let mut oak_tall_cols = Vec::with_capacity(340);
+        let mut oak_sap_inst = Vec::with_capacity(200);
+        let mut oak_sap_cols = Vec::with_capacity(200);
+
+        for _ in 0..380 {
+            let mut x = rng.range(-195.0, 195.0);
+            let mut y = rng.range(10.0, 185.0);
+            // Keep hangar bay, apron & front sightlines clear
+            if x.abs() < 28.0 && y < 56.0 {
+                x = if x < 0.0 { x - 29.0 } else { x + 29.0 };
                 y += 10.0;
             }
             let z = terrain_height(x, y);
-            if z < 0.8 { continue; }
-            let sc_h = rng.range(0.95, 2.05);
-            let sc_w = rng.range(0.85, 1.40);
-            tree_inst.push(Mat4::from_scale_rotation_translation(
-                Vec3::new(sc_w, sc_w, sc_h),
-                Quat::from_rotation_z(rng.range(0.0, std::f32::consts::TAU)),
-                Vec3::new(x, y, z - 0.15),
-            ));
-            let tint = rng.range(0.82, 1.18);
-            tree_cols.push([tint * 0.94, tint * 1.04, tint * 0.90]);
+            if z < 0.75 { continue; }
+            let sc_h = rng.range(0.75, 1.32);
+            let sc_w = sc_h * rng.range(0.88, 1.15);
+            let tilt = Quat::from_rotation_x(rng.range(-0.04, 0.04)) * Quat::from_rotation_y(rng.range(-0.04, 0.04));
+            let rot = Quat::from_rotation_z(rng.range(0.0, std::f32::consts::TAU)) * tilt;
+            oak_tall_inst.push(Mat4::from_scale_rotation_translation(Vec3::new(sc_w, sc_w, sc_h), rot, Vec3::new(x, y, z - 0.20)));
+            let tint = rng.range(0.82, 1.14);
+            // Natural oak foliage variation (deep forest green + subtle warm late-summer olive tones)
+            oak_tall_cols.push([tint * rng.range(0.92, 1.08), tint * rng.range(0.96, 1.06), tint * rng.range(0.84, 0.96)]);
         }
-        let mut trunks = Part::new("forest_trunks", trv, tri, Material { base: [1.0; 4], image: Some(11), roughness: 0.0, ..Default::default() }, tree_inst.clone());
-        trunks.icol = Some(tree_cols.clone());
-        sc.parts.push(trunks);
-        let mut trees = Part::new(
-            "forest_boughs", bv, bi,
-            Material { base: [0.68, 1.0, 0.72, 1.0], image: Some(10), cut: 0.40, double: true, roughness: 0.0, ..Default::default() },
-            tree_inst,
-        );
-        trees.icol = Some(tree_cols);
-        sc.parts.push(trees);
 
-        // 7. 3 GPU-skinned windsocks swaying along the pier & apron
+        for _ in 0..220 {
+            let mut x = rng.range(-155.0, 155.0);
+            let y = rng.range(6.0, 130.0);
+            if x.abs() < 25.0 && y < 52.0 {
+                x = if x < 0.0 { x - 26.0 } else { x + 26.0 };
+            }
+            let z = terrain_height(x, y);
+            if z < 0.55 { continue; }
+            let s = rng.range(1.3, 2.7);
+            let rot = Quat::from_rotation_z(rng.range(0.0, std::f32::consts::TAU));
+            oak_sap_inst.push(Mat4::from_scale_rotation_translation(Vec3::splat(s), rot, Vec3::new(x, y, z - 0.10)));
+            let tint = rng.range(0.85, 1.15);
+            oak_sap_cols.push([tint * 0.96, tint * 1.04, tint * 0.88]);
+        }
+
+        add_gltf_kit_meshes(
+            &mut sc,
+            "oak_trees/oak_trees.gltf",
+            "oak",
+            &[
+                (0, Mat4::IDENTITY, oak_sap_inst, Some(oak_sap_cols)),
+                (1, Mat4::IDENTITY, oak_tall_inst, Some(oak_tall_cols)),
+            ],
+            true,
+        );
+
+        // 11. Three Complete Windsock Masts + GPU-Skinned Swaying Aviation Windsocks
+        let (mv_apron, mi_apron) = windsock_mast_mesh(5.40);
+        sc.parts.push(Part::new(
+            "windsock_masts_apron",
+            mv_apron,
+            mi_apron,
+            Material { base: [1.0; 4], metal: 0.45, roughness: 0.42, ..Default::default() },
+            vec![
+                Mat4::from_translation(Vec3::new(-18.0, 15.5, 0.40)),
+                Mat4::from_translation(Vec3::new( 18.0, 15.5, 0.40)),
+            ],
+        ));
+        let (mv_pier, mi_pier) = windsock_mast_mesh(3.48);
+        sc.parts.push(Part::new(
+            "windsock_mast_pier",
+            mv_pier,
+            mi_pier,
+            Material { base: [1.0; 4], metal: 0.45, roughness: 0.42, ..Default::default() },
+            vec![Mat4::from_translation(Vec3::new(3.25, -29.0, 0.92))],
+        ));
+
         let (wv_s, wi_s, skin, clip) = skinned_windsock();
         let sock_idx = sc.parts.len();
-        let sock_inst = vec![
-            Mat4::from_translation(Vec3::new(13.5, 18.0, 5.8)),
-            Mat4::from_translation(Vec3::new(-13.5, 18.0, 5.8)),
-            Mat4::from_translation(Vec3::new(3.6, -28.0, 4.4)),
-        ];
         sc.parts.push(Part::new(
-            "windsocks", wv_s, wi_s,
-            Material { base: [1.0; 4], double: true, ..Default::default() },
-            sock_inst,
+            "windsocks",
+            wv_s,
+            wi_s,
+            Material { base: [1.0; 4], roughness: 0.78, double: true, ..Default::default() },
+            vec![
+                Mat4::from_translation(Vec3::new(-18.0, 15.5, 5.80)),
+                Mat4::from_translation(Vec3::new( 18.0, 15.5, 5.80)),
+                Mat4::from_translation(Vec3::new( 3.25, -29.0, 4.40)),
+            ],
         ));
         sc.skins.push((sock_idx, skin.clone()));
         self.skin = Some(skin);
         self.clip = Some(clip);
 
-        // 8. Glowing lamp marker bulbs (updated every frame)
-        let n_lamps = 100usize;
-        let mut marks = Part::new("marks", sv, si, Material { base: [3.6, 3.6, 3.6, 1.0], unlit: true, ..Default::default() }, vec![Mat4::IDENTITY; n_lamps]);
-        marks.icol = Some(vec![[1.0, 0.72, 0.35]; n_lamps]);
+        // 12. 72 Floating Marine Channel Navigation Buoys strictly in open lake water (y = -108 .. -14.4, x = +-19.5)
+        let (bv_m, bi_m) = marine_buoy_mesh();
+        let mut buoy_cols = Vec::with_capacity(N_BUOYS);
+        for k in 0..N_BUOYS {
+            buoy_cols.push(if k % 2 == 0 { [0.14, 0.58, 0.78] } else { [0.82, 0.20, 0.12] });
+        }
+        let mut buoys_part = Part::new(
+            "channel_buoys",
+            bv_m,
+            bi_m,
+            Material { base: [1.0; 4], metal: 0.30, roughness: 0.42, ..Default::default() },
+            vec![Mat4::IDENTITY; N_BUOYS],
+        );
+        buoys_part.icol = Some(buoy_cols);
+        sc.parts.push(buoys_part);
+
+        // 13. Glowing lamp filaments & marine beacon lenses (per-instance color matched to light role!)
+        let mut mark_cols = Vec::with_capacity(N_MARKS);
+        for _ in 0..N_PIER_LAMPS { mark_cols.push([1.0, 0.70, 0.34]); }
+        for _ in 0..N_HANGAR_LAMPS { mark_cols.push([1.0, 0.76, 0.44]); }
+        for k in 0..N_BUOYS {
+            mark_cols.push(if k % 2 == 0 { [0.18, 0.85, 1.0] } else { [1.0, 0.30, 0.12] });
+        }
+        for _ in 0..N_SPOTS { mark_cols.push([1.15, 1.06, 0.90]); }
+        let mut marks = Part::new(
+            "marks",
+            sv,
+            si,
+            Material { base: [3.4, 3.4, 3.4, 1.0], unlit: true, ..Default::default() },
+            vec![Mat4::IDENTITY; N_MARKS],
+        );
+        marks.icol = Some(mark_cols);
         sc.parts.push(marks);
+        let _ = Prim { verts: vec![], idx: vec![], mat: Material::default() };
         sc
     }
 
     fn setup(&mut self, r: &mut Renderer) {
         self.socks = r.part("windsocks");
+        self.buoys = r.part("channel_buoys");
         self.marks = r.part("marks");
 
-        // Pier fountain water spray (refractive + soft + depth collision)
+        // Volumetric golden-lit evening clouds
+        r.set_clouds(Some(&evening_clouds()));
+
+        // Wind-animated shoreline grass along the flat cove banks (masked out of lake water, pier & tarmac apron)
+        let (clump_verts, clump_idx) = grass_clump();
+        let (gw, gh, g_orig) = (180u32, 120u32, [-90.0f32, -70.0f32]);
+        let g_data: Vec<u8> = (0..gh)
+            .flat_map(|j| (0..gw).map(move |i| (i, j)))
+            .map(|(i, j)| {
+                let x = g_orig[0] + i as f32 + 0.5;
+                let y = -(g_orig[1] + j as f32 + 0.5);
+                let z = terrain_height(x, y);
+                let on_apron = x.abs() < 21.5 && y > 9.0 && y < 44.0;
+                if on_apron || !(0.28..1.65).contains(&z) { 255 } else { 0 }
+            })
+            .collect();
+        r.set_grass(Some(&GrassField {
+            clump_verts,
+            clump_idx,
+            ground: 0.36,
+            mask: Some(GrassMask { data: g_data, w: gw, h: gh, origin: g_orig, size: [gw as f32, gh as f32] }),
+            strip: None,
+            height: None,
+        }));
+
+        // Dockside washdown water pump jet arcing cleanly over the open lake water (sparkling white/cyan spray + mist)
         let spray = r.add_particles(
             4096,
-            Look { size: [0.10, 0.24], color: [[0.85, 0.92, 1.0, 0.65], [0.6, 0.72, 0.9, 0.0]], lit: 0.9, soft: 0.35, refract: 0.75, ..Default::default() },
-            Forces { accel: [0.0, 0.0, -9.81], wind: [1.2, 0.4, 0.0], drag: 0.3, floor: Some((0.0, 0.0)), ..Default::default() },
+            Look {
+                size: [0.055, 0.095],
+                color: [[1.15, 1.25, 1.40, 0.48], [0.85, 0.95, 1.05, 0.0]],
+                stretch: 0.022,
+                lit: 1.0,
+                soft: 0.40,
+                refract: 0.0,
+                ..Default::default()
+            },
+            Forces { accel: [0.0, 0.0, -9.81], wind: [1.1, 0.4, 0.0], drag: 0.25, floor: Some((0.0, 0.0)), ..Default::default() },
         );
-        r.set_particle_depth_collision(spray, 0.45);
+        r.set_particle_depth_collision(spray, 0.35);
         self.spray = Some(spray);
 
-        // Hangar exhaust smoke plume (back-to-front GPU bitonic depth sorting)
+        let mist = r.add_particles(
+            1024,
+            Look {
+                size: [0.35, 1.45],
+                color: [[0.85, 0.90, 0.96, 0.06], [0.80, 0.86, 0.94, 0.0]],
+                lit: 0.85,
+                soft: 0.65,
+                ..Default::default()
+            },
+            Forces { accel: [0.0, 0.0, 0.25], wind: [1.2, 0.4, 0.0], drag: 1.8, ..Default::default() },
+        );
+        self.mist = Some(mist);
+
+        // Auxiliary generator chimney exhaust smoke plume (GPU bitonic back-to-front depth sorting)
         let smoke = r.add_particles(
             1024,
-            Look { size: [0.8, 3.4], color: [[0.75, 0.48, 0.32, 0.38], [0.20, 0.22, 0.30, 0.0]], lit: 0.75, soft: 0.55, ..Default::default() },
-            Forces { accel: [0.0, 0.0, 1.0], wind: [1.8, 0.5, 0.0], drag: 0.55, ..Default::default() },
+            Look {
+                size: [0.55, 2.8],
+                color: [[0.62, 0.54, 0.50, 0.22], [0.24, 0.26, 0.34, 0.0]],
+                lit: 0.80,
+                soft: 0.65,
+                ..Default::default()
+            },
+            Forces { accel: [0.0, 0.0, 0.85], wind: [1.6, 0.45, 0.0], drag: 0.55, ..Default::default() },
         );
         r.set_particle_sort(smoke, true);
         self.smoke = Some(smoke);
@@ -838,76 +1125,123 @@ impl Demo for DuskHangar {
 
     fn update(&mut self, r: &mut Renderer, _t_wall: f32) -> View {
         let t = self.frame_k as f32 * DT;
-        r.water = [t, 2.8, 1.2];
+        r.water = [t, 2.6, 1.1];
 
-        // Animate 3-bone GPU-skinned windsocks
+        // Animate 3-bone GPU-skinned aviation windsocks
         if let (Some(id), Some(sk), Some(cl)) = (self.socks, &self.skin, &self.clip) {
             sk.pose(Some(cl), t, true, &mut self.joints);
             r.update_joints(id, &self.joints);
         }
 
-        // Dynamic lights: 20 warm pier lamps + 76 lakeside/runway guide lights + 4 shadowed rotating spotlights
+        // Dynamic lights (102 total): 20 pier streetlamps + 6 hangar pendants + 72 open-water channel buoys + 4 shadowed searchlights
         self.lights.clear();
+        self.buoy_mats.clear();
         self.mark_mats.clear();
+
+        // 1) 20 warm cast-iron pier streetlamps (lantern glass center at z = 0.92 + 3.55*0.95 = 4.29 m)
         for k in 0..10 {
-            let y = -32.0 + k as f32 * 4.6;
-            for x in [-3.4f32, 3.4] {
-                let p = Vec3::new(x, y, 4.35);
-                self.lights.push(Light { pos: p.into(), color: [1.0, 0.68, 0.30], intensity: 22.0, range: 18.0, spot: None, shadow: false });
-                self.mark_mats.push(Mat4::from_scale_rotation_translation(Vec3::splat(0.24), Quat::IDENTITY, p));
+            let y = -31.8 + k as f32 * 4.65;
+            for x in [-3.30f32, 3.30] {
+                let p = Vec3::new(x, y, 4.26);
+                self.lights.push(Light { pos: p.into(), color: [1.0, 0.68, 0.30], intensity: 18.0, range: 17.0, spot: None, shadow: false });
+                self.mark_mats.push(Mat4::from_scale_rotation_translation(Vec3::splat(0.085), Quat::IDENTITY, p));
             }
         }
-        for k in 0..76 {
+
+        // 2) 6 warm industrial high-bay pendant lamps illuminating the bush floatplane inside the hangar
+        for y in [20.5f32, 25.5, 30.5] {
+            for x in [-4.2f32, 4.2] {
+                let p = Vec3::new(x, y, 5.02);
+                self.lights.push(Light { pos: p.into(), color: [1.0, 0.74, 0.40], intensity: 28.0, range: 18.0, spot: None, shadow: false });
+                self.mark_mats.push(Mat4::from_scale_rotation_translation(Vec3::splat(0.09), Quat::IDENTITY, p));
+            }
+        }
+
+        // 3) 72 floating marine channel buoys strictly out in open lake water (y = -108.0 .. -14.5, x = +-19.5)
+        for k in 0..N_BUOYS {
             let row = k % 2;
             let i = k / 2;
-            let x = if row == 0 { -22.0 - (i as f32 * 0.4) } else { 22.0 + (i as f32 * 0.4) };
-            let y = -48.0 + i as f32 * 2.8;
-            let p = Vec3::new(x, y, 0.9 + (t * 2.0 + k as f32 * 0.5).sin() * 0.12);
-            let col = if row == 0 { [0.22, 0.72, 1.0] } else { [1.0, 0.36, 0.18] };
-            self.lights.push(Light { pos: p.into(), color: col, intensity: 10.0, range: 12.0, spot: None, shadow: false });
-            self.mark_mats.push(Mat4::from_scale_rotation_translation(Vec3::splat(0.16), Quat::IDENTITY, p));
+            let x = if row == 0 { -19.5 - (i as f32 * 0.12) } else { 19.5 + (i as f32 * 0.12) };
+            let y = -108.0 + i as f32 * 2.65;
+            let phase = t * 1.85 + k as f32 * 0.65;
+            let bob_z = phase.sin() * 0.055;
+            let tilt = Quat::from_euler_approx(0.0, (phase * 0.8).cos() * 0.045);
+            self.buoy_mats.push(Mat4::from_scale_rotation_translation(Vec3::ONE, tilt, Vec3::new(x, y, bob_z)));
+
+            let beacon_p = Vec3::new(x, y, bob_z + 0.90);
+            let col = if row == 0 { [0.16, 0.78, 1.0] } else { [1.0, 0.30, 0.12] };
+            self.lights.push(Light { pos: beacon_p.into(), color: col, intensity: 8.5, range: 11.5, spot: None, shadow: false });
+            self.mark_mats.push(Mat4::from_scale_rotation_translation(Vec3::splat(0.095), Quat::IDENTITY, beacon_p));
         }
-        for s in 0..4 {
+
+        // 4) 4 shadowed sweeping searchlights mounted on `portable_searchlight` 3D fixtures
+        for s in 0..N_SPOTS {
             let pos = match s {
-                0 => Vec3::new(-9.0, 19.0, 5.2),
-                1 => Vec3::new( 9.0, 19.0, 5.2),
-                2 => Vec3::new(-3.2, -32.0, 4.6),
-                _ => Vec3::new( 3.2, -32.0, 4.6),
+                0 => Vec3::new(-9.0, 17.45, 6.18),
+                1 => Vec3::new( 9.0, 17.45, 6.18),
+                2 => Vec3::new(-3.25, -33.75, 2.25),
+                _ => Vec3::new( 3.25, -33.75, 2.25),
             };
-            let sweep = (t * 0.55 + s as f32 * 1.4).sin() * 0.48;
-            let base_dir = if s < 2 { Vec3::new(sweep.sin(), -1.0, -0.26) } else { Vec3::new(sweep.sin(), 1.0, -0.24) };
+            let sweep = (t * 0.52 + s as f32 * 1.4).sin() * 0.44;
+            let base_dir = if s < 2 {
+                Vec3::new(sweep.sin() * 0.8, -1.0, -0.28)
+            } else {
+                Vec3::new(sweep.sin() * 0.8, 1.0, -0.18)
+            };
             self.lights.push(Light {
                 pos: pos.into(),
-                color: [1.0, 0.92, 0.78],
-                intensity: 340.0,
+                color: [1.0, 0.93, 0.80],
+                intensity: 320.0,
                 range: 75.0,
                 spot: Some(Spot { dir: base_dir.normalize().into(), inner: 0.14, outer: 0.30 }),
                 shadow: true,
             });
-        }
-        r.set_lights(&self.lights);
-        if let Some(id) = self.marks {
-            if !self.mark_mats.is_empty() { r.update_instances(id, 0, &self.mark_mats); }
+            self.mark_mats.push(Mat4::from_scale_rotation_translation(Vec3::splat(0.08), Quat::IDENTITY, pos));
         }
 
-        // Deterministic fixed-seed particle spawns
+        r.set_lights(&self.lights);
+        if let Some(id) = self.buoys {
+            r.update_instances(id, 0, &self.buoy_mats);
+        }
+        if let Some(id) = self.marks {
+            r.update_instances(id, 0, &self.mark_mats);
+        }
+
+        // Deterministic fixed-seed dockside water pump jet & splash mist over the lake
         if let Some(sp) = self.spray {
-            let mut batch = Vec::with_capacity(16);
-            for j in 0..16 {
+            let mut batch = Vec::with_capacity(14);
+            for j in 0..14 {
                 let a = (self.frame_k * 13 + j * 37) as f32 * 0.19;
                 batch.push(Spawn {
-                    pos: [-6.8, 12.0, 1.0],
-                    vel: [2.2 + a.cos() * 1.1, a.sin() * 1.4, 6.2 + (a * 1.7).sin() * 0.8],
-                    life: 1.6,
-                    size: 1.0,
+                    pos: [-3.75, -8.5, 1.46],
+                    vel: [-4.6 + a.cos() * 0.28, -1.8 + a.sin() * 0.28, 3.8 + (a * 1.7).sin() * 0.22],
+                    life: 1.25,
+                    size: 0.85 + (j % 4) as f32 * 0.12,
                 });
             }
             r.emit_particles(sp, &batch);
         }
+        if let Some(ms) = self.mist {
+            if self.frame_k % 2 == 0 {
+                let a = self.frame_k as f32 * 0.23;
+                r.emit_particles(ms, &[Spawn {
+                    pos: [-8.4 + a.cos() * 0.5, -10.3 + a.sin() * 0.5, 0.18],
+                    vel: [0.5, 0.2, 0.35],
+                    life: 2.2,
+                    size: 1.0,
+                }]);
+            }
+        }
+        // Chimney exhaust smoke emerging cleanly from the top of the generator exhaust pipe (12.75, 23.0, 6.88)
         if let Some(sm) = self.smoke {
             if self.frame_k % 2 == 0 {
-                let a = self.frame_k as f32 * 0.11;
-                r.emit_particles(sm, &[Spawn { pos: [9.8, 22.0, 2.2], vel: [0.9 + a.cos() * 0.25, -0.4, 1.1], life: 4.0, size: 1.0 }]);
+                let a = self.frame_k as f32 * 0.13;
+                r.emit_particles(sm, &[Spawn {
+                    pos: [12.75, 23.0, 6.88],
+                    vel: [0.75 + a.cos() * 0.18, 0.22 + a.sin() * 0.12, 1.05],
+                    life: 4.2,
+                    size: 1.0,
+                }]);
             }
         }
         r.advance_particles(DT);
@@ -1010,8 +1344,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let vw = demo.update(&mut r, k as f32 * DT);
             let save_path = cfg.save_prefix.as_ref().and_then(|pfx| match k {
                 180 => Some(std::path::PathBuf::from(format!("{pfx}_a.png"))),
-                580 => Some(std::path::PathBuf::from(format!("{pfx}_b.png"))),
-                940 => None,
+                560 => Some(std::path::PathBuf::from(format!("{pfx}_b.png"))),
                 860 => Some(std::path::PathBuf::from(format!("{pfx}_c.png"))),
                 _ => None,
             });

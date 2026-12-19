@@ -1,0 +1,393 @@
+{
+  "asset": {
+    "generator": "Khronos glTF Blender I/O v5.3.43",
+    "version": "2.0"
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "name": "Scene",
+      "nodes": [
+        0,
+        1
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "mesh": 0,
+      "name": "oak_sapling"
+    },
+    {
+      "mesh": 1,
+      "name": "oak_tall"
+    }
+  ],
+  "materials": [
+    {
+      "doubleSided": true,
+      "name": "oak_bark_pbr",
+      "normalTexture": {
+        "index": 0
+      },
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 1
+        },
+        "metallicFactor": 0,
+        "metallicRoughnessTexture": {
+          "index": 2
+        }
+      }
+    },
+    {
+      "alphaMode": "MASK",
+      "doubleSided": true,
+      "name": "oak_leaves_pbr",
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 3
+        },
+        "metallicFactor": 0,
+        "roughnessFactor": 0.8500000238418579
+      },
+      "alphaCutoff": 0.28
+    }
+  ],
+  "meshes": [
+    {
+      "name": "oak_sapling",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TEXCOORD_0": 2
+          },
+          "indices": 3,
+          "material": 0
+        },
+        {
+          "attributes": {
+            "POSITION": 4,
+            "NORMAL": 5,
+            "TEXCOORD_0": 6
+          },
+          "indices": 7,
+          "material": 1
+        }
+      ]
+    },
+    {
+      "name": "oak_tall",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 8,
+            "NORMAL": 9,
+            "TEXCOORD_0": 10
+          },
+          "indices": 11,
+          "material": 0
+        },
+        {
+          "attributes": {
+            "POSITION": 12,
+            "NORMAL": 13,
+            "TEXCOORD_0": 14
+          },
+          "indices": 15,
+          "material": 1
+        }
+      ]
+    }
+  ],
+  "textures": [
+    {
+      "sampler": 0,
+      "source": 0
+    },
+    {
+      "sampler": 0,
+      "source": 1
+    },
+    {
+      "sampler": 0,
+      "source": 2
+    },
+    {
+      "sampler": 0,
+      "source": 3
+    }
+  ],
+  "images": [
+    {
+      "mimeType": "image/jpeg",
+      "name": "bark_nor_gl",
+      "uri": "bark_nor_gl.jpg"
+    },
+    {
+      "mimeType": "image/jpeg",
+      "name": "bark_diff",
+      "uri": "bark_diff.jpg"
+    },
+    {
+      "mimeType": "image/png",
+      "name": "bark_arm",
+      "uri": "bark_arm.png"
+    },
+    {
+      "mimeType": "image/png",
+      "name": "oak_leaves_rgba",
+      "uri": "oak_leaves_rgba.png"
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "componentType": 5126,
+      "count": 4588,
+      "max": [
+        1.0712966918945312,
+        1.8601958751678467,
+        1.1580456495285034
+      ],
+      "min": [
+        -1.0021438598632812,
+        -0.0015374331269413233,
+        -0.9807440042495728
+      ],
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5126,
+      "count": 4588,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 2,
+      "componentType": 5126,
+      "count": 4588,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 3,
+      "componentType": 5123,
+      "count": 13944,
+      "type": "SCALAR"
+    },
+    {
+      "bufferView": 4,
+      "componentType": 5126,
+      "count": 4020,
+      "max": [
+        1.2752604484558105,
+        2.047835350036621,
+        1.3109335899353027
+      ],
+      "min": [
+        -1.1876965761184692,
+        0.44064897298812866,
+        -1.253503680229187
+      ],
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 5,
+      "componentType": 5126,
+      "count": 4020,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 6,
+      "componentType": 5126,
+      "count": 4020,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 7,
+      "componentType": 5123,
+      "count": 6030,
+      "type": "SCALAR"
+    },
+    {
+      "bufferView": 8,
+      "componentType": 5126,
+      "count": 71601,
+      "max": [
+        4.439823150634766,
+        18.96923828125,
+        4.7168660163879395
+      ],
+      "min": [
+        -4.634635925292969,
+        5.220553398132324,
+        -4.536472797393799
+      ],
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 9,
+      "componentType": 5126,
+      "count": 71601,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 10,
+      "componentType": 5126,
+      "count": 71601,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 11,
+      "componentType": 5125,
+      "count": 93297,
+      "type": "SCALAR"
+    },
+    {
+      "bufferView": 12,
+      "componentType": 5126,
+      "count": 13452,
+      "max": [
+        4.732551574707031,
+        19.366365432739258,
+        5.114738464355469
+      ],
+      "min": [
+        -4.866365432739258,
+        5.036532402038574,
+        -4.858487606048584
+      ],
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 13,
+      "componentType": 5126,
+      "count": 13452,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 14,
+      "componentType": 5126,
+      "count": 13452,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 15,
+      "componentType": 5123,
+      "count": 20178,
+      "type": "SCALAR"
+    }
+  ],
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteLength": 55056,
+      "byteOffset": 0,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteLength": 55056,
+      "byteOffset": 55056,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteLength": 36704,
+      "byteOffset": 110112,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteLength": 27888,
+      "byteOffset": 146816,
+      "target": 34963
+    },
+    {
+      "buffer": 0,
+      "byteLength": 48240,
+      "byteOffset": 174704,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteLength": 48240,
+      "byteOffset": 222944,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteLength": 32160,
+      "byteOffset": 271184,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteLength": 12060,
+      "byteOffset": 303344,
+      "target": 34963
+    },
+    {
+      "buffer": 0,
+      "byteLength": 859212,
+      "byteOffset": 315404,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteLength": 859212,
+      "byteOffset": 1174616,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteLength": 572808,
+      "byteOffset": 2033828,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteLength": 373188,
+      "byteOffset": 2606636,
+      "target": 34963
+    },
+    {
+      "buffer": 0,
+      "byteLength": 161424,
+      "byteOffset": 2979824,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteLength": 161424,
+      "byteOffset": 3141248,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteLength": 107616,
+      "byteOffset": 3302672,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteLength": 40356,
+      "byteOffset": 3410288,
+      "target": 34963
+    }
+  ],
+  "samplers": [
+    {
+      "magFilter": 9729,
+      "minFilter": 9987
+    }
+  ],
+  "buffers": [
+    {
+      "byteLength": 3450644,
+      "uri": "oak_trees.bin"
+    }
+  ]
+}
