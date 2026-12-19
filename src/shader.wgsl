@@ -40,6 +40,8 @@ struct Frame {
   spot_vp: array<mat4x4<f32>, 4>, // spot shadow cameras
   atlas: vec4<f32>,  // (sun cell w / W, sun cell h / H, spot tile w / W, spot tile h / H)
   atlas2: vec4<f32>, // (spot row top / H, 1 / tile, 0, 0)
+  refl: vec4<f32>,   // reflected ground (albedo, z)
+  refl2: vec4<f32>,  // (single origin, mode: 0 sky only, 1 ground, 2 ground seen from the single origin)
 };
 // pos.w = range [m]; dir = unit spot direction, w = cos(outer) (-2 for a point light); col = colour x intensity, w = cos(inner)
 struct LightU { pos: vec4<f32>, dir: vec4<f32>, col: vec4<f32>, sh: vec4<f32> }; // sh = (shadow tile or -1, texel world size at 1 m, 0, 0)
@@ -433,6 +435,25 @@ fn sky_color(d: vec3<f32>) -> vec3<f32> {
   let disc = smoothstep(0.99935, 0.9997, s);
   col = mix(col, fr.sun_disc.rgb, disc * sqrt(fr.sun_disc.w) * (1.0 - 0.6 * fr.cloud.w));
   return col;
+}
+
+/// What a glossy surface at p reflects along R (unit): `sky` (the caller's sky radiance for R) or, for rays going down when
+/// `Renderer::set_reflections` has a ground, the lit ground where the ray meets it (painted by ext_ground). rough blurs the ground
+/// toward its plain lit colour. For shader extensions too (facade glass)
+fn refl_ground(p: vec3<f32>, R: vec3<f32>, rough: f32, sky: vec3<f32>) -> vec3<f32> {
+  if (fr.refl2.w < 0.5 || R.z > -1e-4) { return sky; }
+  let o = select(p, fr.refl2.xyz, fr.refl2.w > 1.5);
+  let h = fr.refl.w;
+  if (o.z <= h) { return sky; }
+  let H = o + R * ((h - o.z) / R.z);
+  let up = vec3<f32>(0.0, 0.0, 1.0);
+  let ndl = max(fr.sun_dir.z, 0.0);
+  let light = fr.sun_col.rgb * ndl * select(1.0, shadow_at(H, up), ndl > 0.0) + fr.hemi_sky.rgb;
+  let plain = fr.refl.rgb * (fr.sun_col.rgb * ndl + fr.hemi_sky.rgb) * 0.31830988618;
+  var g = mix(ext_ground(H.xy, fr.refl.rgb) * light * 0.31830988618, plain, clamp(rough * rough * 2.0, 0.0, 1.0));
+  g = fog_mix(g, H);
+  // the last few degrees above the horizon blend into the sky, as distant haze does
+  return mix(sky, g, smoothstep(0.0, 0.02, -R.z));
 }
 
 fn fog_mix(c: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
@@ -830,12 +851,12 @@ fn shade(i: VOut, ff: bool) -> vec4<f32> {
         let R = reflect(-V, n);
         let F_env = F0 + (max(vec3<f32>(1.0 - r), F0) - F0) * pow(1.0 - ndv, 5.0);
         if (fr.atlas2.z > 0.5) {
-          let prefiltered = textureSampleLevel(t_env, s_lin, R, r * 4.0).rgb;
+          let prefiltered = refl_ground(i.wpos, R, r, textureSampleLevel(t_env, s_lin, R, r * 4.0).rgb);
           let brdf = textureSampleLevel(t_brdf, s_lin, vec2<f32>(ndv, r), 0.0).rg;
           c += prefiltered * (F_env * brdf.x + brdf.y) * ao;
         } else {
           let env_s = mix(fr.hemi_gnd.rgb, mix(fr.horizon.rgb, fr.zenith.rgb, pow(clamp(R.z, 0.0, 1.0), 0.5)), smoothstep(-0.1, 0.15, R.z));
-          c += env_s * F_env * (1.0 - r * 0.5) * ao * 0.31830988618;
+          c += refl_ground(i.wpos, R, r, env_s * (1.0 - r * 0.5) * 0.31830988618) * F_env * ao;
         }
       }
     }

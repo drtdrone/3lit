@@ -29,6 +29,8 @@ pub(crate) struct FrameU {
     lights: [[[f32; 4]; 4]; MAX_LIGHTS], nlight: [f32; 4],
     /// Spot shadow cameras, and the shadow atlas layout: (sun cell width / W, sun cell height / H, spot tile / W, spot tile / H), (spot row top / H, 1 / tile, 0, 0)
     spot_vp: [[[f32; 4]; 4]; SPOT_SHADOWS], atlas: [f32; 4], atlas2: [f32; 4],
+    /// Reflections: (ground albedo, ground z), (single origin, mode 0 sky only / 1 ground / 2 ground from the single origin)
+    refl: [f32; 4], refl2: [f32; 4],
 }
 /// Shadowed spot lights per frame (tiles in the second row of the shadow atlas)
 pub const SPOT_SHADOWS: usize = 4;
@@ -211,6 +213,7 @@ pub struct Renderer {
     lights: Vec<crate::scene::Light>, n_dyn: usize, n_fix: usize, light_pick: Vec<(f32, u32)>,
     /// Cached fixed-light shadow maps and the fixed lights that have a layer (spot, `shadow`)
     fix: crate::passes::fixed_shadow::FixedShadows, fix_lights_shadowed: Vec<u32>,
+    refl: crate::scene::Reflections,
     /// Spot shadow pass: pipeline, per-tile camera buffer (256-byte slots, dynamic offset) and its bind group; spot_req = some light asks for shadows
     spot_pipe: wgpu::RenderPipeline, spot_buf: wgpu::Buffer, spot_bg: wgpu::BindGroup, spot_req: bool,
     /// Clustered Forward+ compute light culling pass and cluster tables (bound at group 0 bindings 21-22)
@@ -698,7 +701,7 @@ impl Renderer {
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.post.active(), &post);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), refl: Default::default(), light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -1437,6 +1440,9 @@ impl Renderer {
         self.fix.rev = u64::MAX;
         self.fix_lights_shadowed = lights.iter().enumerate().filter(|(_, l)| l.shadow && l.spot.is_some()).map(|(k, _)| k as u32).collect();
     }
+    /// What glossy surfaces reflect besides the sky (kept across scenes). The shader function `refl_ground` gives the same reflection to
+    /// shader extensions (for example a facade material)
+    pub fn set_reflections(&mut self, r: crate::scene::Reflections) { self.refl = r; }
     /// Cached fixed-light shadow layers still to draw (0 once the cache is complete)
     pub fn fixed_shadows_pending(&self) -> usize { if self.scene.as_ref().is_some_and(|sc| sc.rev != self.fix.rev) { self.fix_lights_shadowed.len() } else { self.fix.pending.len() } }
     pub fn set_lighting(&mut self, e: &Env) {
@@ -1502,6 +1508,9 @@ impl Renderer {
                 sc.frame_u.inv_vp = (v.view_proj.as_dmat4() * glam::DMat4::from_translation(v.eye.as_dvec3())).inverse().as_mat4().to_cols_array_2d();
                 sc.frame_u.cam = [v.eye.x, v.eye.y, v.eye.z, 1.0];
                 sc.frame_u.cam_fwd = [v.fwd.x, v.fwd.y, v.fwd.z, 0.0];
+                let (rg, ro) = (self.refl.ground, self.refl.single_origin);
+                sc.frame_u.refl = rg.map(|g| [g.albedo[0], g.albedo[1], g.albedo[2], g.z]).unwrap_or([0.0; 4]);
+                sc.frame_u.refl2 = match (rg, ro) { (None, _) => [0.0; 4], (Some(_), None) => [0.0, 0.0, 0.0, 1.0], (Some(_), Some(o)) => [o[0], o[1], o[2], 2.0] };
                 sc.spots = pick_lights(&mut sc.frame_u, &self.lights, self.n_dyn, self.n_fix, self.fix.size, &mut self.light_pick, v.eye, sc.spot_t, self.tune.shadows && self.spot_req, self.tune.light_clusters);
                 for k in 0..sc.spots as usize { self.queue.write_buffer(&self.spot_buf, 256 * k as u64, bytemuck::cast_slice(&sc.frame_u.spot_vp[k])); }
                 let kpx = self.rsize.1 as f32 / (2.0 * (v.fov_y * 0.5).tan());

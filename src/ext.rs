@@ -6,6 +6,8 @@
 //! fn ext_ground(p: vec2<f32>, d: vec3<f32>) -> vec3<f32>                            // paint onto the diffuse color of the outdoor ground material (p = world x, y)
 //! fn ext_surface(i: VOut, d: ptr<function, vec3<f32>>, a: ptr<function, f32>) -> bool // change diffuse color and alpha before lighting (false = transparent)
 //! fn ext_bare(p: vec2<f32>, fw: f32) -> f32                                         // 1 where grass does not grow (fw = pixel footprint in m)
+//!
+//! Extensions may call the renderer's `refl_ground(p, R, rough, sky)` for reflections of the ground (`Renderer::set_reflections`).
 //! ```
 //!
 //! - Material modes 0-5 belong to the renderer (default, tree leaves, tree bark, heightmap terrain, tree impostor, water). Extensions use 6 and up and branch with `mmode()`.

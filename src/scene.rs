@@ -78,6 +78,21 @@ pub struct Part { pub name: String, pub prims: Vec<Prim>, pub instances: Vec<Mat
 pub struct Light { pub pos: [f32; 3], pub color: [f32; 3], pub intensity: f32, pub range: f32, pub spot: Option<Spot>,
     /// Spot lights only: cast shadows (up to 4 shadowed spots per frame, the ones giving the most light at the camera; cones wider than about 150° are clipped to that)
     pub shadow: bool }
+/// Reflections of the surroundings in glossy surfaces (`Renderer::set_reflections`). Without them, glossy surfaces reflect only the sky.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Reflections {
+    /// Ground plane seen in reflections: a reflected ray going down from the surface point hits the plane and shows the ground there,
+    /// painted by the shader extension's `ext_ground` and lit by the sun (with shadows) and the sky. Because the ray starts at the
+    /// surface point, near ground moves with the right parallax as the eye moves (unlike a reflection looked up by direction only)
+    pub ground: Option<ReflGround>,
+    /// Comparison only: start every reflected ray at this one point instead of the surface point, as one infinite-distance
+    /// cubemap captured there would show it (the reflection then does not move with the eye)
+    pub single_origin: Option<[f32; 3]>,
+}
+/// Flat ground for `Reflections::ground`: height \[m\] and diffuse colour (linear) before `ext_ground` paints it
+#[derive(Clone, Copy, Debug)]
+pub struct ReflGround { pub z: f32, pub albedo: [f32; 3] }
+
 /// Spot cone: `dir` points where the light shines (ENU, need not be unit length), `outer` is the half angle where light ends,
 /// `inner` the half angle where it starts to fade \[rad\]
 #[derive(Clone, Copy, Debug)]
