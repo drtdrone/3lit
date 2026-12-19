@@ -3,6 +3,7 @@ pub mod graph;
 pub(crate) mod impostor;
 pub(crate) mod mip;
 pub(crate) mod bundle;
+pub(crate) mod fixed_shadow;
 pub(crate) mod half_res;
 pub(crate) mod ibl;
 pub(crate) mod lights;

@@ -79,6 +79,9 @@ struct Mat {
 @group(0) @binding(23) var<storage, read> joints: array<mat4x4<f32>>;
 @group(0) @binding(24) var t_env: texture_cube<f32>;
 @group(0) @binding(25) var t_brdf: texture_2d<f32>;
+/// Cached shadow maps of fixed lights (one layer per light) and their light cameras (Renderer::set_fixed_lights)
+@group(0) @binding(26) var t_fix: texture_depth_2d_array;
+@group(0) @binding(27) var<storage, read> fix_vp: array<mat4x4<f32>>;
 
 const CLUSTER_X: u32 = 16u;
 const CLUSTER_Y: u32 = 9u;
@@ -604,6 +607,25 @@ fn spot_shadow(k: i32, p: vec3<f32>, n: vec3<f32>, texel: f32) -> f32 {
   return s / 9.0;
 }
 
+/// Irradiance (sun scale) below which a fixed light skips its shadow lookup, and above which it takes the 3×3 average
+const FIX_SHADOW_MIN: f32 = 0.02;
+const FIX_SHADOW_WIDE: f32 = 0.3;
+/// Fixed-light shadow in the light's cached layer: 3×3 comparison average, or one filtered tap when `wide` is false
+fn fixed_shadow(k: i32, p: vec3<f32>, n: vec3<f32>, texel: f32, wide: bool) -> f32 {
+  let q = fix_vp[k] * vec4<f32>(p + n * texel * 1.5, 1.0);
+  if (q.w <= 0.0) { return 1.0; }
+  let c = q.xyz / q.w;
+  let uv = vec2<f32>(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
+  let t = 1.0 / f32(textureDimensions(t_fix).x);
+  if (any(uv < vec2<f32>(1.5 * t)) || any(uv > vec2<f32>(1.0 - 1.5 * t)) || c.z > 1.0) { return 1.0; }
+  if (!wide) { return textureSampleCompareLevel(t_fix, s_cmp, uv, k, c.z); }
+  var s = 0.0;
+  for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
+    s += textureSampleCompareLevel(t_fix, s_cmp, uv + vec2<f32>(f32(x), f32(y)) * t, k, c.z);
+  } }
+  return s / 9.0;
+}
+
 /// Locate the 3D frustum cluster index for world position p, or -1 if outside the view frustum.
 fn cluster_id_at(p: vec3<f32>) -> i32 {
   let q = fr.view_proj * vec4<f32>(p, 1.0);
@@ -640,6 +662,11 @@ fn eval_dyn_lit(j: u32, n: vec3<f32>, V: vec3<f32>, p: vec3<f32>, F0: vec3<f32>,
   if (cone * ndl <= 0.0) { return DynLit(vec3<f32>(0.0), vec3<f32>(0.0)); }
   var vis = 1.0;
   if (recv && l.sh.x >= 0.0) { vis = spot_shadow(i32(l.sh.x), p, n, sqrt(d2) * l.sh.y); }
+  else if (recv && l.sh.w > 0.5) {
+    // Many fixed lights reach each pixel: weak ones skip the lookup or take one filtered tap (the 3×3 average only where the light is strong)
+    let e = dot(l.col.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) * ndl * cone * w * w / d2;
+    if (e > FIX_SHADOW_MIN) { vis = fixed_shadow(i32(l.sh.w) - 1, p, n, sqrt(d2) * l.sh.y, e > FIX_SHADOW_WIDE); }
+  }
   let rad = l.col.rgb * (ndl * cone * vis * w * w / d2);
   var spec = vec3<f32>(0.0);
   if (do_spec) { spec = rad * ggx_brdf(n, V, L, F0, a2, ndv, ndl); }

@@ -210,3 +210,51 @@ fn baked_lights_add_only_highlights() {
     assert!(hl.1 >= 20, "baked light gave no highlight on a glossy material");
     assert!(hl.0 < lit.0 * 0.5, "baked light added more than its highlight");
 }
+
+/// Fixed lights (`Renderer::set_fixed_lights`) cast the same shadow from their cached map as a per-frame shadowed spot,
+/// the cache fills within a few frames, and a part that starts to move is dropped from the cached shadow.
+#[test]
+fn fixed_light_shadows_match_per_frame() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (cv, ci) = cube();
+    let lamp = |shadow| Light { pos: [1.5, 0.0, 6.0], color: [1.0, 0.95, 0.9], intensity: 200.0, range: 20.0,
+        spot: Some(Spot { dir: [-0.2, 0.0, -1.0], inner: 0.5, outer: 0.9 }), shadow };
+    let v = view(Vec3::new(0.0, -9.0, 7.0), Vec3::new(0.0, 0.0, 0.0));
+    let pillar = Mat4::from_scale_rotation_translation(Vec3::new(1.0, 1.0, 3.0), Quat::IDENTITY, Vec3::new(0.0, 0.0, 1.5));
+    let shot = |name: &str, mode: u8| {
+        let mut sc = Scene::default();
+        sc.parts.push(Part::new("ground", cv.clone(), ci.clone(), Material { base: [0.6, 0.6, 0.6, 1.0], ..Default::default() },
+            vec![Mat4::from_scale_rotation_translation(Vec3::new(40.0, 40.0, 0.2), Quat::IDENTITY, Vec3::new(0.0, 0.0, -0.1))]));
+        sc.parts.push(Part::new("pillar", cv.clone(), ci.clone(), Material { base: [0.6, 0.6, 0.6, 1.0], ..Default::default() }, vec![pillar]));
+        sc.env = Some(Env { sun: [0.0; 3], hemi_sky: [0.02; 3], hemi_ground: [0.02; 3], shadow: false, zenith: [0.0; 3], horizon: [0.0; 3], sun_disc: [0.0; 3], ..Env::default() });
+        let mut r = Renderer::new_headless((W, H), &Options::default()).expect("renderer");
+        r.set_scene(&sc);
+        match mode {
+            0 => r.set_lights(&[lamp(false)]),
+            1 => r.set_lights(&[lamp(true)]),
+            _ => r.set_fixed_lights(&[lamp(true)], 1024),
+        }
+        assert_eq!(r.fixed_shadows_pending(), if mode >= 2 { 1 } else { 0 });
+        if mode == 3 { let id = r.part("pillar").expect("pillar"); r.update_instances(id, 0, &[pillar]); }
+        let out = std::env::temp_dir().join(format!("trilit_fixed_{name}.png"));
+        for k in 0..4 { r.frame(Some(&v), None, (k == 3).then_some(out.as_path())).expect("frame"); }
+        assert_eq!(r.fixed_shadows_pending(), 0, "cache not filled");
+        image::open(&out).expect("read shot").to_rgba8()
+    };
+    let stat = |a: &image::RgbaImage, b: &image::RgbaImage| {
+        let (mut sum, mut max_d, mut over) = (0i64, 0i32, 0u32);
+        for (p, q) in a.pixels().zip(b.pixels()) {
+            let d = (0..3).map(|c| (p[c] as i32 - q[c] as i32).abs()).max().unwrap();
+            sum += d as i64; max_d = max_d.max(d); if d > 8 { over += 1; }
+        }
+        (sum as f64 / (W * H) as f64, max_d, over)
+    };
+    let (none, frame, fixed, moved) = (shot("none", 0), shot("frame", 1), shot("fixed", 2), shot("moved", 3));
+    let shadow = stat(&frame, &none);
+    let same = stat(&fixed, &frame);
+    let gone = stat(&moved, &none);
+    eprintln!("per-frame vs unshadowed {shadow:?}, cached vs per-frame {same:?}, moving part cached vs unshadowed {gone:?}");
+    assert!(shadow.2 > 500, "the pillar casts no visible spot shadow");
+    assert!(same.0 < 0.3 && same.2 < 40, "cached shadow differs from the per-frame shadow");
+    assert!(gone.2 < shadow.2 / 10, "a moving part is still in the cached shadow");
+}
