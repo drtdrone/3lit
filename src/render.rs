@@ -201,7 +201,8 @@ pub struct Renderer {
     tune: Tune,
     diag: Diag,
     /// Dynamic lights from set_lights and the per-frame selection scratch (no allocation in frame)
-    lights: Vec<crate::scene::Light>, light_pick: Vec<(f32, u32)>,
+    /// Dynamic lights, then the baked lights (`set_baked_lights`) from index `n_dyn` on
+    lights: Vec<crate::scene::Light>, n_dyn: usize, light_pick: Vec<(f32, u32)>,
     /// Spot shadow pass: pipeline, per-tile camera buffer (256-byte slots, dynamic offset) and its bind group; spot_req = some light asks for shadows
     spot_pipe: wgpu::RenderPipeline, spot_buf: wgpu::Buffer, spot_bg: wgpu::BindGroup, spot_req: bool,
     /// Clustered Forward+ compute light culling pass and cluster tables (bound at group 0 bindings 21-22)
@@ -685,7 +686,7 @@ impl Renderer {
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.post.active(), &post);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -1364,13 +1365,23 @@ impl Renderer {
     pub fn particle_slots(&self) -> u32 { self.particles.slots() }
 
     pub fn set_lights(&mut self, lights: &[crate::scene::Light]) {
-        self.lights.clear(); self.lights.extend_from_slice(lights);
-        if self.light_pick.capacity() < lights.len() { self.light_pick.reserve(lights.len() - self.light_pick.len()); }
+        self.lights.splice(..self.n_dyn, lights.iter().copied());
+        self.n_dyn = lights.len();
+        if self.light_pick.capacity() < self.lights.len() { self.light_pick.reserve(self.lights.len() - self.light_pick.len()); }
         // Shadowed spots need room for their culling views (reserved once, here, not inside a frame)
         if !self.spot_req && self.tune.shadows && lights.iter().any(|l| l.shadow && l.spot.is_some()) {
             self.spot_req = true;
             if let Some(sc) = self.scene.as_mut() { let total: usize = sc.parts.iter().map(|p| p.data.len()).sum(); grow_vis(&self.device, sc, total * VIEWS); }
         }
+    }
+    /// Lights whose diffuse light is already in the baked lighting (`Scene::bake`): they add only their specular
+    /// highlights (materials with `roughness` > 0 or a metal-roughness map), so lamp reflections show on glossy floors and
+    /// painted steel without counting the lamp twice. Shares the per-frame budget (`MAX_LIGHTS`) with `set_lights`; no shadows.
+    /// Replaces the previous baked set
+    pub fn set_baked_lights(&mut self, lights: &[crate::scene::Light]) {
+        self.lights.truncate(self.n_dyn);
+        self.lights.extend(lights.iter().map(|l| crate::scene::Light { shadow: false, ..*l }));
+        if self.light_pick.capacity() < self.lights.len() { self.light_pick.reserve(self.lights.len() - self.light_pick.len()); }
     }
     pub fn set_lighting(&mut self, e: &Env) {
         if let Some(sc) = &mut self.scene { let on = sc.frame_u.sun_col[3] > 0.5; light_u(&mut sc.frame_u, e, on); }
@@ -1435,7 +1446,7 @@ impl Renderer {
                 sc.frame_u.inv_vp = (v.view_proj.as_dmat4() * glam::DMat4::from_translation(v.eye.as_dvec3())).inverse().as_mat4().to_cols_array_2d();
                 sc.frame_u.cam = [v.eye.x, v.eye.y, v.eye.z, 1.0];
                 sc.frame_u.cam_fwd = [v.fwd.x, v.fwd.y, v.fwd.z, 0.0];
-                sc.spots = pick_lights(&mut sc.frame_u, &self.lights, &mut self.light_pick, v.eye, sc.spot_t, self.tune.shadows && self.spot_req, self.tune.light_clusters);
+                sc.spots = pick_lights(&mut sc.frame_u, &self.lights, self.n_dyn, &mut self.light_pick, v.eye, sc.spot_t, self.tune.shadows && self.spot_req, self.tune.light_clusters);
                 for k in 0..sc.spots as usize { self.queue.write_buffer(&self.spot_buf, 256 * k as u64, bytemuck::cast_slice(&sc.frame_u.spot_vp[k])); }
                 let kpx = self.rsize.1 as f32 / (2.0 * (v.fov_y * 0.5).tan());
                 if let Some((_, size, half, far, half2, half3)) = &sc.shadow {
@@ -1687,7 +1698,7 @@ fn grow_vis(device: &wgpu::Device, sc: &mut SceneGpu, n: usize) {
 
 /// Fill the frame's light slots. With more lights than slots, keep those giving the most light at the camera
 /// (intensity / distance², lights whose range does not reach the camera's surroundings count less)
-fn pick_lights(fu: &mut FrameU, lights: &[crate::scene::Light], pick: &mut Vec<(f32, u32)>, eye: Vec3, spot_t: u32, shadows: bool, clustered: bool) -> u32 {
+fn pick_lights(fu: &mut FrameU, lights: &[crate::scene::Light], n_dyn: usize, pick: &mut Vec<(f32, u32)>, eye: Vec3, spot_t: u32, shadows: bool, clustered: bool) -> u32 {
     pick.clear();
     for (k, l) in lights.iter().enumerate() {
         if l.range <= 0.0 || l.intensity <= 0.0 { continue; }
@@ -1709,7 +1720,8 @@ fn pick_lights(fu: &mut FrameU, lights: &[crate::scene::Light], pick: &mut Vec<(
             Some(s) => { let d = Vec3::from(s.dir).normalize_or(Vec3::NEG_Z); let o = s.outer.clamp(1e-3, 3.1); (d, o.cos(), s.inner.clamp(0.0, o - 1e-3).cos()) }
             None => (Vec3::NEG_Z, -2.0, 1.0),
         };
-        let mut sh = [-1.0, 0.0, 0.0, 0.0];
+        // sh = (shadow tile or -1, texel size, 1 = specular only (baked light), 0)
+        let mut sh = [-1.0, 0.0, if (k as usize) < n_dyn { 0.0 } else { 1.0 }, 0.0];
         if let (true, true, Some(s)) = (shadows && l.shadow && (slots as usize) < SPOT_SHADOWS, spot_t > 1, l.spot) {
             // Shadow camera: perspective over the cone (clipped to 150°), near 5 cm, far = range. sh = (tile, world size of one texel at 1 m)
             let fov = (2.0 * s.outer.clamp(1e-3, 3.1) + 0.05).min(2.62);
@@ -1748,7 +1760,7 @@ mod light_tests {
         let mut ls: Vec<Light> = (0..n).map(|k| Light { pos: [k as f32 * 5.0, 0.0, 0.0], ..Default::default() }).collect();
         ls.push(Light { pos: [5000.0, 0.0, 0.0], intensity: 1e9, range: 10000.0, ..Default::default() });
         ls.push(Light { pos: [1.0, 0.0, 0.0], intensity: 0.0, ..Default::default() }); // off: never drawn
-        pick_lights(&mut fu, &ls, &mut pick, Vec3::ZERO, 1, false, true);
+        pick_lights(&mut fu, &ls, usize::MAX, &mut pick, Vec3::ZERO, 1, false, true);
         assert_eq!(fu.nlight[0] as usize, MAX_LIGHTS);
         assert_eq!(fu.nlight[3], 1.0);
         let xs: Vec<f32> = (0..MAX_LIGHTS).map(|j| fu.lights[j][0][0]).collect();
@@ -1757,10 +1769,10 @@ mod light_tests {
         assert!(!xs.contains(&((n - 1) as f32 * 5.0)), "the farthest equal light is dropped");
         assert!(fu.lights.iter().take(MAX_LIGHTS).all(|l| l[2][0] > 0.0), "a light with zero intensity is not drawn");
         // Point light: cone marker; spot: cosines of the angles
-        pick_lights(&mut fu, &[Light { spot: Some(crate::scene::Spot { dir: [0.0, 2.0, 0.0], inner: 0.2, outer: 0.4 }), ..Default::default() }], &mut pick, Vec3::ZERO, 1, false, true);
+        pick_lights(&mut fu, &[Light { spot: Some(crate::scene::Spot { dir: [0.0, 2.0, 0.0], inner: 0.2, outer: 0.4 }), ..Default::default() }], usize::MAX, &mut pick, Vec3::ZERO, 1, false, true);
         assert_eq!(fu.nlight[0], 1.0);
         assert!((fu.lights[0][1][1] - 1.0).abs() < 1e-6 && (fu.lights[0][1][3] - 0.4f32.cos()).abs() < 1e-6 && (fu.lights[0][2][3] - 0.2f32.cos()).abs() < 1e-6);
-        pick_lights(&mut fu, &[Light::default()], &mut pick, Vec3::ZERO, 1, false, false);
+        pick_lights(&mut fu, &[Light::default()], usize::MAX, &mut pick, Vec3::ZERO, 1, false, false);
         assert_eq!(fu.lights[0][1][3], -2.0);
         assert_eq!(fu.nlight[3], 0.0);
     }

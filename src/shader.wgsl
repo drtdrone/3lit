@@ -559,7 +559,11 @@ fn shade_in(i: VOutI, ff: bool) -> vec4<f32> {
     let F0 = mix(vec3<f32>(0.04), base.rgb, metal);
     let dl = dyn_lights_pbr(n, V, i.wpos, F0, a2, ndv, recv);
     let F_env = F0 + (max(vec3<f32>(1.0 - r), F0) - F0) * pow(1.0 - ndv, 5.0);
-    col = base.rgb * (1.0 - metal) * (amb + dl.diff) * 0.31830988618 + dl.spec + amb * F_env * (1.0 - r * 0.5) * 0.31830988618 + emi;
+    // Ambient specular reads the baked light arriving from the mirror direction (6-direction light volume), and the light
+    // it reflects is taken out of the diffuse part, so a dielectric under uniform light keeps its brightness
+    let ks = F_env * (1.0 - r * 0.5);
+    let amb_r = indoor_irr(i.wpos, reflect(-V, n)) * fr.lamp.rgb * ao;
+    col = base.rgb * (1.0 - metal) * (amb * (1.0 - ks) + dl.diff) * 0.31830988618 + dl.spec + amb_r * ks * 0.31830988618 + emi;
   }
   return vec4<f32>(col, base.a);
 }
@@ -623,6 +627,7 @@ struct DynLit { diff: vec3<f32>, spec: vec3<f32> };
 /// Unified per-light evaluation (diffuse irradiance + optional GGX specular) with a single shadow tap.
 fn eval_dyn_lit(j: u32, n: vec3<f32>, V: vec3<f32>, p: vec3<f32>, F0: vec3<f32>, a2: f32, ndv: f32, recv: bool, do_spec: bool) -> DynLit {
   let l = fr.lights[j];
+  if (!do_spec && l.sh.z > 0.5) { return DynLit(vec3<f32>(0.0), vec3<f32>(0.0)); }
   let v = l.pos.xyz - p;
   let d2 = max(dot(v, v), 1e-4);
   let r2 = l.pos.w * l.pos.w;
@@ -638,7 +643,8 @@ fn eval_dyn_lit(j: u32, n: vec3<f32>, V: vec3<f32>, p: vec3<f32>, F0: vec3<f32>,
   let rad = l.col.rgb * (ndl * cone * vis * w * w / d2);
   var spec = vec3<f32>(0.0);
   if (do_spec) { spec = rad * ggx_brdf(n, V, L, F0, a2, ndv, ndl); }
-  return DynLit(rad, spec);
+  // Baked light (Renderer::set_baked_lights): its diffuse is already in the bake, only the highlight is added
+  return DynLit(select(rad, vec3<f32>(0.0), l.sh.z > 0.5), spec);
 }
 
 /// Light arriving from the dynamic lights on a surface at p with normal n (same scale as sun_col x n·l).

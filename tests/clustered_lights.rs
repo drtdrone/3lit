@@ -167,3 +167,46 @@ fn water_reflects_dynamic_lights() {
     eprintln!("water dynamic light: peak RGB gain {peak_gain}, total positive gain {gain_sum}");
     assert!(peak_gain > 80 && gain_sum > 50_000, "expected bright dynamic light reflection on water (peak {peak_gain}, sum {gain_sum})");
 }
+
+/// Baked lights (`Renderer::set_baked_lights`) add only specular highlights: a Lambert-only material is unchanged,
+/// a glossy one gets the lamp's reflection, and neither gets the lamp's diffuse light a second time.
+#[test]
+fn baked_lights_add_only_highlights() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (cv, ci) = cube();
+    let lamp = [Light { pos: [0.0, 4.0, 3.0], color: [1.0, 0.9, 0.8], intensity: 60.0, range: 20.0, spot: None, shadow: false }];
+    let v = view(Vec3::new(0.0, -6.0, 4.0), Vec3::new(0.0, 6.0, 0.0));
+    let shot = |name: &str, rough: f32, mode: u8| {
+        let mut sc = Scene::default();
+        sc.parts.push(Part::new(
+            "ground", cv.clone(), ci.clone(),
+            Material { base: [0.5, 0.5, 0.5, 1.0], roughness: rough, ..Default::default() },
+            vec![Mat4::from_scale_rotation_translation(Vec3::new(40.0, 40.0, 0.2), Quat::IDENTITY, Vec3::new(0.0, 0.0, -0.1))],
+        ));
+        sc.env = Some(Env { sun: [0.0; 3], hemi_sky: [0.05; 3], hemi_ground: [0.05; 3], shadow: false, zenith: [0.0; 3], horizon: [0.0; 3], sun_disc: [0.0; 3], ..Env::default() });
+        let mut r = Renderer::new_headless((W, H), &Options::default()).expect("renderer");
+        r.set_scene(&sc);
+        match mode { 1 => r.set_lights(&lamp), 2 => r.set_baked_lights(&lamp), _ => {} }
+        let out = std::env::temp_dir().join(format!("trilit_baked_{name}.png"));
+        for k in 0..4 { r.frame(Some(&v), None, (k == 3).then_some(out.as_path())).expect("frame"); }
+        image::open(&out).expect("read shot").to_rgba8()
+    };
+    let stat = |a: &image::RgbaImage, b: &image::RgbaImage| {
+        let (mut sum, mut max_d) = (0i64, 0i32);
+        for (p, q) in a.pixels().zip(b.pixels()) {
+            let d = (0..3).map(|c| p[c] as i32 - q[c] as i32).max().unwrap();
+            sum += d as i64;
+            max_d = max_d.max(d);
+        }
+        (sum as f64 / (W * H) as f64, max_d)
+    };
+    let (lam_none, lam_baked) = (shot("lam_none", 0.0, 0), shot("lam_baked", 0.0, 2));
+    let (gl_none, gl_baked, gl_lit) = (shot("gl_none", 0.3, 0), shot("gl_baked", 0.3, 2), shot("gl_lit", 0.3, 1));
+    let lam = stat(&lam_baked, &lam_none);
+    let hl = stat(&gl_baked, &gl_none);
+    let lit = stat(&gl_lit, &gl_none);
+    eprintln!("lambert baked-none {lam:?}, glossy baked-none {hl:?}, glossy lit-none {lit:?}");
+    assert!(lam.1 <= 1, "baked light changed a Lambert-only material");
+    assert!(hl.1 >= 20, "baked light gave no highlight on a glossy material");
+    assert!(hl.0 < lit.0 * 0.5, "baked light added more than its highlight");
+}
