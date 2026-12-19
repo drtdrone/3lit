@@ -447,7 +447,7 @@ fn sky_color(d: vec3<f32>) -> vec3<f32> {
 }
 
 /// What a glossy surface at p reflects along R (unit): `sky` (the caller's sky radiance for R) or, for rays going down when
-/// `Renderer::set_reflections` has a ground, the lit ground where the ray meets it (painted by ext_ground). rough blurs the ground
+/// `Renderer::set_reflections` has a ground, the lit ground where the ray meets it (painted by ext_ground_refl). rough blurs the ground
 /// toward its plain lit colour. For shader extensions too (facade glass)
 // Reflection from the probes around p: the ray p + R t is cut by each probe's box and the cube is read toward that point
 // from the capture point (box projection); rays leaving through the box top read the sky by direction. Weight 1 inside a box, fading to 0 at `margin` outside; where the weights add
@@ -485,7 +485,7 @@ fn refl_ground(p: vec3<f32>, R: vec3<f32>, rough: f32, sky: vec3<f32>) -> vec3<f
   let ndl = max(fr.sun_dir.z, 0.0);
   let light = fr.sun_col.rgb * ndl * select(1.0, shadow_at(H, up), ndl > 0.0) + fr.hemi_sky.rgb;
   let plain = fr.refl.rgb * (fr.sun_col.rgb * ndl + fr.hemi_sky.rgb) * 0.31830988618;
-  var g = mix(ext_ground(H.xy, fr.refl.rgb) * light * 0.31830988618, plain, clamp(rough * rough * 2.0, 0.0, 1.0));
+  var g = mix(ext_ground_refl(H.xy, fr.refl.rgb) * light * 0.31830988618, plain, clamp(rough * rough * 2.0, 0.0, 1.0));
   g = fog_mix(g, H);
   // the last few degrees above the horizon blend into the sky, as distant haze does
   return mix(sky, g, smoothstep(0.0, 0.02, -R.z));

@@ -34,6 +34,8 @@ fn ext_ground(p: vec2<f32>, d: vec3<f32>) -> vec3<f32> {
 }
 fn ext_surface(i: VOut, d: ptr<function, vec3<f32>>, a: ptr<function, f32>) -> bool { return true; }
 fn ext_bare(p: vec2<f32>, fw: f32) -> f32 { return 0.0; }
+// The test ground is cheap, so reflections show the same paint
+fn ext_ground_refl(p: vec2<f32>, d: vec3<f32>) -> vec3<f32> { return ext_ground(p, d); }
 "#;
 
 static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());

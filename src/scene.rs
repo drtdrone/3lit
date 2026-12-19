@@ -91,14 +91,14 @@ pub struct Light { pub pos: [f32; 3], pub color: [f32; 3], pub intensity: f32, p
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Reflections {
     /// Ground plane seen in reflections: a reflected ray going down from the surface point hits the plane and shows the ground there,
-    /// painted by the shader extension's `ext_ground` and lit by the sun (with shadows) and the sky. Because the ray starts at the
+    /// painted by the shader extension's `ext_ground_refl` (optional, default unpainted) and lit by the sun (with shadows) and the sky. Because the ray starts at the
     /// surface point, near ground moves with the right parallax as the eye moves (unlike a reflection looked up by direction only)
     pub ground: Option<ReflGround>,
     /// Comparison only: start every reflected ray at this one point instead of the surface point, as one infinite-distance
     /// cubemap captured there would show it (the reflection then does not move with the eye)
     pub single_origin: Option<[f32; 3]>,
 }
-/// Flat ground for `Reflections::ground`: height \[m\] and diffuse colour (linear) before `ext_ground` paints it
+/// Flat ground for `Reflections::ground`: height \[m\] and diffuse colour (linear) before `ext_ground_refl` paints it
 #[derive(Clone, Copy, Debug)]
 pub struct ReflGround { pub z: f32, pub albedo: [f32; 3] }
 
