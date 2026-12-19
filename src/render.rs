@@ -182,7 +182,9 @@ pub struct Renderer {
     /// Shader extension: resource layout, how blend passes draw, renderer + extension WGSL (grass shader is appended too)
     ext_bind: Vec<crate::ext::ExtBinding>, ext_blend: Vec<u8>, shader_src: String,
     mat_bgl: wgpu::BindGroupLayout,
-    pipes: Vec<wgpu::RenderPipeline>,
+    /// Shared pipelines (14: kind × outdoor/indoor, then the two alpha-cut depth pre-pass ones), built on first use: under DX12 FXC
+    /// each takes seconds, and with per-material pipelines on most maps need only the alpha-cut ones
+    pipes: Vec<Option<wgpu::RenderPipeline>>,
     /// Per-material-kind pipelines (MODE and GROUND fixed): (pipe index, kind, ground) → index in spec
     kit: PipeKit,
     spec: Vec<wgpu::RenderPipeline>,
@@ -504,28 +506,29 @@ impl Starting {
 /// GPU work prebuilt on another thread before scene upload (material pipelines, volumetric clouds, grass). With DX12 FXC this alone takes seconds, so
 /// doing it on the draw thread freezes the window. Create with Renderer::warm, call run on another thread, then pass the result to set_scene_warmed
 pub struct Warm {
-    device: wgpu::Device, queue: wgpu::Queue, kit: PipeKit, keys: Vec<(usize, i32, i32)>, outdoor: bool,
+    device: wgpu::Device, queue: wgpu::Queue, kit: PipeKit, keys: Vec<(usize, i32, i32)>, base: Vec<usize>, outdoor: bool,
     frame_bgl: wgpu::BindGroupLayout, quality: &'static str, shader_src: String, cloud_taa: bool,
 }
 /// Result of Warm::run
-pub struct Warmed { spec: Vec<((usize, i32, i32), wgpu::RenderPipeline)>, clouds: Option<crate::clouds::Clouds>, grass: Option<crate::grass::Grass>, outdoor: bool }
+pub struct Warmed { spec: Vec<((usize, i32, i32), wgpu::RenderPipeline)>, base: Vec<(usize, wgpu::RenderPipeline)>, clouds: Option<crate::clouds::Clouds>, grass: Option<crate::grass::Grass>, outdoor: bool }
 impl Warm {
     /// Number of pipelines to build (for progress display: materials + clouds/grass)
-    pub fn count(&self) -> u32 { self.keys.len() as u32 + if self.outdoor { 2 } else { 0 } }
+    pub fn count(&self) -> u32 { (self.keys.len() + self.base.len()) as u32 + if self.outdoor { 2 } else { 0 } }
     /// Build the pipelines (slow). step is called after each one finishes (may be from another thread)
     pub fn run(self, clouds: Option<&crate::scene::CloudNoise>, grass: Option<&crate::scene::GrassField>, step: &(dyn Fn() + Sync)) -> Warmed {
         let msaa = self.kit.msaa;
         let (device, kit) = (&self.device, &self.kit);
-        let spec = std::thread::scope(|sc| {
+        let (spec, base) = std::thread::scope(|sc| {
             let hs: Vec<_> = self.keys.iter().map(|&k| sc.spawn(move || { let p = make_pipe(device, kit, k.0, &spec_consts(k)); step(); (k, p) })).collect();
-            hs.into_iter().map(|h| h.join().expect("pipeline build")).collect()
+            let hb: Vec<_> = self.base.iter().map(|&k| sc.spawn(move || { let p = make_pipe(device, kit, k, &[]); step(); (k, p) })).collect();
+            (hs.into_iter().map(|h| h.join().expect("pipeline build")).collect(), hb.into_iter().map(|h| h.join().expect("pipeline build")).collect())
         });
         let (clouds, grass) = if self.outdoor {
             let c = clouds.and_then(|n| crate::clouds::Clouds::new(&self.device, &self.queue, n, self.quality, self.kit.format, msaa, DEPTH, self.cloud_taa)); step();
             let g = grass.and_then(|f| crate::grass::Grass::new(&self.device, &self.queue, f, self.quality, &self.frame_bgl, self.kit.format, msaa, DEPTH, &self.shader_src)); step();
             (c, g)
         } else { (None, None) };
-        Warmed { spec, clouds, grass, outdoor: self.outdoor }
+        Warmed { spec, base, clouds, grass, outdoor: self.outdoor }
     }
 }
 
@@ -577,7 +580,7 @@ impl Renderer {
         let desc = desc.unwrap_or(Desc { format: target.format(), size: target.size(), dpr: target.dpr(), late: target.late() });
         let format = desc.format;
         let scene_fmt = if opt.tune.post.active() { wgpu::TextureFormat::Rgba16Float } else { format };
-        if let Some(p) = progress { p.set(Stage::Shaders, 14 + 3); }
+        if let Some(p) = progress { p.set(Stage::Shaders, 3); }
         let ai = adapter.get_info();
         let mut quality = crate::quality::pick(&opt.quality, &ai.name);
         // On Apple GPUs (Metal), drawing triangles with 4x MSAA makes the scene pass several times slower (city 12~18 ms vs 3~6 ms at full resolution without MSAA).
@@ -709,12 +712,7 @@ impl Renderer {
         let probe_kit = crate::passes::probes::Kit::new(&device, &queue);
         let probes = crate::passes::probes::Probes::new(&device, &probe_kit, scene_fmt, msaa, 0, 1);
         let kit = PipeKit { shader, layout, format: scene_fmt, msaa, a2c: opt.diag.alpha_to_coverage };
-        let none: [(&str, f64); 0] = [];
-        // Build the 14 base pipelines concurrently: DX12 FXC takes 4~5 s each, so building them in sequence takes over 1 minute to first frame (measured on Windows)
-        let pipes = std::thread::scope(|sc| {
-            let hs: Vec<_> = (0..14).map(|k| { let (device, kit, none) = (&device, &kit, &none); sc.spawn(move || { let pp = make_pipe(device, kit, k, none); if let Some(p) = progress { p.step(); } pp }) }).collect();
-            hs.into_iter().map(|h| h.join().expect("pipeline build")).collect()
-        });
+        let pipes: Vec<Option<wgpu::RenderPipeline>> = (0..14).map(|_| None).collect();
         let s_lin = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::MipmapFilterMode::Linear, ..Default::default() });
         let s_rep = device.create_sampler(&wgpu::SamplerDescriptor { address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat, mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::MipmapFilterMode::Linear, anisotropy_clamp: 8, ..Default::default() });
         let s_cmp = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, compare: Some(wgpu::CompareFunction::LessEqual), ..Default::default() });
@@ -1017,17 +1015,34 @@ impl Renderer {
         let pipe = self.pipe_of(m);
         (pipe != P_CUT && self.tune.material_pipelines).then(|| (pipe + if outdoor { 0 } else { 6 }, m.mode as i32, m.ground as i32))
     }
+    /// Shared pipelines a material draws with when it has no per-material pipeline (kind with the indoor offset, plus the
+    /// alpha-cut depth pre-pass pair)
+    fn base_keys(&self, m: &crate::scene::Material, outdoor: bool) -> [usize; 3] {
+        if self.spec_key(m, outdoor).is_some() { return [usize::MAX; 3]; }
+        let pipe = self.pipe_of(m);
+        let cut = pipe == P_CUT;
+        [pipe + if outdoor { 0 } else { 6 }, if cut { 12 } else { usize::MAX }, if cut { 13 } else { usize::MAX }]
+    }
+    fn missing_base(&self, parts: &[crate::scene::Part], outdoor: bool) -> Vec<usize> {
+        let mut ks: Vec<usize> = parts.iter().flat_map(|p| p.prims.iter()).flat_map(|q| self.base_keys(&q.mat, outdoor)).filter(|&k| k < self.pipes.len() && self.pipes[k].is_none()).collect();
+        ks.sort_unstable(); ks.dedup(); ks
+    }
+    /// Builds shared pipeline `k` if it is not built yet
+    fn ensure_base(&mut self, k: usize) {
+        if k < self.pipes.len() && self.pipes[k].is_none() { self.pipes[k] = Some(make_pipe(&self.device, &self.kit, k, &[])); }
+    }
     /// Build all material pipelines the scene needs concurrently before upload (DX12 FXC takes seconds each, so building one at a time while uploading parts makes scene upload long)
     /// Prebuild work this scene needs (material pipelines not yet built + clouds/grass if outdoor)
     pub fn warm(&self, scene: &Scene) -> Warm {
         let outdoor = scene.env.is_some();
         let mut keys: Vec<(usize, i32, i32)> = scene.parts.iter().flat_map(|p| p.prims.iter()).filter_map(|q| self.spec_key(&q.mat, outdoor)).filter(|k| !self.spec_of.contains_key(k)).collect();
         keys.sort_unstable(); keys.dedup();
-        Warm { device: self.device.clone(), queue: self.queue.clone(), kit: self.kit.clone(), keys, outdoor, frame_bgl: self.frame_bgl.clone(), quality: self.quality.name, shader_src: self.shader_src.clone(), cloud_taa: self.tune.cloud_taa }
+        Warm { device: self.device.clone(), queue: self.queue.clone(), kit: self.kit.clone(), keys, base: self.missing_base(&scene.parts, outdoor), outdoor, frame_bgl: self.frame_bgl.clone(), quality: self.quality.name, shader_src: self.shader_src.clone(), cloud_taa: self.tune.cloud_taa }
     }
     /// Upload the scene with prebuilt results (set_scene + clouds/grass). Elapsed time \[ms\]
     pub fn set_scene_warmed(&mut self, scene: &Scene, w: Warmed) -> f64 {
         for (k, p) in w.spec { if !self.spec_of.contains_key(&k) { self.spec.push(p); self.spec_of.insert(k, self.spec.len() - 1); } }
+        for (k, p) in w.base { if self.pipes[k].is_none() { self.pipes[k] = Some(p); } }
         let ms = self.set_scene(scene);
         self.clouds = w.clouds.filter(|_| w.outdoor);
         self.grass = w.grass.filter(|_| w.outdoor);
@@ -1037,13 +1052,16 @@ impl Renderer {
     fn warm_spec(&mut self, parts: &[crate::scene::Part], outdoor: bool) {
         let mut keys: Vec<(usize, i32, i32)> = parts.iter().flat_map(|p| p.prims.iter()).filter_map(|q| self.spec_key(&q.mat, outdoor)).filter(|k| !self.spec_of.contains_key(k)).collect();
         keys.sort_unstable(); keys.dedup();
-        if keys.is_empty() { return; }
+        let base = self.missing_base(parts, outdoor);
+        if keys.is_empty() && base.is_empty() { return; }
         let (device, kit) = (&self.device, &self.kit);
-        let made: Vec<wgpu::RenderPipeline> = std::thread::scope(|sc| {
+        let (made, made_base): (Vec<wgpu::RenderPipeline>, Vec<wgpu::RenderPipeline>) = std::thread::scope(|sc| {
             let hs: Vec<_> = keys.iter().map(|&k| sc.spawn(move || make_pipe(device, kit, k.0, &spec_consts(k)))).collect();
-            hs.into_iter().map(|h| h.join().expect("pipeline build")).collect()
+            let hb: Vec<_> = base.iter().map(|&k| sc.spawn(move || make_pipe(device, kit, k, &[]))).collect();
+            (hs.into_iter().map(|h| h.join().expect("pipeline build")).collect(), hb.into_iter().map(|h| h.join().expect("pipeline build")).collect())
         });
         for (k, p) in keys.into_iter().zip(made) { self.spec.push(p); self.spec_of.insert(k, self.spec.len() - 1); }
+        for (k, p) in base.into_iter().zip(made_base) { self.pipes[k] = Some(p); }
     }
     fn upload_part(&mut self, part: &crate::scene::Part, img_views: &[ImgView], outdoor: bool) -> Option<(PartGpu, Vec<Draw>)> {
         if part.instances.is_empty() { return None; }
@@ -1136,6 +1154,7 @@ impl Renderer {
                 self.spec.push(make_pipe(&self.device, &self.kit, key.0, &spec_consts(key)));
                 self.spec_of.insert(key, self.spec.len() - 1); self.spec.len() - 1
             });
+            for k in self.base_keys(m, outdoor) { self.ensure_base(k); }
             draws.push(Draw { vb, lods, inst: usize::MAX, mat, pipe, cast, show: !m.shadow_only, pso, mbuf: mb, dr: DITH_ALL, dith: false, disp });
         }
         Some((pg, draws))

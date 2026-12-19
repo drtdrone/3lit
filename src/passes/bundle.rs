@@ -17,7 +17,7 @@ pub(crate) struct Bundles { pub scene: wgpu::RenderBundle, pub shadow: Vec<wgpu:
 
 /// Inputs for building bundles: shared and per-material-kind pipelines, alpha-cut depth pre-pass, texture formats
 pub(crate) struct Spec<'a> {
-    pub pipes: &'a [wgpu::RenderPipeline], pub spec: &'a [wgpu::RenderPipeline], pub dpipes: &'a [Option<wgpu::RenderPipeline>], pub dspec: &'a [Option<wgpu::RenderPipeline>], pub sky: &'a wgpu::RenderPipeline, pub cut_pre: bool, pub scene_bg: &'a wgpu::BindGroup,
+    pub pipes: &'a [Option<wgpu::RenderPipeline>], pub spec: &'a [wgpu::RenderPipeline], pub dpipes: &'a [Option<wgpu::RenderPipeline>], pub dspec: &'a [Option<wgpu::RenderPipeline>], pub sky: &'a wgpu::RenderPipeline, pub cut_pre: bool, pub scene_bg: &'a wgpu::BindGroup,
     pub color: wgpu::TextureFormat, pub depth: wgpu::TextureFormat, pub msaa: u32, pub shadow_pipe: &'a wgpu::RenderPipeline,
 }
 
@@ -57,13 +57,13 @@ impl Bundles {
             if !d.show { continue; }
             if pre && d.pipe == P_CUT {
                 if !pre_done {
-                    be.set_pipeline(&s.pipes[12]);
+                    be.set_pipeline(super::scene::base(s.pipes, 12));
                     for d2 in 0..nopaque { let x = &sc.draws[d2]; if x.pipe == P_CUT && x.show && !x.dith { part(&mut be, sc, &buf, &mut slots, d2, 0); } }
                     if let Some(p) = &s.dpipes[12] { be.set_pipeline(p); for d2 in 0..nopaque { let x = &sc.draws[d2]; if x.pipe == P_CUT && x.show && x.dith { part(&mut be, sc, &buf, &mut slots, d2, 0); } } }
                     cur = usize::MAX; pre_done = true;
                 }
                 let (id, dp) = if d.dith { (usize::MAX - 2, s.dpipes[13].as_ref()) } else { (usize::MAX - 1, None) };
-                if cur != id { be.set_pipeline(dp.unwrap_or(&s.pipes[13])); cur = id; }
+                if cur != id { be.set_pipeline(dp.unwrap_or(super::scene::base(s.pipes, 13))); cur = id; }
                 part(&mut be, sc, &buf, &mut slots, di, 0);
                 continue;
             }

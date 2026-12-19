@@ -5,7 +5,7 @@ use crate::render::{Draw, SceneGpu, P_BLEND, P_CUT};
 
 /// Pipelines and overlays used by the scene pass. pipes = shared (outdoor 0~5, indoor 6~11, alpha-cut depth pre-pass 12, equal depth 13), spec = per material kind
 pub(crate) struct Res<'a> {
-    pub pipes: &'a [wgpu::RenderPipeline],
+    pub pipes: &'a [Option<wgpu::RenderPipeline>],
     pub spec: &'a [wgpu::RenderPipeline],
     /// Dithered variants of pipes and spec (None until a group fade first needs them)
     pub dpipes: &'a [Option<wgpu::RenderPipeline>], pub dspec: &'a [Option<wgpu::RenderPipeline>],
@@ -27,9 +27,11 @@ pub(crate) struct Res<'a> {
 }
 
 /// Pipeline for a draw: its dithered variant while a group fade asks for one, else the shared or per-kind pipeline
-pub(crate) fn pick<'a>(pipes: &'a [wgpu::RenderPipeline], spec: &'a [wgpu::RenderPipeline], dpipes: &'a [Option<wgpu::RenderPipeline>], dspec: &'a [Option<wgpu::RenderPipeline>], d: &Draw, poff: usize) -> &'a wgpu::RenderPipeline {
+/// Shared pipeline `k`; built by the renderer before any draw that uses it is uploaded (`Renderer::ensure_base`)
+pub(crate) fn base(pipes: &[Option<wgpu::RenderPipeline>], k: usize) -> &wgpu::RenderPipeline { pipes[k].as_ref().expect("shared pipeline built before upload") }
+pub(crate) fn pick<'a>(pipes: &'a [Option<wgpu::RenderPipeline>], spec: &'a [wgpu::RenderPipeline], dpipes: &'a [Option<wgpu::RenderPipeline>], dspec: &'a [Option<wgpu::RenderPipeline>], d: &Draw, poff: usize) -> &'a wgpu::RenderPipeline {
     let dv = if d.dith { match d.pso { Some(i) => dspec.get(i).and_then(|p| p.as_ref()), None => dpipes[d.pipe + poff].as_ref() } } else { None };
-    dv.unwrap_or(match d.pso { Some(i) => &spec[i], None => &pipes[d.pipe + poff] })
+    dv.unwrap_or(match d.pso { Some(i) => &spec[i], None => base(pipes, d.pipe + poff) })
 }
 
 /// Scene copy: drawn target (single-sample resolved color, depth) -> copy (supports MSAA via depth resolve pass)
@@ -92,13 +94,13 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
         if !visible(d) { return; }
         if pre && d.pipe == P_CUT {
             if !pre_done {
-                rp.set_pipeline(&r.pipes[12]);
+                rp.set_pipeline(base(r.pipes, 12));
                 for d2 in sc.draws.iter().filter(|d2| d2.pipe == P_CUT && !d2.dith && visible(d2)) { draw_one(rp, d2); }
                 if let Some(p) = &r.dpipes[12] { rp.set_pipeline(p); for d2 in sc.draws.iter().filter(|d2| d2.pipe == P_CUT && d2.dith && visible(d2)) { draw_one(rp, d2); } }
                 *cur = usize::MAX; pre_done = true;
             }
             let (id, dp) = if d.dith { (usize::MAX - 2, r.dpipes[13].as_ref()) } else { (usize::MAX - 1, None) };
-            if *cur != id { rp.set_pipeline(dp.unwrap_or(&r.pipes[13])); *cur = id; }
+            if *cur != id { rp.set_pipeline(dp.unwrap_or(base(r.pipes, 13))); *cur = id; }
             draw_one(rp, d);
             return;
         }

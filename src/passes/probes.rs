@@ -109,7 +109,7 @@ impl Probes {
 
 /// Pipelines the capture draws with (the scene pass's own)
 pub(crate) struct Res<'a> {
-    pub pipes: &'a [wgpu::RenderPipeline], pub spec: &'a [wgpu::RenderPipeline], pub dpipes: &'a [Option<wgpu::RenderPipeline>], pub dspec: &'a [Option<wgpu::RenderPipeline>],
+    pub pipes: &'a [Option<wgpu::RenderPipeline>], pub spec: &'a [wgpu::RenderPipeline], pub dpipes: &'a [Option<wgpu::RenderPipeline>], pub dspec: &'a [Option<wgpu::RenderPipeline>],
     pub sky: &'a wgpu::RenderPipeline, pub scene_bg: &'a wgpu::BindGroup, pub clear: [f64; 3],
 }
 
