@@ -39,7 +39,7 @@ impl Demo for Viewer {
         for w in &model.warnings { eprintln!("note: {w}"); }
         // Frame the camera on the bounds of every placed vertex (evaluating rest/first-frame skinning when skinned).
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-        let first_clip = model.clips.first();
+        let first_clip = model.clips.iter().max_by(|a, b| a.duration.total_cmp(&b.duration));
         let mut tmp_j = Vec::new();
         for (pi, p) in model.parts.iter().enumerate() {
             let sk = model.skins.iter().find(|(i, _)| *i == pi).map(|(_, s)| s);
@@ -76,7 +76,7 @@ impl Demo for Viewer {
         }).collect();
         self.clips = model.clips.clone();
         if !self.skins.is_empty() {
-            let dur = self.clips.first().map(|c| c.duration).unwrap_or(0.0);
+            let dur = self.clips.iter().map(|c| c.duration).fold(0.0f32, f32::max);
             println!("loaded {}: {} parts, {} skins ({} joints), {} clips ({dur:.2}s)",
                 path.display(), model.parts.len(), self.skins.len(), self.skins[0].skin.joints.len(), self.clips.len());
         }
@@ -135,7 +135,7 @@ impl Demo for Viewer {
         }
     }
     fn update(&mut self, r: &mut Renderer, t: f32) -> View {
-        let clip = self.clips.first();
+        let clip = self.clips.iter().max_by(|a, b| a.duration.total_cmp(&b.duration));
         for sp in &mut self.skins {
             if let Some(id) = sp.id {
                 sp.skin.pose(clip, t, true, &mut sp.joints);
