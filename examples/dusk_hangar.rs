@@ -24,7 +24,7 @@ use trilit::axes::Y_UP_TO_ENU;
 use trilit::overlay::{Draw, Frame, TexId, TexWrite, Vertex as OvVertex};
 use trilit::particles::{Forces, Look, ParticlesId, Spawn};
 use trilit::render::{Options, Post, Renderer, ToneMap, View, NPASS, PASSES};
-use trilit::scene::{CloudNoise, Env, GrassField, GrassMask, Image, Light, Material, Part, Prim, Scene, Spot, Vertex};
+use trilit::scene::{CloudNoise, Env, GrassField, GrassMask, Image, Light, Material, Part, Prim, Probe, Scene, Spot, Vertex};
 use trilit::skin::{pack_skin_ext, Channel, ChannelPath, Clip, Interp, JointNode, Skin};
 use trilit::world::PartId;
 
@@ -1082,6 +1082,25 @@ impl Demo for DuskHangar {
         r.set_clouds(Some(&evening_clouds()));
         // Shoreline, pier piling & coastal boulder wetness darkening + gloss (0..0.25 m above z = 0)
         r.set_wetness_level(Some(0.0));
+        // Box-projected reflection probes: (1) inside the hangar bay for realistic wall/window/pendant reflections on the floatplane & floor,
+        // (2) over the lakeside pier & moored floatplane cove for pier-lamp & forested-shore reflections.
+        r.set_probes(
+            &[
+                Probe {
+                    pos: [0.0, 26.5, 4.2],
+                    min: [-11.5, 17.0, 0.4],
+                    max: [ 11.5, 34.5, 8.2],
+                    margin: 4.0,
+                },
+                Probe {
+                    pos: [-6.0, -16.0, 3.2],
+                    min: [-28.0, -38.0, 0.0],
+                    max: [ 20.0,  14.0, 14.0],
+                    margin: 8.0,
+                },
+            ],
+            256,
+        );
 
         // Wind-animated shoreline grass along the flat cove banks (masked out of lake water, pier & tarmac apron)
         let (clump_verts, clump_idx) = grass_clump();
