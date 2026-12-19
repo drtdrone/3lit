@@ -13,19 +13,20 @@ and for dense indoor scenes, at high frame rates.
 
 ## Features
 
-- Sun with up to three shadow cascades (near, mid, ultra-far with 15% edge blending), hemisphere sky light, exponential and linear fog
-- Dynamic point and spot lights (up to 128 per frame, up to 4 shadowed spots) culled per 16×9×24 frustum cluster (Clustered Forward+ compute pass)
-- Mode 0 PBR materials: base colour, tangent-space normal maps (MikkTSpace vertex `TANGENT` or screen-space derivative fallback), metallic-roughness maps with Cook-Torrance GGX specular, procedural sky IBL (prefiltered 64×64×5 mip cubemap + GGX BRDF LUT), ambient occlusion maps, and emissive maps
+- Sun with up to three shadow cascades (near, mid, ultra-far with 15% edge blending, fragment-free opaque shadow fast path, time-sliced far cascades), hemisphere sky light, exponential and linear fog
+- Dynamic point and spot lights (up to 128 per frame, up to 4 shadowed spots) culled per 16×9×24 frustum cluster (Clustered Forward+ compute pass), plus cached static spot shadows (`set_fixed_lights`)
+- Mode 0 PBR materials: base colour, tangent-space normal maps (MikkTSpace vertex `TANGENT` or screen-space derivative fallback), metallic-roughness maps with Cook-Torrance GGX specular & Kaplanyan/Toksvig Specular AA, procedural sky IBL (prefiltered 64×64×5 mip cubemap + GGX BRDF LUT), box-projected reflection probes (`set_probes`), ambient occlusion maps, and emissive maps
 - Skeletal animation and GPU linear-blend skinning (`skin::Skin`, `skin::Clip`, `update_joints`), loaded directly from glTF skins and animations
-- Instancing with per-instance colours; automatic level-of-detail meshes (meshoptimizer)
-- Static batching of small parts (`merge::merge_static`) and per-part culling (frustum, shadow, pixel size)
+- Instancing with per-instance colours; automatic level-of-detail meshes (meshoptimizer + foliage thinning), opaque front-to-back sorting (`Tune::front_to_back`), and optional GPU frustum culling (`Tune::gpu_cull`)
+- Static batching of small parts (`merge::merge_static`) and per-part culling (frustum, shadow-texel, pixel size)
 - Streaming: groups of parts upload over several frames within a time budget, nearest first
 - Tree rendering: leaves, bark, and octahedral impostors baked on the GPU
-- Water (lake and river shading with flow, foam, sun glints, and dynamic light specular reflections), near-camera grass, volumetric clouds
-- GPU particles: a compute pass moves them (gravity, linear and quadratic drag toward the wind, jet breakup after a distance flown, up to 8 collision planes or rectangles, optional scene depth-buffer collision, splashes spawned on the GPU into up to 3 other systems), optional GPU bitonic back-to-front depth sorting, camera-facing or velocity-stretched quads draw only the live ones; soft edges against surfaces, clear water drops that refract the scene behind them, reflect the sky and catch sun glints and rainbow colours
+- Water (lake and river shading with flow, depth-delta contact foam, soft water edges, Beer-Lambert shallow underwater absorption/refraction, shoreline wetness line via `set_wetness_level`, sun glints, and dynamic light specular reflections), near-camera grass, volumetric clouds (2×2 temporal checkerboard reprojection)
+- GPU particles: a compute pass moves them (gravity, linear and quadratic drag toward the wind, jet breakup after a distance flown, up to 8 collision planes or rectangles, optional scene depth-buffer collision, splashes spawned on the GPU into up to 3 other systems), optional GPU bitonic back-to-front depth sorting, camera-facing or velocity-stretched quads draw only the live ones; random rotation + 2-octave procedural noise alpha erosion for organic smoke/mist, optional half-resolution bilateral-upsampled mist pass (`Tune::half_res_mist`), soft edges against surfaces, clear water drops that refract the scene behind them, reflect the sky and catch sun glints and rainbow colours
 - Shader extensions: append your own WGSL material, ground and surface hooks
-- Optional copy of the opaque scene for refraction and heat-haze materials (works both with and without MSAA)
-- Optional HDR post-processing pipeline (`options::Post`): quarter-res bloom, tone mapping (Reinhard, ACES, AgX), and FXAA
+- Optional copy of the opaque scene for refraction, water absorption/contact foam, and heat-haze materials (works both with and without MSAA)
+- Optional HDR post-processing pipeline (`options::Post`): 13-tap CoD:AW Karis-weighted quarter-res bloom, tone mapping (Reinhard, ACES, AgX), and FXAA
+- Compressed textures (KTX2 / BC7 / BC5 / ASTC) alongside standard RGBA8 images
 - 2D overlay layer for any UI library (positions, colours and textures per frame)
 - Headless rendering to PNG, GPU pass timings, automatic resolution scaling
 
@@ -225,6 +226,13 @@ These keep tile-based GPUs (Apple) fast and cost nothing on desktop GPUs:
   The scene copy (refraction, heat haze, soft particles) works with MSAA enabled
   as well (resolving multisampled depth automatically).
 
+## Building with AI Agents
+
+`3lit` includes dedicated documentation for AI coding agents (Antigravity, Claude Code, Codex, Cursor, etc.) and for users building 3D scenes or apps with them:
+
+- **[AGENTS.md](AGENTS.md)** — Compact technical reference for AI agents: coordinate & reverse-Z rules, minimal app skeleton, feature API cheat-sheet, common pitfalls, and the headless `--shot` / `--bench` / `cargo test` verification loop.
+- **[docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md)** — Practical guide and ready-to-use prompt blueprints (English & Korean) for building outdoor scenes, indoor studios, flight/vehicle simulators, glTF viewers, and custom `ShaderExt` effects with an AI agent.
+
 ## Status
 
 3lit is young and its API will change. Remaining known gaps:
@@ -233,9 +241,8 @@ These keep tile-based GPUs (Apple) fast and cost nothing on desktop GPUs:
   up to 4 spot lights cast shadows (`Light::shadow`); omnidirectional point-light shadows and
   indirect bounce from dynamic lights are not implemented yet.
 - Indoor scenes still take their main light from pre-baked lighting (`Scene::bake`).
-- Water has no large ocean waves or shore foam yet.
+- Water has no large ocean swell waves yet (depth-delta shore/piling contact foam and Beer-Lambert shallow absorption are supported when `set_scene_copy(true)` is enabled).
 - The glTF loader does not read morph targets or Draco compression yet.
-- Large screen-filling mist particles still blend at full resolution (half-resolution particle pass is not added yet).
 
 ## Testing & Requirements
 
