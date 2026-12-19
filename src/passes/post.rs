@@ -21,15 +21,24 @@ struct BloomTex {
     bg_v: wgpu::BindGroup,
 }
 
+/// Full-resolution intermediate texture for FXAA (holds bloom-composited, tone-mapped output).
+struct FxaaTex {
+    size: (u32, u32),
+    view: wgpu::TextureView,
+    bg: wgpu::BindGroup,
+}
+
 pub(crate) struct PostPass {
     /// MSAA depth resolve pipeline & layout
     depth_resolve_pipe: wgpu::RenderPipeline,
     depth_resolve_bgl: wgpu::BindGroupLayout,
-    /// Bloom & composite pipelines
+    /// Bloom, composite, and standalone FXAA pipelines
+    out_format: wgpu::TextureFormat,
     bgl: wgpu::BindGroupLayout,
     extract_pipe: wgpu::RenderPipeline,
     blur_pipe: wgpu::RenderPipeline,
     comp_pipe: wgpu::RenderPipeline,
+    fxaa_pipe: wgpu::RenderPipeline,
     /// Uniform buffers: [extract, blur_h, blur_v, composite]
     u_extract: wgpu::Buffer,
     u_blur_h: wgpu::Buffer,
@@ -37,6 +46,10 @@ pub(crate) struct PostPass {
     u_comp: wgpu::Buffer,
     black: wgpu::TextureView,
     bloom: Option<BloomTex>,
+    fxaa: Option<FxaaTex>,
+    /// Cached per-target bind groups (invalidated on retarget -> zero allocations per frame)
+    bg_ext: Option<wgpu::BindGroup>,
+    bg_comp: Option<(bool, wgpu::BindGroup)>,
 }
 
 impl PostPass {
@@ -123,6 +136,7 @@ impl PostPass {
         let extract_pipe = mk("bloom-extract", "fs_bloom_extract", wgpu::TextureFormat::Rgba16Float);
         let blur_pipe = mk("bloom-blur", "fs_bloom_blur", wgpu::TextureFormat::Rgba16Float);
         let comp_pipe = mk("post-composite", "fs_composite", out_format);
+        let fxaa_pipe = mk("post-fxaa", "fs_fxaa", out_format);
 
         let mk_ubo = |label| device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
@@ -150,16 +164,21 @@ impl PostPass {
         Self {
             depth_resolve_pipe,
             depth_resolve_bgl,
+            out_format,
             bgl,
             extract_pipe,
             blur_pipe,
             comp_pipe,
+            fxaa_pipe,
             u_extract: mk_ubo("post-u-extract"),
             u_blur_h: mk_ubo("post-u-blur-h"),
             u_blur_v: mk_ubo("post-u-blur-v"),
             u_comp: mk_ubo("post-u-comp"),
             black: black_tex.create_view(&Default::default()),
             bloom: None,
+            fxaa: None,
+            bg_ext: None,
+            bg_comp: None,
         }
     }
 
@@ -190,10 +209,43 @@ impl PostPass {
         rp.draw(0..3, 0..1);
     }
 
+    /// Invalidate cached bind groups referencing the scene offscreen target (call on `Renderer::retarget`).
+    pub fn invalidate_bgs(&mut self) {
+        self.bg_ext = None;
+        self.bg_comp = None;
+    }
+
+    fn ensure_fxaa(&mut self, device: &wgpu::Device, smp: &wgpu::Sampler, rsize: (u32, u32)) {
+        if self.fxaa.as_ref().is_some_and(|f| f.size == rsize) { return; }
+        let view = device.create_texture(&wgpu::TextureDescriptor {
+            texture_binding_view_dimension: None,
+            label: Some("post-fxaa-src"),
+            size: wgpu::Extent3d { width: rsize.0.max(1), height: rsize.1.max(1), depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.out_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }).create_view(&Default::default());
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("post-fxaa"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(smp) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.black) },
+                wgpu::BindGroupEntry { binding: 3, resource: self.u_comp.as_entire_binding() },
+            ],
+        });
+        self.fxaa = Some(FxaaTex { size: rsize, view, bg });
+    }
+
     fn ensure_bloom(&mut self, device: &wgpu::Device, smp: &wgpu::Sampler, rsize: (u32, u32)) {
         let bw = (rsize.0 / 4).max(1);
         let bh = (rsize.1 / 4).max(1);
         if self.bloom.as_ref().is_some_and(|b| b.size == (bw, bh)) { return; }
+        self.bg_comp = None;
         let mk_tex = |label| {
             device.create_texture(&wgpu::TextureDescriptor {
                 texture_binding_view_dimension: None,
@@ -226,15 +278,46 @@ impl PostPass {
         self.bloom = Some(BloomTex { size: (bw, bh), a, b, bg_h, bg_v });
     }
 
-    /// Run optional HDR bloom + exposure + tone mapping + FXAA from `src` into `dst`.
+    /// Run optional HDR bloom + exposure + tone mapping + standalone FXAA from `src` into `dst`.
+    /// Bind groups are cached across frames (zero allocations per frame).
     #[allow(clippy::too_many_arguments)]
     pub fn record(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder,
                   src: &wgpu::TextureView, dst: &wgpu::TextureView, smp: &wgpu::Sampler,
                   rsize: (u32, u32), post: Post, ts: Option<wgpu::RenderPassTimestampWrites>) {
         let tm = match post.tone_map { ToneMap::None => 0.0, ToneMap::Reinhard => 1.0, ToneMap::Aces => 2.0, ToneMap::Agx => 3.0 };
         let use_bloom = post.bloom > 0.0;
+        fn run_pass(enc: &mut wgpu::CommandEncoder, label: &str, pipe: &wgpu::RenderPipeline, bg: &wgpu::BindGroup, out: &wgpu::TextureView, tsw: Option<wgpu::RenderPassTimestampWrites>) {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                multiview_mask: None,
+                label: Some(label),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    depth_slice: None,
+                    view: out,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: tsw,
+                occlusion_query_set: None,
+            });
+            rp.set_pipeline(pipe);
+            rp.set_bind_group(0, bg, &[]);
+            rp.draw(0..3, 0..1);
+        }
         if use_bloom {
             self.ensure_bloom(device, smp, rsize);
+            if self.bg_ext.is_none() {
+                self.bg_ext = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("bloom-extract"),
+                    layout: &self.bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(smp) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.black) },
+                        wgpu::BindGroupEntry { binding: 3, resource: self.u_extract.as_entire_binding() },
+                    ],
+                }));
+            }
             let b = self.bloom.as_ref().unwrap();
             let (inv_bw, inv_bh) = (1.0 / b.size.0 as f32, 1.0 / b.size.1 as f32);
             let ue = PostU { p0: [post.exposure, post.bloom, post.bloom_threshold, tm], p1: [0.0, inv_bw, inv_bh, 0.0], p2: [0.0; 4] };
@@ -244,37 +327,9 @@ impl PostPass {
             queue.write_buffer(&self.u_blur_h, 0, bytemuck::bytes_of(&uh));
             queue.write_buffer(&self.u_blur_v, 0, bytemuck::bytes_of(&uv));
 
-            let bg_ext = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("bloom-extract"),
-                layout: &self.bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(smp) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.black) },
-                    wgpu::BindGroupEntry { binding: 3, resource: self.u_extract.as_entire_binding() },
-                ],
-            });
-            let run_pass = |enc: &mut wgpu::CommandEncoder, label, pipe, bg, out| {
-                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    multiview_mask: None,
-                    label: Some(label),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        depth_slice: None,
-                        view: out,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                rp.set_pipeline(pipe);
-                rp.set_bind_group(0, bg, &[]);
-                rp.draw(0..3, 0..1);
-            };
-            run_pass(enc, "bloom-extract", &self.extract_pipe, &bg_ext, &b.a);
-            run_pass(enc, "bloom-blur-h", &self.blur_pipe, &b.bg_h, &b.b);
-            run_pass(enc, "bloom-blur-v", &self.blur_pipe, &b.bg_v, &b.a);
+            run_pass(enc, "bloom-extract", &self.extract_pipe, self.bg_ext.as_ref().unwrap(), &b.a, None);
+            run_pass(enc, "bloom-blur-h", &self.blur_pipe, &b.bg_h, &b.b, None);
+            run_pass(enc, "bloom-blur-v", &self.blur_pipe, &b.bg_v, &b.a, None);
         }
         let uc = PostU {
             p0: [post.exposure, post.bloom.max(0.0), post.bloom_threshold, tm],
@@ -282,32 +337,28 @@ impl PostPass {
             p2: [0.0; 4],
         };
         queue.write_buffer(&self.u_comp, 0, bytemuck::bytes_of(&uc));
-        let bloom_v = if use_bloom { &self.bloom.as_ref().unwrap().a } else { &self.black };
-        let bg_comp = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("post-comp"),
-            layout: &self.bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(smp) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(bloom_v) },
-                wgpu::BindGroupEntry { binding: 3, resource: self.u_comp.as_entire_binding() },
-            ],
-        });
-        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            multiview_mask: None,
-            label: Some("post"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                depth_slice: None,
-                view: dst,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: ts,
-            occlusion_query_set: None,
-        });
-        rp.set_pipeline(&self.comp_pipe);
-        rp.set_bind_group(0, &bg_comp, &[]);
-        rp.draw(0..3, 0..1);
+        if self.bg_comp.as_ref().is_none_or(|(b, _)| *b != use_bloom) {
+            let bloom_v = if use_bloom { &self.bloom.as_ref().unwrap().a } else { &self.black };
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("post-comp"),
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(smp) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(bloom_v) },
+                    wgpu::BindGroupEntry { binding: 3, resource: self.u_comp.as_entire_binding() },
+                ],
+            });
+            self.bg_comp = Some((use_bloom, bg));
+        }
+        if post.fxaa { self.ensure_fxaa(device, smp, rsize); }
+        let bg_comp = &self.bg_comp.as_ref().unwrap().1;
+        if post.fxaa {
+            let fx = self.fxaa.as_ref().unwrap();
+            run_pass(enc, "post-grade", &self.comp_pipe, bg_comp, &fx.view, None);
+            run_pass(enc, "post-fxaa", &self.fxaa_pipe, &fx.bg, dst, ts);
+        } else {
+            run_pass(enc, "post", &self.comp_pipe, bg_comp, dst, ts);
+        }
     }
 }

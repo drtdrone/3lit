@@ -546,16 +546,20 @@ fn shade_in(i: VOutI, ff: bool) -> vec4<f32> {
   let recv = !mflag(0u);
   let irr = indoor_irr(i.wpos, n);
   let amb = irr * fr.lamp.rgb * ao;
-  var col = base.rgb * (1.0 - metal) * (amb + dyn_lights_r(n, i.wpos, recv)) * 0.31830988618 + emi;
-  if (mmode() < 0.5 && (mat.pbr.x > 0.0 || (pf & 2u) != 0u)) {
+  let use_spec = mmode() < 0.5 && (mat.pbr.x > 0.0 || (pf & 2u) != 0u);
+  var col: vec3<f32>;
+  if (!use_spec) {
+    col = base.rgb * (1.0 - metal) * (amb + dyn_lights_r(n, i.wpos, recv)) * 0.31830988618 + emi;
+  } else {
     let r = clamp(rough, 0.04, 1.0);
     let a = r * r;
     let a2 = a * a;
     let V = normalize(fr.cam.xyz - i.wpos);
     let ndv = max(dot(n, V), 1e-4);
     let F0 = mix(vec3<f32>(0.04), base.rgb, metal);
+    let dl = dyn_lights_pbr(n, V, i.wpos, F0, a2, ndv, recv);
     let F_env = F0 + (max(vec3<f32>(1.0 - r), F0) - F0) * pow(1.0 - ndv, 5.0);
-    col += pbr_dyn_spec(n, V, i.wpos, F0, a2, ndv, recv) + amb * F_env * (1.0 - r * 0.5) * 0.31830988618;
+    col = base.rgb * (1.0 - metal) * (amb + dl.diff) * 0.31830988618 + dl.spec + amb * F_env * (1.0 - r * 0.5) * 0.31830988618 + emi;
   }
   return vec4<f32>(col, base.a);
 }
@@ -614,20 +618,27 @@ fn cluster_id_at(p: vec3<f32>) -> i32 {
   return i32(cx + cy * CLUSTER_X + cz * (CLUSTER_X * CLUSTER_Y));
 }
 
-fn eval_dyn_light(j: u32, n: vec3<f32>, p: vec3<f32>, recv: bool) -> vec3<f32> {
+struct DynLit { diff: vec3<f32>, spec: vec3<f32> };
+
+/// Unified per-light evaluation (diffuse irradiance + optional GGX specular) with a single shadow tap.
+fn eval_dyn_lit(j: u32, n: vec3<f32>, V: vec3<f32>, p: vec3<f32>, F0: vec3<f32>, a2: f32, ndv: f32, recv: bool, do_spec: bool) -> DynLit {
   let l = fr.lights[j];
   let v = l.pos.xyz - p;
   let d2 = max(dot(v, v), 1e-4);
-  let w = clamp(1.0 - (d2 * d2) / (l.pos.w * l.pos.w * l.pos.w * l.pos.w), 0.0, 1.0);
-  if (w <= 0.0) { return vec3<f32>(0.0); }
+  let r2 = l.pos.w * l.pos.w;
+  let w = clamp(1.0 - (d2 * d2) / (r2 * r2), 0.0, 1.0);
+  if (w <= 0.0) { return DynLit(vec3<f32>(0.0), vec3<f32>(0.0)); }
   let L = v * inverseSqrt(d2);
   var cone = 1.0;
   if (l.dir.w > -1.5) { cone = smoothstep(l.dir.w, l.col.w, dot(-L, l.dir.xyz)); }
   let ndl = max(dot(n, L), 0.0);
-  if (cone * ndl <= 0.0) { return vec3<f32>(0.0); }
+  if (cone * ndl <= 0.0) { return DynLit(vec3<f32>(0.0), vec3<f32>(0.0)); }
   var vis = 1.0;
   if (recv && l.sh.x >= 0.0) { vis = spot_shadow(i32(l.sh.x), p, n, sqrt(d2) * l.sh.y); }
-  return l.col.rgb * (ndl * cone * vis * w * w / d2);
+  let rad = l.col.rgb * (ndl * cone * vis * w * w / d2);
+  var spec = vec3<f32>(0.0);
+  if (do_spec) { spec = rad * ggx_brdf(n, V, L, F0, a2, ndv, ndl); }
+  return DynLit(rad, spec);
 }
 
 /// Light arriving from the dynamic lights on a surface at p with normal n (same scale as sun_col x n·l).
@@ -635,68 +646,38 @@ fn eval_dyn_light(j: u32, n: vec3<f32>, p: vec3<f32>, recv: bool) -> vec3<f32> {
 /// Uses the 16×9×24 cluster table when active, falling back to a linear scan if disabled or outside the frustum.
 fn dyn_lights(n: vec3<f32>, p: vec3<f32>) -> vec3<f32> { return dyn_lights_r(n, p, true); }
 fn dyn_lights_r(n: vec3<f32>, p: vec3<f32>, recv: bool) -> vec3<f32> {
+  return dyn_lights_core(n, vec3<f32>(0.0), p, vec3<f32>(0.0), 1.0, 1.0, recv, false).diff;
+}
+
+/// Combined diffuse + GGX specular dynamic lighting in a single cluster lookup and shadow loop.
+fn dyn_lights_pbr(n: vec3<f32>, V: vec3<f32>, p: vec3<f32>, F0: vec3<f32>, a2: f32, ndv: f32, recv: bool) -> DynLit {
+  return dyn_lights_core(n, V, p, F0, a2, ndv, recv, true);
+}
+
+fn dyn_lights_core(n: vec3<f32>, V: vec3<f32>, p: vec3<f32>, F0: vec3<f32>, a2: f32, ndv: f32, recv: bool, do_spec: bool) -> DynLit {
   let k = u32(fr.nlight.x);
-  if (k == 0u) { return vec3<f32>(0.0); }
-  var e = vec3<f32>(0.0);
+  if (k == 0u) { return DynLit(vec3<f32>(0.0), vec3<f32>(0.0)); }
+  var d_acc = vec3<f32>(0.0);
+  var s_acc = vec3<f32>(0.0);
   if (fr.nlight.w > 0.5) {
     let cid = cluster_id_at(p);
     if (cid >= 0) {
       let base = u32(cid) * MAX_PER_CLUSTER;
       let cnt = cluster_counts[u32(cid)];
       for (var m = 0u; m < cnt; m++) {
-        e += eval_dyn_light(cluster_indices[base + m], n, p, recv);
+        let dl = eval_dyn_lit(cluster_indices[base + m], n, V, p, F0, a2, ndv, recv, do_spec);
+        d_acc += dl.diff;
+        s_acc += dl.spec;
       }
-      return e;
+      return DynLit(d_acc, s_acc);
     }
   }
   for (var j = 0u; j < k; j++) {
-    e += eval_dyn_light(j, n, p, recv);
+    let dl = eval_dyn_lit(j, n, V, p, F0, a2, ndv, recv, do_spec);
+    d_acc += dl.diff;
+    s_acc += dl.spec;
   }
-  return e;
-}
-
-fn eval_water_spec(j: u32, nW: vec3<f32>, V: vec3<f32>, p: vec3<f32>, ndv: f32, a2: f32) -> vec3<f32> {
-  let l = fr.lights[j];
-  let v = l.pos.xyz - p;
-  let d2 = max(dot(v, v), 1e-4);
-  let w = clamp(1.0 - (d2 * d2) / (l.pos.w * l.pos.w * l.pos.w * l.pos.w), 0.0, 1.0);
-  if (w <= 0.0) { return vec3<f32>(0.0); }
-  let L = v * inverseSqrt(d2);
-  var cone = 1.0;
-  if (l.dir.w > -1.5) { cone = smoothstep(l.dir.w, l.col.w, dot(-L, l.dir.xyz)); }
-  let ndl = max(dot(nW, L), 0.0);
-  if (cone * ndl <= 0.0) { return vec3<f32>(0.0); }
-  var vis_sh = 1.0;
-  if (l.sh.x >= 0.0) { vis_sh = spot_shadow(i32(l.sh.x), p, vec3<f32>(0.0, 0.0, 1.0), sqrt(d2) * l.sh.y); }
-  let H = normalize(L + V);
-  let ndh = max(dot(nW, H), 0.0);
-  let dd = ndh * ndh * (a2 - 1.0) + 1.0;
-  let D = a2 / (3.14159265 * dd * dd);
-  let F = 0.02 + 0.98 * pow(1.0 - max(dot(V, H), 0.0), 5.0);
-  let vis = 0.5 / max(ndl * sqrt(ndv * ndv * (1.0 - a2) + a2) + ndv * sqrt(ndl * ndl * (1.0 - a2) + a2), 1e-5);
-  return l.col.rgb * (ndl * cone * vis_sh * w * w / d2) * D * F * vis;
-}
-
-/// Dynamic light GGX specular glint on water, using the same cluster lookup as dyn_lights.
-fn water_dyn_spec(nW: vec3<f32>, V: vec3<f32>, p: vec3<f32>, ndv: f32, a2: f32) -> vec3<f32> {
-  let k = u32(fr.nlight.x);
-  if (k == 0u) { return vec3<f32>(0.0); }
-  var e = vec3<f32>(0.0);
-  if (fr.nlight.w > 0.5) {
-    let cid = cluster_id_at(p);
-    if (cid >= 0) {
-      let base = u32(cid) * MAX_PER_CLUSTER;
-      let cnt = cluster_counts[u32(cid)];
-      for (var m = 0u; m < cnt; m++) {
-        e += eval_water_spec(cluster_indices[base + m], nW, V, p, ndv, a2);
-      }
-      return e;
-    }
-  }
-  for (var j = 0u; j < k; j++) {
-    e += eval_water_spec(j, nW, V, p, ndv, a2);
-  }
-  return e;
+  return DynLit(d_acc, s_acc);
 }
 
 /// MikkTSpace vertex-tangent normal mapping (when glTF TANGENT attribute is present).
@@ -737,44 +718,6 @@ fn ggx_brdf(n: vec3<f32>, V: vec3<f32>, L: vec3<f32>, F0: vec3<f32>, a2: f32, nd
   let F = F0 + (vec3<f32>(1.0) - F0) * pow(1.0 - vdh, 5.0);
   let vis = 0.5 / max(ndl * sqrt(ndv * ndv * (1.0 - a2) + a2) + ndv * sqrt(ndl * ndl * (1.0 - a2) + a2), 1e-5);
   return D * F * vis;
-}
-
-fn eval_pbr_spec(j: u32, n: vec3<f32>, V: vec3<f32>, p: vec3<f32>, F0: vec3<f32>, a2: f32, ndv: f32, recv: bool) -> vec3<f32> {
-  let l = fr.lights[j];
-  let v = l.pos.xyz - p;
-  let d2 = max(dot(v, v), 1e-4);
-  let w = clamp(1.0 - (d2 * d2) / (l.pos.w * l.pos.w * l.pos.w * l.pos.w), 0.0, 1.0);
-  if (w <= 0.0) { return vec3<f32>(0.0); }
-  let L = v * inverseSqrt(d2);
-  var cone = 1.0;
-  if (l.dir.w > -1.5) { cone = smoothstep(l.dir.w, l.col.w, dot(-L, l.dir.xyz)); }
-  let ndl = max(dot(n, L), 0.0);
-  if (cone * ndl <= 0.0) { return vec3<f32>(0.0); }
-  var vis_sh = 1.0;
-  if (recv && l.sh.x >= 0.0) { vis_sh = spot_shadow(i32(l.sh.x), p, n, sqrt(d2) * l.sh.y); }
-  return l.col.rgb * (ndl * cone * vis_sh * w * w / d2) * ggx_brdf(n, V, L, F0, a2, ndv, ndl);
-}
-
-/// Clustered dynamic light GGX specular contribution for Mode 0 PBR materials.
-fn pbr_dyn_spec(n: vec3<f32>, V: vec3<f32>, p: vec3<f32>, F0: vec3<f32>, a2: f32, ndv: f32, recv: bool) -> vec3<f32> {
-  let k = u32(fr.nlight.x);
-  if (k == 0u) { return vec3<f32>(0.0); }
-  var e = vec3<f32>(0.0);
-  if (fr.nlight.w > 0.5) {
-    let cid = cluster_id_at(p);
-    if (cid >= 0) {
-      let base = u32(cid) * MAX_PER_CLUSTER;
-      let cnt = cluster_counts[u32(cid)];
-      for (var m = 0u; m < cnt; m++) {
-        e += eval_pbr_spec(cluster_indices[base + m], n, V, p, F0, a2, ndv, recv);
-      }
-      return e;
-    }
-  }
-  for (var j = 0u; j < k; j++) {
-    e += eval_pbr_spec(j, n, V, p, F0, a2, ndv, recv);
-  }
-  return e;
 }
 
 // Sun (shadow map) + hemisphere light + dynamic lights, Lambert
@@ -839,16 +782,18 @@ fn shade(i: VOut, ff: bool) -> vec4<f32> {
       let ndl = max(dot(n, Ls), 0.0);
       let sh = select(1.0, shadow_at(i.wpos, n), recv && ndl > 0.0);
       let hemi = mix(fr.hemi_gnd.rgb, fr.hemi_sky.rgb, n.z * 0.5 + 0.5) * ao;
-      c = d * (fr.sun_col.rgb * ndl * sh + hemi + dyn_lights_r(n, i.wpos, recv)) * 0.31830988618 + emi;
-      if (use_spec) {
+      if (!use_spec) {
+        c = d * (fr.sun_col.rgb * ndl * sh + hemi + dyn_lights_r(n, i.wpos, recv)) * 0.31830988618 + emi;
+      } else {
         let r = clamp(rough, 0.04, 1.0);
         let a = r * r;
         let a2 = a * a;
         let V = normalize(fr.cam.xyz - i.wpos);
         let ndv = max(dot(n, V), 1e-4);
         let F0 = mix(vec3<f32>(0.04), base.rgb, metal);
+        let dl = dyn_lights_pbr(n, V, i.wpos, F0, a2, ndv, recv);
+        c = d * (fr.sun_col.rgb * ndl * sh + hemi + dl.diff) * 0.31830988618 + dl.spec + emi;
         if (ndl > 0.0) { c += fr.sun_col.rgb * (ndl * sh) * ggx_brdf(n, V, Ls, F0, a2, ndv, ndl); }
-        c += pbr_dyn_spec(n, V, i.wpos, F0, a2, ndv, recv);
         let R = reflect(-V, n);
         let F_env = F0 + (max(vec3<f32>(1.0 - r), F0) - F0) * pow(1.0 - ndv, 5.0);
         if (fr.atlas2.z > 0.5) {
@@ -914,27 +859,43 @@ fn fs_shadow(i: ShOut) {
 var<private> w_lost: f32;
 fn lake_g(p: vec2<f32>) -> vec2<f32> {
   w_lost = 0.0;
-  var d0 = vec2<f32>(1.0, 0.0);
-  if (length(fr.water.yz) > 1e-3) { d0 = normalize(fr.water.yz); }
-  var L = array<vec4<f32>, 4>(vec4<f32>(1.7, 0.0, 0.4, 0.0), vec4<f32>(0.9, 0.610865, 0.28, 1.7), vec4<f32>(0.37, -0.436332, 0.2, 3.4), vec4<f32>(0.13, 1.221730, 0.12, 5.1));
+  // fr.water.yz is already normalized on the CPU (render.rs)
+  let d0 = fr.water.yz;
+  // Precomputed per-octave (kw, cos_ang, sin_ang, amp) and (omega, phase0) — avoids per-pixel trig/sqrt in loop
+  const K0: vec4<f32> = vec4<f32>(3.69599135, 1.0,       0.0,       0.40);
+  const K1: vec4<f32> = vec4<f32>(6.98131700, 0.8191520, 0.5735764, 0.28);
+  const K2: vec4<f32> = vec4<f32>(16.9815820, 0.9063078, -0.4226183, 0.20);
+  const K3: vec4<f32> = vec4<f32>(48.3321947, 0.3420201, 0.9396926, 0.12);
+  let ls = array<vec4<f32>, 4>(K0, K1, K2, K3);
+  let op = array<vec2<f32>, 4>(
+    vec2<f32>(6.0214343, 0.0),
+    vec2<f32>(8.2756704, 1.7),
+    vec2<f32>(12.906948, 3.4),
+    vec2<f32>(21.774730, 5.1),
+  );
   let s = fr.water.w;
   var g = vec2<f32>(0.0);
   for (var k = 0; k < 4; k++) {
-    let l = L[k];
-    let d = vec2<f32>(d0.x * cos(l.y) - d0.y * sin(l.y), d0.x * sin(l.y) + d0.y * cos(l.y));
-    let kw = 6.2831853 / l.x;
-    let ph = kw * dot(d, p);
+    let l = ls[k];
+    let d = vec2<f32>(d0.x * l.y - d0.y * l.z, d0.x * l.z + d0.y * l.y);
+    let ph = l.x * dot(d, p);
     let aa = clamp(1.0 - fwidth(ph) / 1.2, 0.0, 1.0);
-    g += aa * l.z * s * cos(ph - sqrt(9.81 * kw) * fr.water.x + l.w) * d;
-    w_lost += l.z * l.z * 0.5 * s * s * (1.0 - aa * aa);
+    g += aa * l.w * s * cos(ph - op[k].x * fr.water.x + op[k].y) * d;
+    w_lost += l.w * l.w * 0.5 * s * s * (1.0 - aa * aa);
   }
   return g;
 }
 fn rip(p: vec2<f32>) -> vec2<f32> {
-  var W = array<vec3<f32>, 4>(vec3<f32>(1.0, 0.25, 3.1), vec3<f32>(0.4, 1.0, 4.7), vec3<f32>(-0.7, 0.8, 8.3), vec3<f32>(0.9, -0.5, 13.0));
+  // Pre-normalized ripple directions (dx, dy, freq) — avoids per-pixel normalize() in loop
+  const W = array<vec3<f32>, 4>(
+    vec3<f32>( 0.9701425,  0.2425356, 3.1),
+    vec3<f32>( 0.3713907,  0.9284767, 4.7),
+    vec3<f32>(-0.6585046,  0.7525767, 8.3),
+    vec3<f32>( 0.8741573, -0.4856429, 13.0),
+  );
   var g = vec2<f32>(0.0);
   for (var k = 0; k < 4; k++) {
-    let d = normalize(W[k].xy);
+    let d = W[k].xy;
     let ph = W[k].z * dot(d, p) + f32(k) * 1.7;
     let aa = clamp(1.0 - fwidth(ph) / 1.5, 0.0, 1.0);
     g += aa * cos(ph) * d * (0.55 / (1.0 + f32(k)));
@@ -969,21 +930,22 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
     cap = fr.water2.x * smoothstep(100.0, 600.0, dist);
   }
   let V = normalize(fr.cam.xyz - i.wpos);
-  let fres = 0.02 + 0.98 * pow(1.0 - max(dot(nW, V), 0.0), 5.0);
+  let ndv = max(dot(nW, V), 1e-4);
+  let fres = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
   // base: shallow water color where shallow (light from underwater soil and sand)
   let base = mix(mat.imp.rgb, mat.base.rgb, smoothstep(0.0, 2.0, depth));
-  var c = sunlit(base, nW, i.wpos);
-  // sun glint GGX (same formula as standard PBR: α² = 0.07⁴ + removed wave variance + far capillary ripple variance)
   let Ls = fr.sun_dir.xyz;
   let H = normalize(Ls + V);
-  let ndl = max(dot(nW, Ls), 0.0); let ndv = max(dot(nW, V), 1e-4); let ndh = max(dot(nW, H), 0.0);
+  let ndl = max(dot(nW, Ls), 0.0);
   let a2 = 0.07 * 0.07 * 0.07 * 0.07 + w_lost + cap;
-  let dd = ndh * ndh * (a2 - 1.0) + 1.0;
-  let D = a2 / (3.14159265 * dd * dd);
-  let F = 0.02 + 0.98 * pow(1.0 - max(dot(V, H), 0.0), 5.0);
-  let vis = 0.5 / max(ndl * sqrt(ndv * ndv * (1.0 - a2) + a2) + ndv * sqrt(ndl * ndl * (1.0 - a2) + a2), 1e-5);
-  if (ndl > 0.0 && ff) { c += fr.sun_col.rgb * ndl * shadow_at(i.wpos, vec3<f32>(0.0, 0.0, 1.0)) * D * F * vis; }
-  if (ff) { c += water_dyn_spec(nW, V, i.wpos, ndv, a2); }
+  let sh = select(1.0, shadow_at(i.wpos, vec3<f32>(0.0, 0.0, 1.0)), ndl > 0.0);
+  let hemi = mix(fr.hemi_gnd.rgb, fr.hemi_sky.rgb, nW.z * 0.5 + 0.5);
+  // Single cluster lookup + single shadow tap for both diffuse and GGX specular dynamic lights
+  let dl = dyn_lights_core(nW, V, i.wpos, vec3<f32>(0.02), a2, ndv, true, ff);
+  var c = base * (fr.sun_col.rgb * ndl * sh + hemi + dl.diff) * 0.31830988618;
+  // sun glint GGX (same formula as standard PBR: α² = 0.07⁴ + removed wave variance + far capillary ripple variance)
+  if (ndl > 0.0 && ff) { c += fr.sun_col.rgb * (ndl * sh) * ggx_brdf(nW, V, Ls, vec3<f32>(0.02), a2, ndv, ndl); }
+  if (ff) { c += dl.spec; }
   // sky reflection
   let rW = reflect(-V, nW);
   c = mix(c, mix(fr.horizon.rgb, fr.zenith.rgb, pow(clamp(rW.z, 0.0, 1.0), 0.5)), fres);

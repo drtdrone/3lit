@@ -107,16 +107,19 @@ fn grade_at(uv: vec2<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_composite(i: VOut) -> @location(0) vec4<f32> {
-  let center = grade_at(i.uv);
-  if (pu.p1.x < 0.5) {
-    return vec4<f32>(center, 1.0);
-  }
-  // FXAA 3.11 style luma-directed edge anti-aliasing
+  return vec4<f32>(grade_at(i.uv), 1.0);
+}
+
+// Standalone FXAA 3.11 pass reading an already bloom-composited & tone-mapped image
+// (evaluates bloom & tonemap once per pixel instead of 9 times).
+@fragment
+fn fs_fxaa(i: VOut) -> @location(0) vec4<f32> {
+  let center = textureSampleLevel(t_src, s_lin, i.uv, 0.0).rgb;
   let d = vec2<f32>(pu.p1.y, pu.p1.z);
-  let nw = grade_at(i.uv + vec2<f32>(-d.x, -d.y));
-  let ne = grade_at(i.uv + vec2<f32>( d.x, -d.y));
-  let sw = grade_at(i.uv + vec2<f32>(-d.x,  d.y));
-  let se = grade_at(i.uv + vec2<f32>( d.x,  d.y));
+  let nw = textureSampleLevel(t_src, s_lin, i.uv + vec2<f32>(-d.x, -d.y), 0.0).rgb;
+  let ne = textureSampleLevel(t_src, s_lin, i.uv + vec2<f32>( d.x, -d.y), 0.0).rgb;
+  let sw = textureSampleLevel(t_src, s_lin, i.uv + vec2<f32>(-d.x,  d.y), 0.0).rgb;
+  let se = textureSampleLevel(t_src, s_lin, i.uv + vec2<f32>( d.x,  d.y), 0.0).rgb;
   let l_m  = luma(center);
   let l_nw = luma(nw);
   let l_ne = luma(ne);
@@ -132,8 +135,8 @@ fn fs_composite(i: VOut) -> @location(0) vec4<f32> {
   let rcp = 1.0 / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
   dir = clamp(dir * rcp, vec2<f32>(-8.0), vec2<f32>(8.0)) * d;
 
-  let rgb_a = 0.5 * (grade_at(i.uv + dir * (1.0 / 3.0 - 0.5)) + grade_at(i.uv + dir * (2.0 / 3.0 - 0.5)));
-  let rgb_b = rgb_a * 0.5 + 0.25 * (grade_at(i.uv + dir * -0.5) + grade_at(i.uv + dir * 0.5));
+  let rgb_a = 0.5 * (textureSampleLevel(t_src, s_lin, i.uv + dir * (1.0 / 3.0 - 0.5), 0.0).rgb + textureSampleLevel(t_src, s_lin, i.uv + dir * (2.0 / 3.0 - 0.5), 0.0).rgb);
+  let rgb_b = rgb_a * 0.5 + 0.25 * (textureSampleLevel(t_src, s_lin, i.uv + dir * -0.5, 0.0).rgb + textureSampleLevel(t_src, s_lin, i.uv + dir * 0.5, 0.0).rgb);
   let l_b = luma(rgb_b);
   let out_c = select(rgb_b, rgb_a, l_b < l_min || l_b > l_max);
   return vec4<f32>(out_c, 1.0);

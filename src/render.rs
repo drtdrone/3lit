@@ -44,6 +44,8 @@ enum ExtRes { Buf(wgpu::Buffer), Tex(wgpu::TextureView) }
 struct MatU { base: [f32; 4], emissive: [f32; 4], flags: [f32; 4], photo: [f32; 4], extra: [f32; 4], imp: [f32; 4], ext: [[f32; 4]; 22], dith: [f32; 4], pbr: [f32; 4], pbr_uv: [f32; 4], skin: [u32; 4] }
 /// Byte offset of MatU::skin (rewritten when attaching a skeletal skin)
 const SKIN_OFF: u64 = std::mem::offset_of!(MatU, skin) as u64;
+/// Byte offset of FrameU::shadow_vp (used to update cascade 2/3 shadow uniforms with 64 bytes instead of ~10 KB)
+const SHADOW_VP_OFF: u64 = std::mem::offset_of!(FrameU, shadow_vp) as u64;
 /// Maximum joint matrices stored in the GPU skinning palette buffer (4096 × 64 B = 256 KB)
 const MAX_JOINTS: u32 = 4096;
 
@@ -1263,6 +1265,7 @@ impl Renderer {
         let (w, h) = self.target.size();
         self.rsize = crate::quality::render_size(w, h, self.dpr, &self.quality, self.scale);
         self.tg = make_targets(&self.device, self.target.format(), self.scene_fmt, (w, h), self.rsize, if self.quality.msaa { MSAA } else { 1 }, &self.blit_bgl, &self.s_lin, self.target.late(), &self.grab_bgl, self.grab, self.tune.post.active(), &self.post);
+        self.post.invalidate_bgs();
         self.particles.invalidate_sim_bg();
         if let Some(sc) = &mut self.scene { sc.bundles = None; } // scene copy bind group (group 2) changes
     }
@@ -1365,15 +1368,17 @@ impl Renderer {
                 sc.frame_u.cam_fwd = [v.fwd.x, v.fwd.y, v.fwd.z, 0.0];
                 sc.spots = pick_lights(&mut sc.frame_u, &self.lights, &mut self.light_pick, v.eye, sc.spot_t, self.tune.shadows && self.spot_req, self.tune.light_clusters);
                 for k in 0..sc.spots as usize { self.queue.write_buffer(&self.spot_buf, 256 * k as u64, bytemuck::cast_slice(&sc.frame_u.spot_vp[k])); }
+                let kpx = self.rsize.1 as f32 / (2.0 * (v.fov_y * 0.5).tan());
                 if let Some((_, size, half, far, half2, half3)) = &sc.shadow {
                     // Shadow box follows the camera, snapped to shadow texels (prevents shimmering)
                     let l = Vec3::from_slice(&sc.frame_u.sun_dir[..3]).normalize();
                     let up = if l.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z };
                     let lv0 = Mat4::look_to_rh(Vec3::ZERO, -l, up);
+                    let lv0_inv = lv0.transpose(); // orthonormal rotation matrix
                     let texel = 2.0 * half / *size as f32;
                     let fc = lv0.transform_point3(v.focus);
                     let snap = Vec3::new((fc.x / texel).round() * texel, (fc.y / texel).round() * texel, fc.z);
-                    let center = lv0.inverse().transform_point3(snap);
+                    let center = lv0_inv.transform_point3(snap);
                     let lv = Mat4::look_to_rh(center + l * (far * 0.5), -l, up);
                     let pr = Mat4::orthographic_rh(-half, *half, -half, *half, 0.0, *far);
                     sc.frame_u.shadow_vp = (pr * lv).to_cols_array_2d();
@@ -1385,7 +1390,7 @@ impl Renderer {
                         if let Some(g) = self.shadow_ground { c0.z = g; }
                         let fc = lv0.transform_point3(c0);
                         let snap = Vec3::new((fc.x / texel).round() * texel, (fc.y / texel).round() * texel, fc.z);
-                        let center = lv0.inverse().transform_point3(snap);
+                        let center = lv0_inv.transform_point3(snap);
                         let far_d = 3.0 * h;
                         let lv = Mat4::look_to_rh(center + l * (far_d * 0.5), -l, up);
                         (Mat4::orthographic_rh(-h, h, -h, h, 0.0, far_d) * lv).to_cols_array_2d()
@@ -1394,7 +1399,7 @@ impl Renderer {
                     if *half3 > 0.0 { sc.frame_u.shadow_vp3 = make_far(*half3); }
                 }
                 // Screen height in pixels / (2 tan(fov/2)): same value for tree leaf thinning (shader) and LOD selection
-                sc.frame_u.shadow_px[3] = self.rsize.1 as f32 / (2.0 * (v.fov_y * 0.5).tan());
+                sc.frame_u.shadow_px[3] = kpx;
                 // Water: wave slope and ripple variance from wind (baked four-octave variance 0.1464)
                 let ws = self.water[1].hypot(self.water[2]);
                 let slope = (0.025 + 0.015 * ws).min(0.18);
@@ -1406,8 +1411,9 @@ impl Renderer {
                 let shadow_vp = sc.shadow.as_ref().map(|_| Mat4::from_cols_array_2d(&sc.frame_u.shadow_vp));
                 let shadow_vp2 = sc.shadow.as_ref().filter(|s| s.4 > 0.0).map(|_| Mat4::from_cols_array_2d(&sc.frame_u.shadow_vp2));
                 let shadow_vp3 = sc.shadow.as_ref().filter(|s| s.5 > 0.0).map(|_| Mat4::from_cols_array_2d(&sc.frame_u.shadow_vp3));
-                if let Some(m) = shadow_vp2 { let mut f2 = sc.frame_u; f2.shadow_vp = m.to_cols_array_2d(); self.queue.write_buffer(&sc.frame_buf2, 0, bytemuck::bytes_of(&f2)); }
-                if let Some(m) = shadow_vp3 { let mut f3 = sc.frame_u; f3.shadow_vp = m.to_cols_array_2d(); self.queue.write_buffer(&sc.frame_buf3, 0, bytemuck::bytes_of(&f3)); }
+                // Only shadow_vp (64 bytes) is read by vs_shadow, avoiding two full ~10 KB FrameU copies per frame
+                if shadow_vp2.is_some() { self.queue.write_buffer(&sc.frame_buf2, SHADOW_VP_OFF, bytemuck::cast_slice(&sc.frame_u.shadow_vp2)); }
+                if shadow_vp3.is_some() { self.queue.write_buffer(&sc.frame_buf3, SHADOW_VP_OFF, bytemuck::cast_slice(&sc.frame_u.shadow_vp3)); }
                 let mut planes = [[glam::Vec4::ZERO; 6]; VIEWS];
                 planes[0] = crate::cull::visibility::frustum(&v.view_proj, false);
                 if let Some(m) = shadow_vp { planes[1] = crate::cull::visibility::frustum(&m, true); }
@@ -1415,7 +1421,6 @@ impl Renderer {
                 if let Some(m) = shadow_vp3 { planes[3] = crate::cull::visibility::frustum(&m, true); }
                 for k in 0..sc.spots as usize { planes[4 + k] = crate::cull::visibility::frustum(&Mat4::from_cols_array_2d(&sc.frame_u.spot_vp[k]), true); }
                 // LOD selection, culling, front-to-back sort (cull/visibility.rs)
-                let kpx = self.rsize.1 as f32 / (2.0 * (v.fov_y * 0.5).tan());
                 let cpx = if self.px_cull { self.quality.px_cull } else { 0.0 };
                 let drawn = crate::cull::visibility::select(&mut sc.parts, &mut sc.scratch, &crate::cull::visibility::Params { eye: v.eye, planes, shadow: [shadow_vp.is_some(), shadow_vp2.is_some(), shadow_vp3.is_some()], spots: sc.spots as usize, cull: self.cull, kpx, lod_px: self.lod_px, px_cull: cpx });
                 self.drawn = drawn;
