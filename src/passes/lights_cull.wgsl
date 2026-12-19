@@ -6,7 +6,7 @@
 const CLUSTER_X: u32 = 16u;
 const CLUSTER_Y: u32 = 9u;
 const CLUSTER_Z: u32 = 24u;
-const MAX_PER_CLUSTER: u32 = 64u;
+const MAX_PER_CLUSTER: u32 = 128u;
 
 struct LightU {
   pos: vec4<f32>,
@@ -84,7 +84,8 @@ fn cull(@builtin(global_invocation_id) gid: vec3<u32>) {
   let z_near = fr.nlight.y;
   let log_ratio = 1.0 / max(fr.nlight.z, 1e-6);
   let d0 = select(z_near * exp((f32(gid.z) / f32(CLUSTER_Z)) * log_ratio), 0.0, gid.z == 0u);
-  let d1 = z_near * exp((f32(gid.z + 1u) / f32(CLUSTER_Z)) * log_ratio);
+  let d1_raw = z_near * exp((f32(gid.z + 1u) / f32(CLUSTER_Z)) * log_ratio);
+  let d1 = select(d1_raw, d1_raw * 1.05, gid.z == CLUSTER_Z - 1u);
 
   let fwd = fr.cam_fwd.xyz;
   let r00 = unit_depth_ray(nx0, ny0, fwd);
@@ -101,8 +102,8 @@ fn cull(@builtin(global_invocation_id) gid: vec3<u32>) {
   let p011 = r01 * d1;
   let p111 = r11 * d1;
 
-  // Small 1 mm pad prevents seam misses at cluster boundaries from f32 rounding.
-  let eps = vec3<f32>(1e-3);
+  // Conservative 2 cm pad prevents seam misses at cluster boundaries from f32 rounding.
+  let eps = vec3<f32>(0.02);
   let aabb_min = min(min(min(p000, p100), min(p010, p110)), min(min(p001, p101), min(p011, p111))) - eps;
   let aabb_max = max(max(max(p000, p100), max(p010, p110)), max(max(p001, p101), max(p011, p111))) + eps;
   let aabb_ctr = (aabb_min + aabb_max) * 0.5;

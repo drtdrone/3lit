@@ -13,9 +13,6 @@ use trilit::render::{Options, Renderer, View};
 use trilit::scene::{Material, Part, Scene};
 
 const WGSL: &str = r#"
-@group(2) @binding(0) var t_scene: texture_2d<f32>;
-@group(2) @binding(1) var t_sdepth: texture_depth_2d;
-
 fn ext_vs(v: VIn, o: ptr<function, VOut>) {}
 fn screen_uv(i: VOut) -> vec2<f32> { return i.clip.xy / vec2<f32>(textureDimensions(t_scene)); }
 fn ext_shade(i: VOut, ff: bool, out: ptr<function, vec4<f32>>) -> bool {

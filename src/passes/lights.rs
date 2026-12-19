@@ -7,7 +7,7 @@ pub const CLUSTER_X: u32 = 16;
 pub const CLUSTER_Y: u32 = 9;
 pub const CLUSTER_Z: u32 = 24;
 pub const NUM_CLUSTERS: u32 = CLUSTER_X * CLUSTER_Y * CLUSTER_Z;
-pub const MAX_PER_CLUSTER: u32 = 64;
+pub const MAX_PER_CLUSTER: u32 = 128;
 /// Near depth [m] where logarithmic slicing starts (fragments closer than this fall into slice 0).
 pub const CLUSTER_Z_NEAR: f32 = 0.5;
 

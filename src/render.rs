@@ -214,6 +214,8 @@ pub struct Renderer {
     /// Cached fixed-light shadow maps and the fixed lights that have a layer (spot, `shadow`)
     fix: crate::passes::fixed_shadow::FixedShadows, fix_lights_shadowed: Vec<u32>,
     refl: crate::scene::Reflections,
+    /// Optional water surface height [m] for shoreline/piling/rock wetness darkening & gloss (`set_wetness_level`)
+    wetness: Option<f32>,
     /// Spot shadow pass: pipeline, per-tile camera buffer (256-byte slots, dynamic offset) and its bind group; spot_req = some light asks for shadows
     spot_pipe: wgpu::RenderPipeline, spot_buf: wgpu::Buffer, spot_bg: wgpu::BindGroup, spot_req: bool,
     /// Clustered Forward+ compute light culling pass and cluster tables (bound at group 0 bindings 21-22)
@@ -701,7 +703,7 @@ impl Renderer {
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.post.active(), &post);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), refl: Default::default(), light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), refl: Default::default(), wetness: None, light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -858,7 +860,7 @@ impl Renderer {
             let (h2, t2) = (e.shadow_half2, 2.0 * e.shadow_half2 / sh_size as f32);
             let (h3, t3) = (e.shadow_half3, 2.0 * e.shadow_half3 / sh_size as f32);
             fu.shadow_px2 = [t2, if h2 > 0.0 { -1.0 / (3.0 * h2) } else { 0.0 }, sh_n as f32, 0.0];
-            fu.shadow_px3 = [t3, if h3 > 0.0 { -1.0 / (3.0 * h3) } else { 0.0 }, 0.0, 0.0];
+            fu.shadow_px3 = [t3, if h3 > 0.0 { -1.0 / (3.0 * h3) } else { 0.0 }, if self.wetness.is_some() { 1.0 } else { 0.0 }, self.wetness.unwrap_or(0.0)];
             if e.shadow && self.tune.shadows { shadow = Some((sh_tex.create_view(&Default::default()), sh_size, e.shadow_half, e.shadow_far, if sh_n >= 2 { h2 } else { 0.0 }, if sh_n >= 3 { h3 } else { 0.0 })); }
         }
         let macro_v = self.mipped(MACRO_N, MACRO_N, &macro_rgba());
@@ -1452,6 +1454,14 @@ impl Renderer {
     /// Toggle scene copy after opaque: when on, blended materials can read group(2) color and depth copies (water refraction and thickness, heat haze).
     /// Works both with and without MSAA (resolving MSAA depth when MSAA is active). When off, the pass is not split, so it costs nothing
     pub fn set_scene_copy(&mut self, on: bool) { if self.grab != on { self.grab = on; self.retarget(); } }
+    /// Enable shoreline/piling/rock wetness darkening & glossy sheen in the 0–0.25 m band above water level `z` (None = off).
+    pub fn set_wetness_level(&mut self, z: Option<f32>) {
+        self.wetness = z;
+        if let Some(sc) = &mut self.scene {
+            sc.frame_u.shadow_px3[2] = if z.is_some() { 1.0 } else { 0.0 };
+            sc.frame_u.shadow_px3[3] = z.unwrap_or(0.0);
+        }
+    }
     /// Update post-processing settings (tone mapping, exposure, bloom, FXAA) at runtime
     pub fn set_post(&mut self, post: Post) {
         let was = self.tune.post.active();

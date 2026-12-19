@@ -39,7 +39,15 @@ fn ext_surface(i: VOut, d: ptr<function, vec3<f32>>, a: ptr<function, f32>) -> b
 fn ext_bare(p: vec2<f32>, fw: f32) -> f32 { return 0.0; }
 "#;
 
-/// Renderer shader + extension (DEFAULT_HOOKS if none)
+/// Renderer shader + extension (DEFAULT_HOOKS if none).
+/// Strips legacy duplicate `@group(2)` declarations for `t_scene` / `t_sdepth` now built into `shader.wgsl`.
 pub(crate) fn source(ext: Option<&ShaderExt>) -> String {
-    format!("{}\n{}", include_str!("shader.wgsl"), ext.map(|e| e.wgsl.as_str()).unwrap_or(DEFAULT_HOOKS))
+    let tail = match ext {
+        Some(e) => e.wgsl.lines().filter(|l| {
+            let t = l.trim();
+            !(t.starts_with("@group(2)") && (t.contains("var t_scene:") || t.contains("var t_sdepth:")))
+        }).collect::<Vec<_>>().join("\n"),
+        None => DEFAULT_HOOKS.to_string(),
+    };
+    format!("{}\n{}", include_str!("shader.wgsl"), tail)
 }

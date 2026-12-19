@@ -20,7 +20,7 @@ const MIN_PX: f32 = 1.5;
 // dz = (view depth, near); lens = (radius in pixels, 1 if stretched (drawn as a cylinder across its width)); right, up, to_cam = quad axes
 struct POut { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) col: vec4<f32>, @location(2) dz: vec2<f32>,
   @location(3) lens: vec2<f32>, @location(4) right: vec3<f32>, @location(5) up: vec3<f32>, @location(6) to_cam: vec3<f32>,
-  @location(7) sun: f32 };
+  @location(7) sun: f32, @location(8) seed_age: vec2<f32> };
 
 // Sunlight reaching the particle: one tap of the near shadow cascade (a particle is small; the 3x3 filter adds nothing)
 fn sun_at(p: vec3<f32>) -> f32 {
@@ -63,6 +63,17 @@ fn vs_particle(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32)
     right = normalize(cross(up, to_cam));
     half_len = s * 0.5 + vl * pu.size.z * 0.5;
     cyl = 1.0;
+  } else if (pu.look2.x > 0.0 && pu.look2.y <= 0.0) {
+    // Random initial rotation + slow per-particle angular velocity breaks circular "beads-on-a-string" symmetry for smoke/mist
+    let ang0 = q.p2.y * 6.2831853;
+    let ang_v = (fract(q.p2.y * 17.31) - 0.5) * 0.72;
+    let ang = ang0 + q.p0.w * ang_v;
+    let ca = cos(ang);
+    let sa = sin(ang);
+    let r_rot = right * ca + up * sa;
+    let u_rot = -right * sa + up * ca;
+    right = r_rot;
+    up = u_rot;
   }
   let w = p + right * corner.x * s * 0.5 + up * corner.y * half_len;
   o.clip = fr.view_proj * vec4<f32>(w, 1.0);
@@ -72,6 +83,7 @@ fn vs_particle(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32)
   o.lens = vec2<f32>(s * 0.5 * fr.shadow_px.w / max(o.clip.w, 1e-3), cyl);
   o.right = right; o.up = up; o.to_cam = to_cam;
   o.sun = sun_at(p);
+  o.seed_age = vec2<f32>(q.p2.y, q.p0.w);
   // Lit: sky from above and the sun, brighter when the sun is behind the particle (forward scattering of water drops)
   let fwd = 0.6 + 0.8 * pow(max(dot(-to_cam, fr.sun_dir.xyz), 0.0), 4.0);
   let light = fr.hemi_sky.rgb + fr.sun_col.rgb * fwd * 0.5 * o.sun;
@@ -89,7 +101,19 @@ fn fs_particle(i: POut) -> @location(0) vec4<f32> {
     if (d > 0.0) { soft = clamp((i.dz.y / d - i.dz.x) / pu.look2.x, 0.0, 1.0); }
   }
   if (pu.look2.y > 0.0) { return refracted(i, r2, soft); }
-  let a = i.col.a * (1.0 - r2) * (1.0 - r2) * soft;
+  var mask = (1.0 - r2) * (1.0 - r2);
+  if (pu.look2.x > 0.0) {
+    // 2-octave procedural value-noise alpha erosion scrolling with UV & age for billowing smoke/mist silhouettes
+    let sd = i.seed_age.x * 37.17;
+    let ag = i.seed_age.y;
+    let nuv = i.uv * 1.45 + vec2<f32>(sd + ag * 0.18, sd * 0.73 - ag * 0.26);
+    let n0 = vnoise(nuv);
+    let n1 = vnoise(nuv * 2.15 + vec2<f32>(4.3 - ag * 0.35, 1.9 + ag * 0.22));
+    let n_puff = n0 * 0.65 + n1 * 0.35;
+    let radial = max(1.0 - r2, 0.0);
+    mask = smoothstep(0.16, 0.76, radial * (0.62 + 0.88 * n_puff) - 0.15 * (1.0 - n_puff));
+  }
+  let a = i.col.a * mask * soft;
   // Skip pixels that would not change an 8-bit colour: thin mist quads are mostly such pixels, and blending is the cost
   if (a < 1.0 / 255.0) { discard; }
   return vec4<f32>(i.col.rgb, a);

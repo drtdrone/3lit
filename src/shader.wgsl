@@ -84,11 +84,14 @@ struct Mat {
 /// Cached shadow maps of fixed lights (one layer per light) and their light cameras (Renderer::set_fixed_lights)
 @group(0) @binding(26) var t_fix: texture_depth_2d_array;
 @group(0) @binding(27) var<storage, read> fix_vp: array<mat4x4<f32>>;
+/// Scene copy after opaque + clouds (set_scene_copy(true)): color & reverse-Z depth for water absorption/contact foam and shader extensions.
+@group(2) @binding(0) var t_scene: texture_2d<f32>;
+@group(2) @binding(1) var t_sdepth: texture_depth_2d;
 
 const CLUSTER_X: u32 = 16u;
 const CLUSTER_Y: u32 = 9u;
 const CLUSTER_Z: u32 = 24u;
-const MAX_PER_CLUSTER: u32 = 64u;
+const MAX_PER_CLUSTER: u32 = 128u;
 
 struct VIn {
   @location(0) pos: vec3<f32>,
@@ -575,9 +578,10 @@ fn shade_in(i: VOutI, ff: bool) -> vec4<f32> {
   if (!use_spec) {
     col = base.rgb * (1.0 - metal) * (amb + dyn_lights_r(n, i.wpos, recv)) * 0.31830988618 + emi;
   } else {
-    let r = clamp(rough, 0.04, 1.0);
-    let a = r * r;
-    let a2 = a * a;
+    let r0 = clamp(rough, 0.04, 1.0);
+    let a = r0 * r0;
+    let a2 = spec_aa_a2(n, a * a);
+    let r = clamp(sqrt(sqrt(a2)), r0, 1.0);
     let V = normalize(fr.cam.xyz - i.wpos);
     let ndv = max(dot(n, V), 1e-4);
     let F0 = mix(vec3<f32>(0.04), base.rgb, metal);
@@ -762,6 +766,14 @@ fn perturb_normal(N: vec3<f32>, p: vec3<f32>, uv: vec2<f32>, scale: f32) -> vec3
   return normalize(tbn * map_n);
 }
 
+/// Kaplanyan/Toksvig geometric specular anti-aliasing: raises GGX alpha^2 from screen-space normal variance.
+fn spec_aa_a2(n: vec3<f32>, a2: f32) -> f32 {
+  let dndx = dpdx(n);
+  let dndy = dpdy(n);
+  let v = min(0.5 * (dot(dndx, dndx) + dot(dndy, dndy)), 0.18);
+  return clamp(a2 + v, a2, 1.0);
+}
+
 /// Cook-Torrance GGX specular BRDF (D * F * V).
 fn ggx_brdf(n: vec3<f32>, V: vec3<f32>, L: vec3<f32>, F0: vec3<f32>, a2: f32, ndv: f32, ndl: f32) -> vec3<f32> {
   let H = normalize(L + V);
@@ -821,6 +833,17 @@ fn shade(i: VOut, ff: bool) -> vec4<f32> {
   }
   // extension: paint the ground (outdoor ground material only), change the surface (false = this pixel transparent; alpha 0 instead of discard preserves hidden surface removal for opaque faces)
   if (mground() > 0.5) { d = ext_ground(i.wpos.xy, d); }
+  // Shoreline / piling / rock wetness line (0..0.25 m above water level when Renderer::set_wetness_level is set)
+  var wet = 0.0;
+  if (fr.shadow_px3.z > 0.5 && (mmode() < 0.5 || (mmode() > 2.5 && mmode() < 3.5))) {
+    let wz = i.wpos.z - fr.shadow_px3.w;
+    if (wz < 0.30) {
+      let w_jit = (vnoise(i.wpos.xy * 1.6) - 0.5) * 0.08;
+      wet = 1.0 - smoothstep(0.02, 0.25 + w_jit, wz);
+      d = mix(d, d * 0.52, wet);
+      rough = mix(rough, 0.15, wet);
+    }
+  }
   var alpha = base.a;
   if (!ext_surface(i, &d, &alpha)) { return vec4<f32>(0.0); }
 
@@ -828,7 +851,7 @@ fn shade(i: VOut, ff: bool) -> vec4<f32> {
   if (mat.photo.z > 0.5) { c = base.rgb; }
   else {
     let recv = !mflag(0u);
-    let use_spec = mmode() < 0.5 && (mat.pbr.x > 0.0 || (pf & 2u) != 0u);
+    let use_spec = mmode() < 0.5 && (mat.pbr.x > 0.0 || (pf & 2u) != 0u || wet > 0.05);
     if (!use_spec && (pf & 4u) == 0u) {
       c = sunlit_r(d, n, i.wpos, recv) + emi;
     } else {
@@ -839,9 +862,10 @@ fn shade(i: VOut, ff: bool) -> vec4<f32> {
       if (!use_spec) {
         c = d * (fr.sun_col.rgb * ndl * sh + hemi + dyn_lights_r(n, i.wpos, recv)) * 0.31830988618 + emi;
       } else {
-        let r = clamp(rough, 0.04, 1.0);
-        let a = r * r;
-        let a2 = a * a;
+        let r0 = clamp(rough, 0.04, 1.0);
+        let a = r0 * r0;
+        let a2 = spec_aa_a2(n, a * a);
+        let r = clamp(sqrt(sqrt(a2)), r0, 1.0);
         let V = normalize(fr.cam.xyz - i.wpos);
         let ndv = max(dot(n, V), 1e-4);
         let F0 = mix(vec3<f32>(0.04), base.rgb, metal);
@@ -986,17 +1010,51 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
   let V = normalize(fr.cam.xyz - i.wpos);
   let ndv = max(dot(nW, V), 1e-4);
   let fres = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+  // Depth-delta contact foam, soft edge & Beer-Lambert underwater absorption when scene_copy is active
+  let sdim = textureDimensions(t_sdepth);
+  let has_copy = sdim.x > 1u && sdim.y > 1u && ff;
+  var contact_h = depth;
+  var dz_view = depth;
+  var bg_col = vec3<f32>(0.0);
+  var has_bg = false;
+  if (has_copy) {
+    let px = clamp(vec2<i32>(i.clip.xy), vec2<i32>(0), vec2<i32>(sdim) - vec2<i32>(1));
+    let d_bg = textureLoad(t_sdepth, px, 0);
+    let uv_sc = i.clip.xy / vec2<f32>(sdim);
+    if (d_bg > 1e-6) {
+      let ndc_bg = vec2<f32>(uv_sc.x * 2.0 - 1.0, 1.0 - uv_sc.y * 2.0);
+      let bg_q = fr.inv_vp * vec4<f32>(ndc_bg, d_bg, 1.0);
+      let bg_rel = bg_q.xyz / max(bg_q.w, 1e-6);
+      let w_rel = i.wpos - fr.cam.xyz;
+      dz_view = max(length(bg_rel) - length(w_rel), 0.0);
+      let dh_vert = max(w_rel.z - bg_rel.z, 0.0);
+      contact_h = min(depth, dh_vert);
+    }
+    let refr_scale = 0.016 * smoothstep(0.0, 0.35, contact_h);
+    let uv_refr = clamp(uv_sc + nW.xy * refr_scale, vec2<f32>(0.001), vec2<f32>(0.999));
+    let px_refr = clamp(vec2<i32>(uv_refr * vec2<f32>(sdim)), vec2<i32>(0), vec2<i32>(sdim) - vec2<i32>(1));
+    let d_refr = textureLoad(t_sdepth, px_refr, 0);
+    let uv_use = select(uv_sc, uv_refr, d_refr < i.clip.z);
+    bg_col = textureSampleLevel(t_scene, s_lin, uv_use, 0.0).rgb;
+    has_bg = true;
+  }
   // base: shallow water color where shallow (light from underwater soil and sand)
-  let base = mix(mat.imp.rgb, mat.base.rgb, smoothstep(0.0, 2.0, depth));
+  let base = mix(mat.imp.rgb, mat.base.rgb, smoothstep(0.0, 2.0, contact_h));
   let Ls = fr.sun_dir.xyz;
   let H = normalize(Ls + V);
   let ndl = max(dot(nW, Ls), 0.0);
-  let a2 = 0.07 * 0.07 * 0.07 * 0.07 + w_lost + cap;
+  let a2 = spec_aa_a2(nW, 0.07 * 0.07 * 0.07 * 0.07 + w_lost + cap);
   let sh = select(1.0, shadow_at(i.wpos, vec3<f32>(0.0, 0.0, 1.0)), ndl > 0.0);
   let hemi = mix(fr.hemi_gnd.rgb, fr.hemi_sky.rgb, nW.z * 0.5 + 0.5);
   // Single cluster lookup + single shadow tap for both diffuse and GGX specular dynamic lights
   let dl = dyn_lights_core(nW, V, i.wpos, vec3<f32>(0.02), a2, ndv, true, ff);
   var c = base * (fr.sun_col.rgb * ndl * sh + hemi + dl.diff) * 0.31830988618;
+  // Beer-Lambert shallow underwater transmission (reveals seabed, rocks & submerged pier pilings)
+  if (has_bg) {
+    let sigma = vec3<f32>(1.35, 0.72, 0.55) * (0.75 + 1.5 * mat.imp.w);
+    let trans = exp(-sigma * min(dz_view, 6.0));
+    c = bg_col * trans + c * (vec3<f32>(1.0) - trans);
+  }
   // sun glint GGX (same formula as standard PBR: α² = 0.07⁴ + removed wave variance + far capillary ripple variance)
   if (ndl > 0.0 && ff) { c += fr.sun_col.rgb * (ndl * sh) * ggx_brdf(nW, V, Ls, vec3<f32>(0.02), a2, ndv, ndl); }
   if (ff) { c += dl.spec; }
@@ -1014,24 +1072,43 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
     let streak = smoothstep(0.6, 0.92, vnoise(vec2<f32>(fp.y * 1.8, (fp.x - sp * t) * 0.07)) * 0.75 + vnoise(vec2<f32>(fp.y * 5.0, (fp.x - sp * t) * 0.2)) * 0.25) * smoothstep(0.4, 1.5, sp) * (0.3 + 0.7 * i.col.w);
     f = clamp(max(f, streak * 0.45), 0.0, 1.0);
     c = mix(c, vec3<f32>(0.93) * (fr.sun_col.rgb * max(Ls.z, 0.0) + fr.hemi_sky.rgb + dyn_lights_r(vec3<f32>(0.0, 0.0, 1.0), i.wpos, true)) * 0.31830988618 * 1.4, f);
-    let body = 1.0 - exp(-max(depth, 0.0) * (0.4 + 2.5 * mat.imp.w));
-    a = smoothstep(0.0, 0.08, depth) * max(max(body, fres), f);
+    let body = 1.0 - exp(-max(contact_h, 0.0) * (0.4 + 2.5 * mat.imp.w));
+    a = smoothstep(0.0, 0.08, contact_h) * max(max(body, fres), f);
   } else {
     // capillary ripple sparkle on near water (points flickering per screen cell, within the sun glint distribution)
     let fade = smoothstep(120.0, 400.0, dist) * (1.0 - smoothstep(5000.0, 10000.0, dist));
     let sv = w_lost + fr.water2.x;
     if (fade > 0.0 && Ls.z > 0.0 && sv > 1e-6 && ff) {
-      let sh = H.xy / max(H.z, 0.05);
-      let pf = exp(-0.5 * dot(sh, sh) / sv);
+      let sh_h = H.xy / max(H.z, 0.05);
+      let pf_s = exp(-0.5 * dot(sh_h, sh_h) / sv);
       let cs = exp2(ceil(log2(max(length(fwidth(p)) * 0.75, 0.25))));
       let cid = floor(p / cs);
       let h0 = fract(sin(dot(cid, vec2<f32>(12.9898, 78.233))) * 43758.5453);
       let tk = floor(fr.water.x * 6.0 + h0 * 17.0);
       let h1 = fract(sin(dot(cid + tk * vec2<f32>(3.17, 1.93), vec2<f32>(39.346, 11.135))) * 43758.5453);
-      c += fr.sun_col.rgb * 2.5 * step(1.0 - 0.25 * pf, h1) * fade;
+      c += fr.sun_col.rgb * 2.5 * step(1.0 - 0.25 * pf_s, h1) * fade;
     }
-    let body = 1.0 - exp(-max(depth, 0.0) * (0.5 + 2.5 * mat.imp.w));
-    a = smoothstep(0.0, 0.15, depth) * max(body, fres);
+    var contact_foam = 0.0;
+    if (has_bg && contact_h < 0.42) {
+      let ft = fr.water.x;
+      let fp = p * 3.4 + nW.xy * 1.6;
+      let fn0 = vnoise(fp + vec2<f32>(ft * 0.32, -ft * 0.24));
+      let fn1 = vnoise(fp * 2.5 - vec2<f32>(ft * 0.48, ft * 0.30));
+      let fmask = fn0 * 0.62 + fn1 * 0.38;
+      let lacy = smoothstep(0.26, 0.74, fmask);
+      // Delicate lacy foam collar right at water-piling/rock/shore contact (< 0.06 m) + soft lapping ripples (< 0.36 m)
+      let rim = (1.0 - smoothstep(0.005, 0.065, contact_h)) * (0.28 + 0.72 * lacy);
+      let lap = (1.0 - smoothstep(0.03, 0.36, contact_h)) * smoothstep(0.46, 0.78, fmask + 0.18 * sin(contact_h * 18.0 - ft * 2.1));
+      contact_foam = clamp(max(rim * 0.80, lap * 0.65) * smoothstep(0.0, 0.008, contact_h), 0.0, 0.72);
+      let foam_col = vec3<f32>(0.86, 0.89, 0.92) * (fr.sun_col.rgb * max(Ls.z, 0.0) * sh + fr.hemi_sky.rgb + dl.diff) * 0.31830988618 * 0.95;
+      c = mix(c, foam_col, contact_foam);
+    }
+    let body = 1.0 - exp(-max(contact_h, 0.0) * (0.5 + 2.5 * mat.imp.w));
+    if (has_bg) {
+      a = max(smoothstep(0.0, 0.08, contact_h), contact_foam * 0.85);
+    } else {
+      a = smoothstep(0.0, 0.15, depth) * max(body, fres);
+    }
   }
   if (!ff) { c = vec3<f32>(0.05, 0.12, 0.10) * 0.55; a = smoothstep(0.0, 0.15, depth); }
   return vec4<f32>(fog_mix(c, i.wpos), a);

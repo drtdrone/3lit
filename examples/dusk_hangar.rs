@@ -1038,7 +1038,7 @@ impl Demo for DuskHangar {
             "marks",
             sv,
             si,
-            Material { base: [3.4, 3.4, 3.4, 1.0], unlit: true, ..Default::default() },
+            Material { base: [2.6, 2.6, 2.6, 1.0], unlit: true, layer: 4, ..Default::default() },
             vec![Mat4::IDENTITY; N_MARKS],
         );
         marks.icol = Some(mark_cols);
@@ -1054,6 +1054,8 @@ impl Demo for DuskHangar {
 
         // Volumetric golden-lit evening clouds
         r.set_clouds(Some(&evening_clouds()));
+        // Shoreline, pier piling & coastal boulder wetness darkening + gloss (0..0.25 m above z = 0)
+        r.set_wetness_level(Some(0.0));
 
         // Wind-animated shoreline grass along the flat cove banks (masked out of lake water, pier & tarmac apron)
         let (clump_verts, clump_idx) = grass_clump();
@@ -1111,13 +1113,13 @@ impl Demo for DuskHangar {
         let smoke = r.add_particles(
             1024,
             Look {
-                size: [0.55, 2.8],
-                color: [[0.62, 0.54, 0.50, 0.22], [0.24, 0.26, 0.34, 0.0]],
+                size: [0.42, 3.6],
+                color: [[0.58, 0.52, 0.48, 0.24], [0.22, 0.25, 0.33, 0.0]],
                 lit: 0.80,
                 soft: 0.65,
                 ..Default::default()
             },
-            Forces { accel: [0.0, 0.0, 0.85], wind: [1.6, 0.45, 0.0], drag: 0.55, ..Default::default() },
+            Forces { accel: [0.0, 0.0, 0.45], wind: [1.9, 0.55, 0.0], drag: 0.78, ..Default::default() },
         );
         r.set_particle_sort(smoke, true);
         self.smoke = Some(smoke);
@@ -1188,15 +1190,16 @@ impl Demo for DuskHangar {
             } else {
                 Vec3::new(sweep.sin() * 0.8, 1.0, -0.18)
             };
+            let dir_n = base_dir.normalize();
             self.lights.push(Light {
                 pos: pos.into(),
                 color: [1.0, 0.93, 0.80],
                 intensity: 320.0,
                 range: 75.0,
-                spot: Some(Spot { dir: base_dir.normalize().into(), inner: 0.14, outer: 0.30 }),
+                spot: Some(Spot { dir: dir_n.into(), inner: 0.14, outer: 0.30 }),
                 shadow: true,
             });
-            self.mark_mats.push(Mat4::from_scale_rotation_translation(Vec3::splat(0.08), Quat::IDENTITY, pos));
+            self.mark_mats.push(Mat4::from_scale_rotation_translation(Vec3::splat(0.085), Quat::IDENTITY, pos + dir_n * 0.14));
         }
 
         r.set_lights(&self.lights);
@@ -1232,16 +1235,37 @@ impl Demo for DuskHangar {
                 }]);
             }
         }
-        // Chimney exhaust smoke emerging cleanly from the top of the generator exhaust pipe (12.75, 23.0, 6.88)
+        // Chimney exhaust smoke emerging from the generator exhaust pipe (12.75, 23.0, 6.88) with deterministic jitter & swirl
         if let Some(sm) = self.smoke {
-            if self.frame_k % 2 == 0 {
-                let a = self.frame_k as f32 * 0.13;
-                r.emit_particles(sm, &[Spawn {
-                    pos: [12.75, 23.0, 6.88],
-                    vel: [0.75 + a.cos() * 0.18, 0.22 + a.sin() * 0.12, 1.05],
-                    life: 4.2,
-                    size: 1.0,
-                }]);
+            let h = |s: u32| -> f32 {
+                let mut x = s.wrapping_mul(0x9E37_79B9);
+                x ^= x >> 16;
+                x = x.wrapping_mul(0x85EB_CA6B);
+                x ^= x >> 13;
+                (x & 0xFFFF) as f32 / 65535.0
+            };
+            let fk = self.frame_k as u32;
+            if h(fk * 7 + 1) < 0.58 {
+                let n_puffs = if h(fk * 11 + 3) < 0.28 { 2u32 } else { 1u32 };
+                let mut puffs = Vec::with_capacity(n_puffs as usize);
+                for p in 0..n_puffs {
+                    let s = fk * 31 + p * 17;
+                    let jx = (h(s + 1) - 0.5) * 0.42;
+                    let jy = (h(s + 2) - 0.5) * 0.42;
+                    let jz = h(s + 3) * 0.22;
+                    let swirl = t * 0.9 + h(s + 4) * 6.28318;
+                    puffs.push(Spawn {
+                        pos: [12.75 + jx, 23.0 + jy, 6.88 + jz],
+                        vel: [
+                            0.55 + swirl.cos() * 0.45 + (h(s + 5) - 0.5) * 0.55,
+                            0.18 + swirl.sin() * 0.45 + (h(s + 6) - 0.5) * 0.55,
+                            1.15 + h(s + 7) * 0.75,
+                        ],
+                        life: 3.2 + h(s + 8) * 2.2,
+                        size: 0.72 + h(s + 9) * 0.66,
+                    });
+                }
+                r.emit_particles(sm, &puffs);
             }
         }
         r.advance_particles(DT);
