@@ -58,6 +58,7 @@ struct Mat {
   pbr: vec4<f32>,      // (roughness, normal_scale, ao_strength, pbr_flags: bit0=nrm bit1=mr bit2=ao bit3=emi bit4=vertex_tangent)
   pbr_uv: vec4<f32>,   // (offset_u, offset_v, scale_u, scale_v) for Mode 0 PBR maps
   skin: vec4<u32>,     // x = joint palette offset + 1 (0 = unskinned), y = joint count
+  pane: vec4<f32>,     // curtain-wall panes (Material::panes): width, height [m], tilt [rad], bow [rad]; width 0 = off
 };
 @group(0) @binding(0) var<uniform> fr: Frame;
 @group(0) @binding(1) var t_floor: texture_2d<f32>;
@@ -591,6 +592,7 @@ fn shade_in(i: VOutI, ff: bool) -> vec4<f32> {
     if ((pf & 16u) != 0u && mat.flags.x < 1.5) { n = perturb_normal_tangent(n, i.lp, i.ln.x, puv, mat.pbr.y); }
     else { n = perturb_normal(n, i.wpos, puv, mat.pbr.y); }
   }
+  if (mmode() < 0.5 && mat.pane.x > 0.0) { n = pane_normal(n, i.wpos, mat.pane.xy, mat.pane.z, mat.pane.w); }
   var metal = mat.emissive.w;
   var rough = select(1.0, mat.pbr.x, mat.pbr.x > 0.0);
   if ((pf & 2u) != 0u) {
@@ -843,6 +845,7 @@ fn shade(i: VOut, ff: bool) -> vec4<f32> {
     if ((pf & 16u) != 0u && mat.flags.x < 1.5) { n = perturb_normal_tangent(n, i.lp, i.ln.x, puv, mat.pbr.y); }
     else { n = perturb_normal(n, i.wpos, puv, mat.pbr.y); }
   }
+  if (mmode() < 0.5 && mat.pane.x > 0.0) { n = pane_normal(n, i.wpos, mat.pane.xy, mat.pane.z, mat.pane.w); }
   var metal = mat.emissive.w;
   var rough = select(1.0, mat.pbr.x, mat.pbr.x > 0.0);
   if ((pf & 2u) != 0u) {
@@ -1018,6 +1021,22 @@ fn rip(p: vec2<f32>) -> vec2<f32> {
 }
 fn fnoise(p: vec2<f32>) -> f32 { return 0.5 + 0.5 * sin(p.x * 2.3 + sin(p.y * 1.7)) * sin(p.y * 2.9 + sin(p.x * 1.3)); }
 fn rh(c: vec2<f32>) -> f32 { return fract(sin(dot(c, vec2<f32>(127.1, 311.7))) * 43758.5453); }
+// Curtain-wall panes (Material::panes): the normal of each pane tilts by a random angle up to `tilt` about both pane axes and
+// bows by `bow` toward the pane edges (convex). Panes are laid out in world space on the surface: u along the wall (horizontal),
+// v up it; near-horizontal surfaces use world X for u. Fades out where a pane spans less than about two pixels, so distant
+// facades do not shimmer
+fn pane_normal(n: vec3<f32>, p: vec3<f32>, size: vec2<f32>, tilt: f32, bow: f32) -> vec3<f32> {
+  let up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, -1.0, 0.0), abs(n.z) > 0.9);
+  let t = normalize(cross(up, n));
+  let b = cross(n, t);
+  let q = vec2<f32>(dot(p, t), dot(p, b)) / max(size, vec2<f32>(1e-3));
+  let k = 1.0 - smoothstep(0.25, 0.5, max(fwidth(q.x), fwidth(q.y)));
+  let c = floor(q);
+  let f = fract(q) * 2.0 - 1.0;
+  let h = vec3<f32>(rh(c), rh(c + vec2<f32>(17.3, 5.1)), rh(c + vec2<f32>(3.7, 29.9))) * 2.0 - 1.0;
+  let d = h.xy * tilt + f * bow * (0.8 + 0.2 * h.z);
+  return normalize(n + (t * d.x + b * d.y) * k);
+}
 fn vnoise(p: vec2<f32>) -> f32 {
   let i = floor(p); var f = fract(p); f = f * f * (3.0 - 2.0 * f);
   return mix(mix(rh(i), rh(i + vec2<f32>(1.0, 0.0)), f.x), mix(rh(i + vec2<f32>(0.0, 1.0)), rh(i + vec2<f32>(1.0, 1.0)), f.x), f.y);

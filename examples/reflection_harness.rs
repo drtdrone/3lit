@@ -2,20 +2,22 @@
 //! For every frame it finds each marking's reflection in each tower face and compares its screen position with the exact
 //! planar-mirror answer (mirror the marking in the face plane, project it, clip it to the face). It also reports shimmer
 //! (frame-to-frame change on the faces) with the camera still and moving. Runs headless on any GPU.
-//!   cargo run --release --example reflection_harness -- --out <dir> [--clips climb,strafe,orbit] [--modes sky,single,ground,probe]
+//!   cargo run --release --example reflection_harness -- --out <dir> [--clips climb,strafe,orbit] [--modes sky,single,ground,probe,panes]
 //!       [--frames 600] [--size 1600x900] [--mp4]
 //! Two buildings stand across the street from the tower with coloured fronts facing it; their fronts are scored like the markings.
 //! Clips (10 s at 60 fps by default): climb = vertical 2 → 80 m, 30 m in front of a face; strafe = 40 m along a face at 10 m;
 //! orbit = around a corner of the tower. Modes: sky = sky only (no `Reflections`), single = one infinite-distance probe at the
 //! tower centre (as a single cubemap would show it), ground = `Reflections::ground` (ground plane from the surface point),
-//! probe = ground plane plus one box-projected probe (`Renderer::set_probes`) whose box is the street between tower and buildings.
+//! probe = ground plane plus one box-projected probe (`Renderer::set_probes`) whose box is the street between tower and buildings,
+//! panes = probe with the glass split into 1.5 × 3 m panes that each tilt and bow a little (`Material::panes`): the error against
+//! the flat mirror is then the intended pane-to-pane break-up; shimmer shows whether it stays stable.
 //! --mp4 encodes each frame folder with ffmpeg (if found) and puts the modes of one clip side by side
 //! (`<clip>_<modes>.mp4`, left to right in the order given). Results: `<dir>/results.csv` and a table on stdout.
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use std::path::{Path, PathBuf};
 use trilit::ext::ShaderExt;
 use trilit::render::{Options, Renderer, View};
-use trilit::scene::{Material, Part, Probe, ReflGround, Reflections, Scene, Vertex};
+use trilit::scene::{Material, Panes, Part, Probe, ReflGround, Reflections, Scene, Vertex};
 
 /// Ground markings: centre (x, y), linear colour. Squares MARK m wide
 const MARKS: [(f32, f32, [f32; 3], &str); 4] = [
@@ -67,11 +69,14 @@ fn sides(lo: Vec3, hi: Vec3) -> Vec<(Vec3, Vec3, Vec3, Vec3)> {
     ]
 }
 
-fn scene() -> Scene {
+/// Panes of mode `panes`
+const PANES: Panes = Panes { size: [1.5, 3.0], tilt: 0.006, bow: 0.004 };
+
+fn scene(panes: bool) -> Scene {
     let mut sc = Scene::default();
     let (gv, gi) = quad(Vec3::new(-400.0, -400.0, 0.0), Vec3::X * 800.0, Vec3::Y * 800.0, Vec3::Z);
     sc.parts.push(Part::new("ground", gv, gi, Material { base: [GROUND_ALBEDO[0], GROUND_ALBEDO[1], GROUND_ALBEDO[2], 1.0], ground: true, ..Default::default() }, vec![Mat4::IDENTITY]));
-    let glass = Material { base: [0.92, 0.92, 0.92, 1.0], metal: 1.0, roughness: 0.04, ..Default::default() };
+    let glass = Material { base: [0.92, 0.92, 0.92, 1.0], metal: 1.0, roughness: 0.04, panes: if panes { PANES } else { Panes::default() }, ..Default::default() };
     for (k, (a, u, v, n)) in faces().into_iter().enumerate() {
         let (fv, fi) = quad(a, u, v, n);
         sc.parts.push(Part::new(&format!("face{k}"), fv, fi, glass.clone(), vec![Mat4::IDENTITY]));
@@ -183,7 +188,7 @@ fn main() {
     let arg = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let out = PathBuf::from(arg("--out").unwrap_or_else(|| "reflection_harness".into()));
     let clips: Vec<String> = arg("--clips").unwrap_or_else(|| "climb,strafe,orbit".into()).split(',').map(String::from).collect();
-    let modes: Vec<String> = arg("--modes").unwrap_or_else(|| "sky,single,ground,probe".into()).split(',').map(String::from).collect();
+    let modes: Vec<String> = arg("--modes").unwrap_or_else(|| "sky,single,ground,probe,panes".into()).split(',').map(String::from).collect();
     let frames: u32 = arg("--frames").and_then(|s| s.parse().ok()).unwrap_or(600);
     let (w, h) = arg("--size").and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((1600u32, 900u32));
     let mp4 = args.iter().any(|a| a == "--mp4");
@@ -192,18 +197,18 @@ fn main() {
     let opt = Options { ext: Some(ext), ..Options::default() };
     let mut r = Renderer::new_headless((w, h), &opt).expect("renderer");
     println!("GPU: {}", r.info);
-    r.set_scene(&scene());
     let mut csv = String::from("clip,mode,frame,face,mark,expected_x,expected_y,found_x,found_y,error_px\n");
     let mut table = vec![];
     let targets = targets();
     for clip in &clips {
         for mode in &modes {
+            r.set_scene(&scene(mode == "panes"));
             r.set_reflections(match mode.as_str() {
                 "sky" => Reflections::default(),
                 "single" => Reflections { ground: Some(ReflGround { z: 0.0, albedo: GROUND_ALBEDO }), single_origin: Some([10.0, 0.0, 50.0]) },
                 _ => Reflections { ground: Some(ReflGround { z: 0.0, albedo: GROUND_ALBEDO }), single_origin: None },
             });
-            if mode == "probe" {
+            if mode == "probe" || mode == "panes" {
                 r.set_probes(&[PROBE], 256);
                 let (eye, at) = camera("still", 0.0);
                 // GPU time arrives a few frames late: keep drawing a few frames after the capture and take the largest

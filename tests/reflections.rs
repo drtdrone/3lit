@@ -3,13 +3,15 @@
 //! low and high eye heights, and must be absent with sky-only reflections. Golden pair: the wall from 5 m and 60 m.
 //! Probes (`Renderer::set_probes`): a building across the street, its blue front on the probe box face, must reflect where a
 //! planar mirror puts it once the probe is captured, and not before (golden pair as above).
+//! Panes (`Material::panes`): zero tilt and bow change nothing; tilted panes change only the wall, stay still with a still
+//! camera, keep the reflection within the bound their tilt allows, and fade out where panes are smaller than a pixel.
 //!   cargo test --release --test reflections
 //!   TRILIT_GOLDEN_UPDATE=1 cargo test --release --test reflections   # rewrite the references
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use std::path::PathBuf;
 use trilit::ext::ShaderExt;
 use trilit::render::{Options, Renderer, View};
-use trilit::scene::{Material, Part, Probe, ReflGround, Reflections, Scene, Vertex};
+use trilit::scene::{Material, Panes, Part, Probe, ReflGround, Reflections, Scene, Vertex};
 
 const W: u32 = 640;
 const H: u32 = 360;
@@ -42,7 +44,8 @@ fn quad(a: Vec3, u: Vec3, v: Vec3, n: Vec3) -> (Vec<Vertex>, Vec<u32>) {
 }
 fn wall() -> [Vec3; 4] { [Vec3::new(0.0, 15.0, 0.0), Vec3::new(0.0, -15.0, 0.0), Vec3::new(0.0, -15.0, 100.0), Vec3::new(0.0, 15.0, 100.0)] }
 
-fn scene(block: bool) -> Scene {
+fn scene(block: bool) -> Scene { scene_with(block, Panes::default()) }
+fn scene_with(block: bool, panes: Panes) -> Scene {
     let mut sc = Scene::default();
     if block {
         let (lo, hi) = (Vec3::from(BLOCK.0), Vec3::from(BLOCK.1));
@@ -58,7 +61,7 @@ fn scene(block: bool) -> Scene {
     sc.parts.push(Part::new("ground", gv, gi, Material { base: [0.3, 0.3, 0.3, 1.0], ground: true, ..Default::default() }, vec![Mat4::IDENTITY]));
     let w = wall();
     let (fv, fi) = quad(w[0], w[1] - w[0], w[3] - w[0], -Vec3::X);
-    sc.parts.push(Part::new("wall", fv, fi, Material { base: [0.92, 0.92, 0.92, 1.0], metal: 1.0, roughness: 0.04, ..Default::default() }, vec![Mat4::IDENTITY]));
+    sc.parts.push(Part::new("wall", fv, fi, Material { base: [0.92, 0.92, 0.92, 1.0], metal: 1.0, roughness: 0.04, panes, ..Default::default() }, vec![Mat4::IDENTITY]));
     sc
 }
 
@@ -194,4 +197,62 @@ fn probe_reflection_matches_planar_mirror() {
         assert!(red_err < 1.5, "eye {z} m: marking is {red_err:.2} px from the planar mirror with the probe");
         golden(&img, &out, &format!("reflections_probe_{z}m.png"));
     }
+}
+
+/// Probe scene with the given panes, drawn from `eye` looking at the wall centre at `at_z` once the probe is captured
+fn pane_shot(name: &str, panes: Panes, eye: Vec3, at_z: f32) -> (image::RgbaImage, View, PathBuf) {
+    let at = Vec3::new(0.0, 0.0, at_z);
+    let proj = Mat4::perspective_infinite_reverse_rh(FOV, W as f32 / H as f32, 0.1);
+    let v = View { view_proj: proj * Mat4::look_at_rh(eye, at, Vec3::Z), eye, fwd: (at - eye).normalize(), focus: at, fov_y: FOV };
+    let mut r = renderer();
+    r.set_scene(&scene_with(true, panes));
+    r.set_reflections(Reflections { ground: Some(ReflGround { z: 0.0, albedo: [0.3, 0.3, 0.3] }), single_origin: None });
+    r.set_probes(&[PROBE], 256);
+    for _ in 0..8 { r.frame(Some(&v), None, None).expect("frame"); }
+    let (img, out) = grab(&mut r, &v, name);
+    (img, v, out)
+}
+/// Mean |Δ| (0..255) inside and outside the wall outline
+fn diff_on_off_wall(a: &image::RgbaImage, b: &image::RgbaImage, v: &View) -> (f64, f64) {
+    let poly = wall_on_screen(v);
+    let (mut s_in, mut n_in, mut s_out, mut n_out) = (0.0f64, 0u32, 0.0f64, 0u32);
+    for ((x, y, p), q) in a.enumerate_pixels().zip(b.pixels()) {
+        let d = (0..3).map(|c| (p[c] as f64 - q[c] as f64).abs()).sum::<f64>() / 3.0;
+        if inside(Vec2::new(x as f32 + 0.5, y as f32 + 0.5), &poly) { s_in += d; n_in += 1; } else { s_out += d; n_out += 1; }
+    }
+    (s_in / n_in.max(1) as f64, s_out / n_out.max(1) as f64)
+}
+
+#[test]
+fn panes_break_up_reflection_stably() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let panes = Panes { size: [1.5, 3.0], tilt: 0.006, bow: 0.004 };
+    let near = Vec3::new(-30.0, 0.0, 5.0);
+    let (flat, v, _) = pane_shot("panes_flat", Panes::default(), near, 2.0);
+    // zero tilt and bow: same picture as flat glass
+    let (zero, _, _) = pane_shot("panes_zero", Panes { size: [1.5, 3.0], tilt: 0.0, bow: 0.0 }, near, 2.0);
+    let (d_in, d_out) = diff_on_off_wall(&flat, &zero, &v);
+    assert!(d_in < 0.05 && d_out < 0.05, "panes with no tilt or bow changed the picture ({d_in:.3} on the wall, {d_out:.3} off it)");
+    // tilted panes: the wall changes, nothing else does, and a still camera sees the same picture frame after frame
+    let (img, _, out) = pane_shot("panes", panes, near, 2.0);
+    let (d_in, d_out) = diff_on_off_wall(&flat, &img, &v);
+    eprintln!("panes: mean change {d_in:.2} on the wall, {d_out:.3} off it");
+    assert!(d_in > 0.5, "panes did not change the reflection ({d_in:.3})");
+    assert!(d_out < 0.05, "panes changed pixels off the wall ({d_out:.3})");
+    let (again, _, _) = pane_shot("panes_again", panes, near, 2.0);
+    assert_eq!(img.as_raw(), again.as_raw(), "panes are not stable for a still camera");
+    // the reflected building moves no further than twice the largest normal tilt allows (2 × (tilt + bow) rad on screen)
+    let (found, want) = blue_on_wall(&img, &v);
+    let err = found.expect("reflected building").distance(want);
+    let bound = 2.0 * (panes.tilt + panes.bow) * H as f32 / (2.0 * (FOV * 0.5).tan());
+    eprintln!("panes: building front {err:.2} px from the flat mirror (bound {bound:.2} px)");
+    assert!(err < bound, "pane reflection moved {err:.2} px, more than the tilt allows ({bound:.2})");
+    golden(&img, &out, "reflections_panes_5m.png");
+    // far away the panes are smaller than a pixel: the variation fades out, so distant facades do not shimmer
+    let far = Vec3::new(-600.0, 0.0, 30.0);
+    let (flat_far, vf, _) = pane_shot("panes_far_flat", Panes::default(), far, 30.0);
+    let (panes_far, _, _) = pane_shot("panes_far", panes, far, 30.0);
+    let (d_far, _) = diff_on_off_wall(&flat_far, &panes_far, &vf);
+    eprintln!("panes from 600 m: mean change {d_far:.3} on the wall");
+    assert!(d_far < 0.3, "sub-pixel panes still change the wall from 600 m ({d_far:.3})");
 }

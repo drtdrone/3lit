@@ -9,6 +9,8 @@
 //!
 //! Extensions may call the renderer's `refl_ground(p, R, rough, sky)` (ground plane, `Renderer::set_reflections`) and
 //! `probe_refl(p, R, rough, other)` (box-projected probes, `Renderer::set_probes`), e.g. `probe_refl(p, R, r, refl_ground(p, R, r, sky))`.
+//! `pane_normal(n, p, size, tilt, bow)` gives curtain-wall panes their own small tilt and bow (as `scene::Panes`); call it on the
+//! normal before `reflect`.
 //! ```
 //!
 //! - Material modes 0-5 belong to the renderer (default, tree leaves, tree bark, heightmap terrain, tree impostor, water). Extensions use 6 and up and branch with `mmode()`.

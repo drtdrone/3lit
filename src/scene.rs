@@ -54,7 +54,16 @@ pub struct Material { pub base: [f32; 4], pub emissive: [f32; 3], pub metal: f32
     /// swap = switch between tree mesh and impostor (switch screen size \[part m/pixel\], cross-fade band width ratio), imp = impostor (half extent, center height, 0, variant)
     pub mode: u8, pub swap: [f32; 2], pub imp: [f32; 4],
     /// Extension material values (mat.ext in the shader; meaning is defined by the extension)
-    pub ext: [[f32; 4]; 22] }
+    pub ext: [[f32; 4]; 22],
+    /// Standard materials (mode 0): curtain-wall panes that each tilt and bow a little, so reflections break up per pane (see [`Panes`])
+    pub panes: Panes }
+
+/// Glass panes of a curtain wall (`Material::panes`, or `pane_normal` in shader extensions). Panes are laid out in world space on
+/// the surface (horizontal along the wall, vertical up it; on near-horizontal surfaces along world X), so they do not swim with the
+/// camera. Each pane tilts by a random angle up to `tilt` \[rad\] about both pane axes and bows by `bow` (normal tilt at the pane
+/// edge \[rad\], convex). The variation fades out where a pane is smaller than about two pixels. `size` = 0 turns it off
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub struct Panes { pub size: [f32; 2], pub tilt: f32, pub bow: f32 }
 
 
 /// Tree impostor bake request (baked by passes/impostor.rs when the scene is uploaded). bark, leaf, out = indices into images (out is a slot with no image; the baked image goes there)
