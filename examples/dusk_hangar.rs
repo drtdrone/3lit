@@ -287,31 +287,129 @@ fn hangar_roof_mesh() -> (Vec<Vertex>, Vec<u32>) {
     (v, idx)
 }
 
-/// Low-poly pine tree (trunk + 2 conical tiers) for instancing across the surrounding hills.
-fn pine_tree_mesh() -> (Vec<Vertex>, Vec<u32>) {
-    let mut v = Vec::new();
-    let mut idx = Vec::new();
+/// Alpha-cutout feathery pine bough card texture (128×128 RGBA) for realistic conifer foliage.
+fn pine_needle_img() -> Image {
+    let n = 128u32;
+    let mut rgba = vec![0u8; (n * n * 4) as usize];
+    for y in 0..n {
+        let v = y as f32 / (n - 1) as f32; // 0 = base (trunk), 1 = tip
+        for x in 0..n {
+            let u = x as f32 / (n - 1) as f32 - 0.5; // -0.5..0.5
+            let ax = u.abs();
+            // Tapered branch silhouette with jagged sub-frond lobes
+            let lobe = ((v * 24.0 + ax * 14.0).sin() * 0.5 + 0.5) * 0.14
+                + ((v * 48.0 - ax * 28.0).sin() * 0.5 + 0.5) * 0.08;
+            let width = (1.0 - v * 0.86) * (0.34 + lobe);
+            // Individual pine needle stipple along the edge
+            let h = ((x * 73856093) ^ (y * 19349663)).wrapping_mul(2654435761) >> 24;
+            let jitter = (h as f32 / 255.0 - 0.5) * 0.09;
+            let inside = ax < (width + jitter) && v > 0.03 && v < 0.98;
+            let stem = ax < 0.025 * (1.0 - v * 0.7) && v < 0.88;
+            let i = ((y * n + x) * 4) as usize;
+            if stem {
+                rgba[i..i + 4].copy_from_slice(&[44, 30, 18, 255]);
+            } else if inside {
+                let edge = (ax / width.max(0.01)).clamp(0.0, 1.0);
+                let shade = 0.58 + 0.42 * v - 0.14 * (1.0 - edge) + (h as f32 / 255.0 - 0.5) * 0.18;
+                let r = (24.0 * shade).clamp(8.0, 100.0) as u8;
+                let g = (108.0 * shade + 18.0 * edge).clamp(28.0, 195.0) as u8;
+                let b = (34.0 * shade).clamp(10.0, 110.0) as u8;
+                rgba[i..i + 4].copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+    }
+    Image { w: n, h: n, rgba }
+}
+
+/// Furrowed dark pine bark texture (64×64 RGBA).
+fn pine_bark_img() -> Image {
+    let n = 64u32;
+    let mut rgba = Vec::with_capacity((n * n * 4) as usize);
+    for y in 0..n {
+        for x in 0..n {
+            let ridge = ((x as f32 * 0.65 + (y as f32 * 0.25).sin() * 1.4).sin() * 0.5 + 0.5) * 0.45
+                + ((y as f32 * 0.9).sin() * 0.5 + 0.5) * 0.12;
+            let s = 0.55 + ridge;
+            rgba.extend_from_slice(&[
+                (62.0 * s) as u8,
+                (41.0 * s) as u8,
+                (28.0 * s) as u8,
+                255,
+            ]);
+        }
+    }
+    Image { w: n, h: n, rgba }
+}
+
+/// Multi-tier organic pine tree: tapered bark trunk + 5 drooping whorls of alpha-cut needle branch cards.
+fn pine_tree_mesh() -> (Vec<Vertex>, Vec<u32>, Vec<Vertex>, Vec<u32>) {
+    let mut tv = Vec::new();
+    let mut ti = Vec::new();
+    let mut bv = Vec::new();
+    let mut bi = Vec::new();
+
+    // 1. Tapered 7-sided trunk
     let sides = 7usize;
-    let add_cone = |v: &mut Vec<Vertex>, idx: &mut Vec<u32>, z0: f32, z1: f32, r0: f32, r1: f32, col: [f32; 4]| {
-        let base = v.len() as u32;
+    for s in 0..=2 {
+        let f = s as f32 / 2.0;
+        let z = f * 8.4;
+        let r = 0.30 * (1.0 - f * 0.80);
         for k in 0..sides {
             let a = k as f32 * std::f32::consts::TAU / sides as f32;
             let (ca, sa) = (a.cos(), a.sin());
-            let n = Vec3::new(ca, sa, 0.35).normalize();
-            v.push(Vertex { pos: [ca * r0, sa * r0, z0], nrm: n.into(), uv: [0.0; 2], col, ext: [0.0; 4] });
-            v.push(Vertex { pos: [ca * r1, sa * r1, z1], nrm: n.into(), uv: [0.0; 2], col, ext: [0.0; 4] });
+            tv.push(Vertex { pos: [ca * r, sa * r, z], nrm: [ca, sa, 0.08], uv: [k as f32 / sides as f32 * 2.0, f * 4.0], col: [1.0; 4], ext: [0.0; 4] });
         }
+    }
+    for s in 0..2u32 {
         for k in 0..sides as u32 {
             let kn = (k + 1) % sides as u32;
-            let (a0, a1) = (base + k * 2, base + k * 2 + 1);
-            let (b0, b1) = (base + kn * 2, base + kn * 2 + 1);
-            idx.extend([a0, b0, b1, a0, b1, a1]);
+            let (a0, a1) = (s * sides as u32 + k, (s + 1) * sides as u32 + k);
+            let (b0, b1) = (s * sides as u32 + kn, (s + 1) * sides as u32 + kn);
+            ti.extend([a0, b0, b1, a0, b1, a1]);
         }
-    };
-    add_cone(&mut v, &mut idx, 0.0, 2.2, 0.28, 0.22, [0.22, 0.14, 0.09, 1.0]);
-    add_cone(&mut v, &mut idx, 1.8, 5.8, 2.1, 0.15, [0.09, 0.19, 0.10, 1.0]);
-    add_cone(&mut v, &mut idx, 4.0, 8.2, 1.65, 0.08, [0.11, 0.24, 0.12, 1.0]);
-    (v, idx)
+    }
+
+    // 2. Five drooping radial whorls of alpha-cut pine branch cards + crown spike card
+    let tiers = [
+        (1.6f32, 3.4f32, 2.25f32, 0.72f32, 7usize, 0.0f32, 0.72f32),
+        (2.8,    3.0,    2.05,    0.64,    7,      0.45,   0.80),
+        (4.1,    2.55,   1.75,    0.55,    6,      0.20,   0.90),
+        (5.4,    2.05,   1.40,    0.44,    6,      0.72,   0.98),
+        (6.6,    1.50,   1.05,    0.30,    5,      0.35,   1.08),
+        (7.7,    1.05,   0.78,    0.18,    4,      0.62,   1.14),
+    ];
+    for (z0, len, half_w, droop, count, phase, ao) in tiers {
+        for k in 0..count {
+            let a = phase + k as f32 * std::f32::consts::TAU / count as f32;
+            let dir = Vec3::new(a.cos(), a.sin(), 0.0);
+            let side = Vec3::new(-a.sin(), a.cos(), 0.0);
+            let tip = dir * len + Vec3::new(0.0, 0.0, z0 - droop);
+            let root = dir * 0.14 + Vec3::new(0.0, 0.0, z0);
+            let p0 = root - side * (half_w * 0.55);
+            let p1 = root + side * (half_w * 0.55);
+            let p2 = tip + side * (half_w * 0.42);
+            let p3 = tip - side * (half_w * 0.42);
+            let n_up = (dir * 0.35 + Vec3::Z).normalize();
+            let base = bv.len() as u32;
+            bv.push(Vertex { pos: p0.into(), nrm: n_up.into(), uv: [0.0, 0.0], col: [ao * 0.78, ao * 0.80, ao * 0.78, 1.0], ext: [0.0; 4] });
+            bv.push(Vertex { pos: p1.into(), nrm: n_up.into(), uv: [1.0, 0.0], col: [ao * 0.78, ao * 0.80, ao * 0.78, 1.0], ext: [0.0; 4] });
+            bv.push(Vertex { pos: p2.into(), nrm: n_up.into(), uv: [1.0, 1.0], col: [ao, ao * 1.04, ao * 0.96, 1.0], ext: [0.0; 4] });
+            bv.push(Vertex { pos: p3.into(), nrm: n_up.into(), uv: [0.0, 1.0], col: [ao, ao * 1.04, ao * 0.96, 1.0], ext: [0.0; 4] });
+            bi.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+    // Crossed upright crown tip cards
+    for ang in [0.0f32, std::f32::consts::FRAC_PI_2] {
+        let side = Vec3::new(ang.cos(), ang.sin(), 0.0) * 0.58;
+        let base = bv.len() as u32;
+        let nrm = Vec3::new(-ang.sin(), ang.cos(), 0.25).normalize();
+        bv.push(Vertex { pos: (-side + Vec3::new(0.0, 0.0, 7.6)).into(), nrm: nrm.into(), uv: [0.0, 0.0], col: [0.95; 4], ext: [0.0; 4] });
+        bv.push(Vertex { pos: ( side + Vec3::new(0.0, 0.0, 7.6)).into(), nrm: nrm.into(), uv: [1.0, 0.0], col: [0.95; 4], ext: [0.0; 4] });
+        bv.push(Vertex { pos: ( side + Vec3::new(0.0, 0.0, 9.6)).into(), nrm: nrm.into(), uv: [1.0, 1.0], col: [1.12, 1.15, 1.06, 1.0], ext: [0.0; 4] });
+        bv.push(Vertex { pos: (-side + Vec3::new(0.0, 0.0, 9.6)).into(), nrm: nrm.into(), uv: [0.0, 1.0], col: [1.12, 1.15, 1.06, 1.0], ext: [0.0; 4] });
+        bi.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    (tv, ti, bv, bi)
 }
 
 /// 3-bone GPU-skinned windsock swaying along +X in the dusk breeze.
@@ -503,6 +601,8 @@ impl Demo for DuskHangar {
         sc.images.push(load_img_or("textures/asphalt_02/diffuse.jpg", || Image { w: 1, h: 1, rgba: vec![72, 74, 78, 255] }));            // 7
         sc.images.push(load_img_or("textures/asphalt_02/nor_gl.jpg", plank_normal_img));                                                 // 8
         sc.images.push(load_img_or("textures/asphalt_02/arm.jpg", metal_orm_img));                                                       // 9
+        sc.images.push(pine_needle_img());                                                                                               // 10
+        sc.images.push(pine_bark_img());                                                                                                 // 11
 
         // 1. Expansive lake water (mode 5)
         let wv = vec![
@@ -636,11 +736,11 @@ impl Demo for DuskHangar {
             Mat4::from_scale_rotation_translation(Vec3::splat(0.9), Quat::from_rotation_z(0.45), Vec3::new(-1.8, -4.6, 0.94)),
         ]);
 
-        // Mossy rocks scattered along the lake shoreline
+        // Mossy rocks pushed outward left/right along the shoreline (keep hangar entrance & pier clear)
         let mut rock_rng = Rng::new(777);
         let mut rock_inst = Vec::with_capacity(18);
         for k in 0..18 {
-            let x = if k < 9 { rock_rng.range(-44.0, -7.0) } else { rock_rng.range(7.0, 44.0) };
+            let x = if k < 9 { rock_rng.range(-58.0, -24.0) } else { rock_rng.range(24.0, 58.0) };
             let y = 6.0 + (x * 0.032).sin() * 6.5 + (x * 0.071).cos() * 2.5 + rock_rng.range(-2.0, 2.5);
             let z = terrain_height(x, y).max(-0.2);
             let s = rock_rng.range(1.2, 2.8);
@@ -652,8 +752,8 @@ impl Demo for DuskHangar {
         }
         add_gltf_instanced(&mut sc, "rock_moss_set_01/rock_moss_set_01_1k.gltf", rock_inst);
 
-        // 6. 2,400 instanced pine trees across surrounding hills (deterministic PRNG)
-        let (trv, tri) = pine_tree_mesh();
+        // 6. 2,400 instanced alpha-cut pine trees across surrounding hills (deterministic PRNG)
+        let (trv, tri, bv, bi) = pine_tree_mesh();
         let mut rng = Rng::new(20261219);
         let mut tree_inst = Vec::with_capacity(2400);
         let mut tree_cols = Vec::with_capacity(2400);
@@ -667,17 +767,24 @@ impl Demo for DuskHangar {
             }
             let z = terrain_height(x, y);
             if z < 0.8 { continue; }
-            let sc_h = rng.range(0.85, 1.95);
-            let sc_w = rng.range(0.8, 1.35);
+            let sc_h = rng.range(0.95, 2.05);
+            let sc_w = rng.range(0.85, 1.40);
             tree_inst.push(Mat4::from_scale_rotation_translation(
                 Vec3::new(sc_w, sc_w, sc_h),
                 Quat::from_rotation_z(rng.range(0.0, std::f32::consts::TAU)),
                 Vec3::new(x, y, z - 0.15),
             ));
             let tint = rng.range(0.82, 1.18);
-            tree_cols.push([tint * 0.92, tint * 1.05, tint * 0.88]);
+            tree_cols.push([tint * 0.94, tint * 1.04, tint * 0.90]);
         }
-        let mut trees = Part::new("forest", trv, tri, Material { base: [1.0; 4], ..Default::default() }, tree_inst);
+        let mut trunks = Part::new("forest_trunks", trv, tri, Material { base: [1.0; 4], image: Some(11), roughness: 0.0, ..Default::default() }, tree_inst.clone());
+        trunks.icol = Some(tree_cols.clone());
+        sc.parts.push(trunks);
+        let mut trees = Part::new(
+            "forest_boughs", bv, bi,
+            Material { base: [0.68, 1.0, 0.72, 1.0], image: Some(10), cut: 0.40, double: true, roughness: 0.0, ..Default::default() },
+            tree_inst,
+        );
         trees.icol = Some(tree_cols);
         sc.parts.push(trees);
 
