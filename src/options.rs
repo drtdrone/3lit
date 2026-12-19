@@ -55,6 +55,12 @@ pub struct Tune {
     pub particle_depth_collision: bool,
     /// Post-processing settings (HDR bloom, tone mapping, FXAA). All off by default for 100% backward compatibility
     pub post: Post,
+    /// Sort opaque draws front-to-back by distance to maximize Early-Z rejection of occluded PBR/clustered shading
+    pub front_to_back: bool,
+    /// Render large soft/mist particle systems (`Look::half_res = true`) at half resolution with depth-based bilateral upsampling
+    pub half_res_mist: bool,
+    /// Use GPU compute frustum culling + indirect drawing when supported by the adapter (off by default; safe fallback on WebGPU/WASM)
+    pub gpu_cull: bool,
 }
 
 /// Post-processing tone mapping operator.
@@ -102,7 +108,8 @@ impl Post {
 impl Default for Tune {
     fn default() -> Self {
         Tune { cull: true, cut_pre: true, px_cull: true, lod: true, lod_px: 0.5, lod_normal_weight: 0.3, material_pipelines: true, blend: true, shadows: true,
-            msaa: None, shadow_size: None, macro_layers: None, uncapped: true, late_acquire: false, scene_copy: false, cloud_taa: true, bundles: false, light_clusters: true, pbr: true, ibl: true, skinning: true, particle_sort: true, particle_depth_collision: true, post: Post::default() }
+            msaa: None, shadow_size: None, macro_layers: None, uncapped: true, late_acquire: false, scene_copy: false, cloud_taa: true, bundles: false, light_clusters: true, pbr: true, ibl: true, skinning: true, particle_sort: true, particle_depth_collision: true, post: Post::default(),
+            front_to_back: true, half_res_mist: true, gpu_cull: false }
     }
 }
 

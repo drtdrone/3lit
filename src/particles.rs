@@ -155,6 +155,7 @@ pub(crate) struct System {
     look: Look,
     forces: Forces,
     sort: bool,
+    half_res: bool,
     depth_collision: f32,
     planes: Vec<Plane>,
     splash: Vec<Splash>,
@@ -184,6 +185,8 @@ pub(crate) struct Kit {
     draw_bgl: wgpu::BindGroupLayout,
     alpha: wgpu::RenderPipeline,
     add: wgpu::RenderPipeline,
+    alpha_half: wgpu::RenderPipeline,
+    add_half: wgpu::RenderPipeline,
     /// Bound in place of missing splash targets
     no_child: (wgpu::Buffer, wgpu::Buffer),
     /// 1x1 dummy depth texture when scene_copy is off
@@ -229,7 +232,7 @@ impl Particles {
             wgpu::BindGroupEntry { binding: 30, resource: buf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 31, resource: ubo.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 32, resource: alive.as_entire_binding() }] });
         let id = self.next_id; self.next_id += 1;
-        self.sys.push(System { id, cap, look, forces, sort: false, depth_collision: 0.0, planes: Vec::new(), splash: Vec::new(), buf, ubo, ctl, alive, stage: Vec::new(), inbox, sim_bg: None, draw_bg, dt: 0.0 });
+        self.sys.push(System { id, cap, look, forces, sort: false, half_res: false, depth_collision: 0.0, planes: Vec::new(), splash: Vec::new(), buf, ubo, ctl, alive, stage: Vec::new(), inbox, sim_bg: None, draw_bg, dt: 0.0 });
         ParticlesId(id)
     }
 
@@ -244,6 +247,9 @@ impl Particles {
     pub fn set_look(&mut self, id: ParticlesId, look: Look) { if let Some(s) = self.get(id) { s.look = look; } }
     pub fn set_forces(&mut self, id: ParticlesId, f: Forces) { if let Some(s) = self.get(id) { s.forces = f; } }
     pub fn set_sort(&mut self, id: ParticlesId, sort: bool) { if let Some(s) = self.get(id) { s.sort = sort; } }
+    /// Render this system's particles at half resolution and composite via depth-aware bilateral upsampling.
+    pub fn set_half_res(&mut self, id: ParticlesId, half_res: bool) { if let Some(s) = self.get(id) { s.half_res = half_res; } }
+    pub fn has_half_res(&self) -> bool { self.sys.iter().any(|s| s.half_res) }
     pub fn set_depth_collision(&mut self, id: ParticlesId, restitution: f32) { if let Some(s) = self.get(id) { s.depth_collision = restitution; } }
     /// Planes beyond MAX_PLANES (the floor counts) are ignored
     pub fn set_planes(&mut self, id: ParticlesId, planes: &[Plane]) { if let Some(s) = self.get(id) { s.planes.clear(); s.planes.extend_from_slice(planes); } }
@@ -403,11 +409,23 @@ impl Particles {
     }
 
     /// Draws every system's live particles (frame values must be bound at group 0, the scene copy is bound at group 3)
+    #[allow(dead_code)]
     pub fn draw(&self, rp: &mut wgpu::RenderPass, scene_bg: &wgpu::BindGroup) {
+        self.draw_filtered(rp, scene_bg, None);
+    }
+
+    /// Draws particle systems filtered by `half_res` (`None` = all, `Some(false)` = full-res only, `Some(true)` = half-res mist only).
+    pub fn draw_filtered(&self, rp: &mut wgpu::RenderPass, scene_bg: &wgpu::BindGroup, half_res: Option<bool>) {
         let Some(kit) = &self.kit else { return };
         rp.set_bind_group(3, scene_bg, &[]);
         for s in &self.sys {
-            rp.set_pipeline(if s.look.additive { &kit.add } else { &kit.alpha });
+            if let Some(want) = half_res {
+                if s.half_res != want { continue; }
+            }
+            let pipe = if half_res == Some(true) {
+                if s.look.additive { &kit.add_half } else { &kit.alpha_half }
+            } else if s.look.additive { &kit.add } else { &kit.alpha };
+            rp.set_pipeline(pipe);
             rp.set_bind_group(1, &s.draw_bg, &[]);
             rp.draw_indirect(&s.ctl, 0);
         }
@@ -469,9 +487,25 @@ impl Kit {
             multisample: wgpu::MultisampleState { count: msaa, ..Default::default() }, multiview_mask: None, cache: None });
         let add = wgpu::BlendState { color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
             alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add } };
+        let alpha_half_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
+            alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
+        };
+        let add_half_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+            alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
+        };
+        let pipe_half = |blend: wgpu::BlendState, label: &str| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor { label: Some(label), layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_particle"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_particle"), compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba16Float, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })] }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState { format: depth, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::GreaterEqual), stencil: Default::default(), bias: Default::default() }),
+            multisample: Default::default(), multiview_mask: None, cache: None });
         let no_child = (storage(device, "particles-none", std::mem::size_of::<Slot>() as u64, wgpu::BufferUsages::empty()), storage(device, "particles-none-ctl", 32, wgpu::BufferUsages::empty()));
         queue.write_buffer(&no_child.1, 0, bytemuck::cast_slice(&CTL_INIT));
         Kit { alpha: pipe(wgpu::BlendState::ALPHA_BLENDING, "particles-alpha"), add: pipe(add, "particles-add"),
+            alpha_half: pipe_half(alpha_half_blend, "particles-alpha-half"), add_half: pipe_half(add_half_blend, "particles-add-half"),
             inject: cpipe("inject", &sim_layout), step: cpipe("step", &sim_layout), compact: cpipe("compact", &sim_layout),
             sort_init: cpipe("sort_init", &sort_layout), sort_step: cpipe("sort_step", &sort_layout),
             sim_bgl, sort_bg, _sort_buf: sort_buf, draw_bgl, no_child, dummy_depth }

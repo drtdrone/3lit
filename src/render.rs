@@ -138,6 +138,8 @@ pub(crate) struct SceneGpu {
     pub(crate) vis_buf: wgpu::Buffer,
     pub(crate) scratch: Vec<[f32; 20]>,
     pub(crate) draws: Vec<Draw>,
+    /// Opaque draw order (re-sorted front-to-back every frame when `Tune::front_to_back` is enabled)
+    pub(crate) opaque_order: Vec<usize>,
     /// Blended/additive draw order (re-sorted far-to-near every frame)
     pub(crate) blend_order: Vec<usize>,
     /// Display-space blended draws (Material::display), drawn far-to-near in the display pass after everything else
@@ -250,6 +252,8 @@ pub struct Renderer {
     post: crate::passes::post::PostPass,
     /// Procedural sky IBL cubemap + GGX BRDF LUT (passes/ibl.rs)
     ibl: crate::passes::ibl::IblPass,
+    /// Lazy half-res particle/mist offscreen pass + depth-aware bilateral upsample (passes/half_res.rs)
+    half_res: Option<crate::passes::half_res::HalfResPass>,
     /// Scene draw target format (Rgba16Float when HDR post-processing is enabled at startup, else surface format)
     scene_fmt: wgpu::TextureFormat,
     /// Resolution scale (0.5~1), device scale (Retina 2), scene draw size
@@ -324,7 +328,7 @@ fn make_targets(device: &wgpu::Device, out_format: wgpu::TextureFormat, format: 
     let (cs, tb) = (wgpu::TextureUsages::COPY_SRC, wgpu::TextureUsages::TEXTURE_BINDING);
     let ms_t = (msaa > 1).then(|| tex(format, "msaa", msaa, ra, size));
     let (ms, ms_u) = (ms_t.as_ref().map(|t| t.create_view(&Default::default())), ms_t.as_ref().map(unorm_view));
-    let depth_usage = if grab { if msaa > 1 { ra | tb } else { ra | cs } } else { ra };
+    let depth_usage = if grab { if msaa > 1 { ra | tb } else { ra | cs | tb } } else if msaa == 1 { ra | tb } else { ra };
     let depth_tex = tex(DEPTH, "depth", msaa, depth_usage, size);
     let depth = depth_tex.create_view(&Default::default());
     let mut off_tex = None;
@@ -681,7 +685,7 @@ impl Renderer {
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.post.active(), &post);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, scene_fmt, scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -696,6 +700,57 @@ impl Renderer {
         }
         ImgView::from_tex(&t)
     }
+    /// Upload a block-compressed texture (BC7/BC5/ASTC) directly with all mip levels if supported by the adapter.
+    fn compressed_views(&self, img: &crate::ktx2::CompressedImage) -> Option<ImgView> {
+        let feat = img.format.required_feature();
+        if !self.device.features().contains(feat) { return None; }
+        let (lin_fmt, srgb_fmt) = img.format.wgpu_formats();
+        let prim_fmt = img.format.to_wgpu();
+        let alt_fmt = if prim_fmt == srgb_fmt { lin_fmt } else { srgb_fmt };
+        let view_formats: &[wgpu::TextureFormat] = if alt_fmt != prim_fmt { std::slice::from_ref(&alt_fmt) } else { &[] };
+        let (bw, bh, bpb) = img.format.block_size();
+        // Align physical dimensions up to the block grid for mip 0.
+        let pw = img.w.div_ceil(bw) * bw;
+        let ph = img.h.div_ceil(bh) * bh;
+        let levels = img.mips.len() as u32;
+        let t = self.device.create_texture(&wgpu::TextureDescriptor {
+            texture_binding_view_dimension: None,
+            label: Some("compressed-tex"),
+            size: wgpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: prim_fmt,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats,
+        });
+        let (mut mw, mut mh) = (img.w, img.h);
+        for (i, data) in img.mips.iter().enumerate() {
+            let bx = mw.max(1).div_ceil(bw);
+            let by = mh.max(1).div_ceil(bh);
+            let bpr = bx * bpb;
+            let len = (bx * by * bpb) as usize;
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &t, mip_level: i as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &data[..len],
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(by) },
+                wgpu::Extent3d { width: bx * bw, height: by * bh, depth_or_array_layers: 1 },
+            );
+            mw = (mw / 2).max(1);
+            mh = (mh / 2).max(1);
+        }
+        Some(ImgView {
+            srgb: t.create_view(&wgpu::TextureViewDescriptor { format: Some(srgb_fmt), ..Default::default() }),
+            lin: t.create_view(&wgpu::TextureViewDescriptor { format: Some(lin_fmt), ..Default::default() }),
+        })
+    }
+
+    /// Reports `(bc_supported, astc_supported, multi_draw_indirect_supported)` on the active GPU device.
+    pub fn capabilities(&self) -> (bool, bool, bool) {
+        let f = self.device.features();
+        (f.contains(wgpu::Features::TEXTURE_COMPRESSION_BC), f.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC), f.contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT))
+    }
+
     /// Upload an sRGB texture; mipmaps are generated on the GPU (mipmaps, anisotropy 8). Does not copy rgba
     fn mipped(&self, w: u32, h: u32, rgba: &[u8]) -> wgpu::TextureView { self.mipped_views(w, h, rgba).srgb }
     /// sRGB texture with a full mip chain (levels generated on the GPU: MipGen draws through an Rgba8Unorm view)
@@ -838,6 +893,15 @@ impl Renderer {
         // Material textures: mipmaps built on the GPU (both sRGB and linear views share the same texture)
         let white_iv = ImgView { srgb: self.white.clone(), lin: self.white_lin.clone() };
         let mut img_views: Vec<ImgView> = scene.images.iter().map(|im| if im.rgba.is_empty() { white_iv.clone() } else { self.mipped_views(im.w, im.h, &im.rgba) }).collect();
+        // Optional block-compressed textures (BC7/BC5/ASTC) uploaded directly with all mip levels
+        for (slot, cimg) in &scene.compressed_images {
+            if let Some(iv) = self.compressed_views(cimg) {
+                while img_views.len() <= *slot { img_views.push(white_iv.clone()); }
+                img_views[*slot] = iv;
+            } else if self.diag.verbose {
+                println!("compressed texture slot {slot} ({:?}) unsupported on this adapter; keeping fallback", cimg.format);
+            }
+        }
         // Tree impostors: baked on the same device after bark and leaf textures are uploaded
         if !scene.imp_bakes.is_empty() {
             let tb = std::time::Instant::now();
@@ -864,6 +928,7 @@ impl Renderer {
         }
         draws.sort_by_key(|d| (d.pipe, d.pso)); // opaque → double-sided → decal → blended film → additive
         for d in &draws { if d.pipe >= P_BLEND { parts[d.inst].blend = true; } if d.show { parts[d.inst].show = true; } }
+        let opaque_order: Vec<usize> = (0..draws.len()).filter(|&i| draws[i].pipe < P_BLEND && draws[i].pipe != P_CUT).collect();
         let blend_order: Vec<usize> = (0..draws.len()).filter(|&i| draws[i].pipe >= P_BLEND && !draws[i].disp).collect();
         let disp_order: Vec<usize> = (0..draws.len()).filter(|&i| draws[i].disp).collect();
         self.clear = if scene.env.is_some() { [0.5, 0.6, 0.7] } else { [0.01, 0.01, 0.012] };
@@ -880,7 +945,7 @@ impl Renderer {
         let vis_buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("vis"), size: (total.max(1) * views * 80) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let scratch = Vec::with_capacity(total * views);
         self.joint_used = 0;
-        self.scene = Some(SceneGpu { frame_u: fu, frame_buf, frame_bg, cull_bg, shadow_bg, frame_buf2, shadow_bg2, frame_buf3, shadow_bg3, parts, vis_buf, scratch, draws, blend_order, disp_order, outdoor: scene.env.is_some(), atlas, spot_t, spot_y: sh_size, spots: 0, shadow, bundles: None });
+        self.scene = Some(SceneGpu { frame_u: fu, frame_buf, frame_bg, cull_bg, shadow_bg, frame_buf2, shadow_bg2, frame_buf3, shadow_bg3, parts, vis_buf, scratch, draws, opaque_order, blend_order, disp_order, outdoor: scene.env.is_some(), atlas, spot_t, spot_y: sh_size, spots: 0, shadow, bundles: None });
         for (si, sk) in &scene.skins {
             if let Some(&gi) = gpu_of.get(*si).filter(|&&i| i != usize::MAX) {
                 self.attach_skin_idx(gi, sk.joints.len());
@@ -1153,6 +1218,7 @@ impl Renderer {
         sc.draws.sort_by_key(|d| (d.pipe, d.pso));
         for p in &mut sc.parts { p.blend = false; p.show = false; }
         for d in &sc.draws { if d.pipe >= P_BLEND { sc.parts[d.inst].blend = true; } if d.show { sc.parts[d.inst].show = true; } }
+        sc.opaque_order = (0..sc.draws.len()).filter(|&i| sc.draws[i].pipe < P_BLEND && sc.draws[i].pipe != P_CUT).collect();
         sc.blend_order = (0..sc.draws.len()).filter(|&i| sc.draws[i].pipe >= P_BLEND && !sc.draws[i].disp).collect();
         sc.disp_order = (0..sc.draws.len()).filter(|&i| sc.draws[i].disp).collect();
     }
@@ -1265,6 +1331,7 @@ impl Renderer {
         let (w, h) = self.target.size();
         self.rsize = crate::quality::render_size(w, h, self.dpr, &self.quality, self.scale);
         self.tg = make_targets(&self.device, self.target.format(), self.scene_fmt, (w, h), self.rsize, if self.quality.msaa { MSAA } else { 1 }, &self.blit_bgl, &self.s_lin, self.target.late(), &self.grab_bgl, self.grab, self.tune.post.active(), &self.post);
+        if let Some(hr) = &mut self.half_res { hr.invalidate_bg(); }
         self.post.invalidate_bgs();
         self.particles.invalidate_sim_bg();
         if let Some(sc) = &mut self.scene { sc.bundles = None; } // scene copy bind group (group 2) changes
@@ -1286,6 +1353,8 @@ impl Renderer {
     pub fn set_particle_forces(&mut self, id: crate::particles::ParticlesId, forces: crate::particles::Forces) { self.particles.set_forces(id, forces); }
     /// Enable GPU bitonic back-to-front depth sorting for a particle system (prevents popping on dense alpha-blended smoke/mist)
     pub fn set_particle_sort(&mut self, id: crate::particles::ParticlesId, sort: bool) { self.particles.set_sort(id, sort); }
+    /// Render a large soft/mist particle system at half resolution with depth-based bilateral upsampling (reduces fill-rate by ~3-4x)
+    pub fn set_particle_half_res(&mut self, id: crate::particles::ParticlesId, half_res: bool) { self.particles.set_half_res(id, half_res); }
     /// Enable scene depth-buffer collision for a particle system (requires `set_scene_copy(true)`): 0 = off, >0 = bounce restitution, <0 = kill on hit
     pub fn set_particle_depth_collision(&mut self, id: crate::particles::ParticlesId, restitution: f32) { self.particles.set_depth_collision(id, restitution); }
     pub fn remove_particles(&mut self, id: crate::particles::ParticlesId) { self.particles.remove(id); }
@@ -1479,9 +1548,53 @@ impl Renderer {
                             let single_u = self.tg.off_u.clone().unwrap_or_else(|| unorm_view(self.target.texture(tex.as_ref().expect("surface"))));
                             match &self.tg.ms_u { Some(m) => (m.clone(), Some(single_u)), None => (single_u, None) }
                         });
-                        let res = crate::passes::scene::Res { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, disp_pipes: &self.disp_pipes, disp_target: disp_u.as_ref().map(|(c, r)| (c, r.as_ref())), sky: &self.sky_pipe, grass: self.grass.as_ref(), clouds: self.clouds.as_ref(), cut_pre: self.cut_pre, scene_bg: &self.tg.scene_bg, particles: (!self.particles.is_empty()).then_some(&self.particles) };
+                        let use_half = self.tune.half_res_mist && self.particles.has_half_res();
+                        let res = crate::passes::scene::Res { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, disp_pipes: &self.disp_pipes, disp_target: disp_u.as_ref().map(|(c, r)| (c, r.as_ref())), sky: &self.sky_pipe, grass: self.grass.as_ref(), clouds: self.clouds.as_ref(), cut_pre: self.cut_pre, front_to_back: self.tune.front_to_back, scene_bg: &self.tg.scene_bg, particles: (!self.particles.is_empty()).then_some(&self.particles), half_res_mist: use_half };
                         let grab = self.tg.grab.as_ref().map(|g| crate::passes::scene::Grab { color: &g.color, depth: &g.depth, color_copy: &g.color_copy, depth_copy: &g.depth_copy, msaa_resolve: g.msaa_depth_bg.as_ref().map(|bg| (&self.post, bg, &g.depth_copy_v)) });
                         crate::passes::scene::record(&mut enc, sc, &res, (cv, rv, st), &self.tg.depth, clear, if rep + 1 == reps { tw(Pass::Scene) } else { None }, grab);
+                        if use_half {
+                            let full_dep = self.tg.grab.as_ref().map(|g| &g.depth_copy_v).unwrap_or(&self.tg.depth);
+                            let hr = self.half_res.get_or_insert_with(|| crate::passes::half_res::HalfResPass::new(&self.device, &self.queue, self.scene_fmt));
+                            let (hcv, hdv) = hr.ensure(&self.device, &self.queue, self.rsize.0, self.rsize.1);
+                            {
+                                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                    multiview_mask: None,
+                                    label: Some("particles-half-res"),
+                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                        depth_slice: None,
+                                        view: hcv,
+                                        resolve_target: None,
+                                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                                    })],
+                                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                                        view: hdv,
+                                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                                        stencil_ops: None,
+                                    }),
+                                    timestamp_writes: None,
+                                    occlusion_query_set: None,
+                                });
+                                rp.set_bind_group(0, &sc.frame_bg, &[]);
+                                self.particles.draw_filtered(&mut rp, &self.tg.scene_bg, Some(true));
+                            }
+                            if self.tg.ms.is_none() || self.tg.grab.is_some() {
+                                let dst = self.tg.off.as_ref().map(|o| &o.0).unwrap_or_else(|| &tex.as_ref().expect("surface").view);
+                                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                    multiview_mask: None,
+                                    label: Some("particles-bilateral-upsample"),
+                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                        depth_slice: None,
+                                        view: dst,
+                                        resolve_target: None,
+                                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                                    })],
+                                    depth_stencil_attachment: None,
+                                    timestamp_writes: None,
+                                    occlusion_query_set: None,
+                                });
+                                hr.upsample(&self.device, &mut rp, full_dep);
+                            }
+                        }
                         }
                     }
                     Pass::Blit => {

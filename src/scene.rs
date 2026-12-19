@@ -115,7 +115,7 @@ pub struct Bake {
     pub det: Vec<u16>, pub det_w: u32, pub det_h: u32, pub meta: Vec<f32>, pub n_maps: u32, pub idx: Vec<f32>, pub det_r: [f32; 4],
 }
 
-pub struct Scene { pub parts: Vec<Part>, pub images: Vec<Image>, pub bake: Option<Bake>, pub env: Option<Env>, pub tris: usize, pub draws: usize, pub objects: usize, /** Tree impostors the renderer bakes on the GPU when the scene is uploaded */ pub imp_bakes: Vec<ImpBake>, /** Shader extension resource values (in ShaderExt::bindings order; None or missing slots are zero) */ pub ext: Vec<Option<crate::ext::ExtData>>, /** Optional skeletal skins attached by part index (`(part_index, Skin)`) */ pub skins: Vec<(usize, crate::skin::Skin)> }
+pub struct Scene { pub parts: Vec<Part>, pub images: Vec<Image>, pub bake: Option<Bake>, pub env: Option<Env>, pub tris: usize, pub draws: usize, pub objects: usize, /** Tree impostors the renderer bakes on the GPU when the scene is uploaded */ pub imp_bakes: Vec<ImpBake>, /** Shader extension resource values (in ShaderExt::bindings order; None or missing slots are zero) */ pub ext: Vec<Option<crate::ext::ExtData>>, /** Optional skeletal skins attached by part index (`(part_index, Skin)`) */ pub skins: Vec<(usize, crate::skin::Skin)>, /** Optional block-compressed textures (BC7/BC5/ASTC) replacing `images[idx]` when supported by the GPU adapter */ pub compressed_images: Vec<(usize, crate::ktx2::CompressedImage)> }
 
 
 /// Volumetric cloud noise: weather map 512² and shape 64³ (R8), threshold derived from coverage (0-1)
@@ -145,7 +145,7 @@ impl Default for Env {
 
 impl Default for Scene {
     /// Empty outdoor scene (Env::default). Indoor scenes need prebaked lighting (bake)
-    fn default() -> Self { Scene { parts: vec![], images: vec![], bake: None, env: Some(Env::default()), tris: 0, draws: 0, objects: 0, imp_bakes: vec![], ext: vec![], skins: vec![] } }
+    fn default() -> Self { Scene { parts: vec![], images: vec![], bake: None, env: Some(Env::default()), tris: 0, draws: 0, objects: 0, imp_bakes: vec![], ext: vec![], skins: vec![], compressed_images: vec![] } }
 }
 
 impl Part {

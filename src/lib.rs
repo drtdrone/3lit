@@ -5,6 +5,7 @@ pub use wgpu;
 pub mod axes;
 #[cfg(feature = "gltf")]
 pub mod gltf;
+pub mod ktx2;
 pub mod error;
 pub use error::Error;
 pub mod quality;
@@ -20,7 +21,7 @@ pub mod skin;
 pub mod world;
 pub mod backend;
 pub mod passes;
-mod cull;
+pub mod cull;
 mod latency;
 mod clouds;
 mod grass;

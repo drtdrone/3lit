@@ -16,10 +16,14 @@ pub(crate) struct Res<'a> {
     pub clouds: Option<&'a crate::clouds::Clouds>,
     /// Alpha-cut material depth pre-pass (disable with NATIVE_NOPRE)
     pub cut_pre: bool,
+    /// Sort opaque draws front-to-back by distance to maximize Early-Z rejection
+    pub front_to_back: bool,
     /// group(2): scene copy (color, depth). With copy off, a 1-pixel empty texture
     pub scene_bg: &'a wgpu::BindGroup,
     /// GPU particles, drawn after blended materials
     pub particles: Option<&'a crate::particles::Particles>,
+    /// When true, half-res mist particles are skipped here and rendered in the half-res bilateral upsample pass
+    pub half_res_mist: bool,
 }
 
 /// Pipeline for a draw: its dithered variant while a group fade asks for one, else the shared or per-kind pipeline
@@ -47,7 +51,7 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
         let cl = if first { wgpu::LoadOp::Clear(wgpu::Color { r: clear[0], g: clear[1], b: clear[2], a: 1.0 }) } else { wgpu::LoadOp::Load };
         let dl = if first { wgpu::LoadOp::Clear(0.0) } else { wgpu::LoadOp::Load };
         let cs = if first && grab.is_some() { wgpu::StoreOp::Store } else { st };
-        let ds = if (first && grab.is_some()) || disp { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
+        let ds = if (first && grab.is_some()) || disp || r.half_res_mist { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
         enc.begin_render_pass(&wgpu::RenderPassDescriptor { multiview_mask: None,
             label: Some(if first { "scene" } else { "scene-after-grab" }),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None, view: cv, resolve_target: rv, ops: wgpu::Operations { load: cl, store: cs } })],
@@ -70,6 +74,9 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
     let mut cur = usize::MAX;
     {
         let (parts, draws) = (&sc.parts, &sc.draws);
+        if r.front_to_back {
+            sc.opaque_order.sort_unstable_by(|&a, &b| parts[draws[a].inst].far.total_cmp(&parts[draws[b].inst].far).then(draws[a].pipe.cmp(&draws[b].pipe)).then(draws[a].pso.cmp(&draws[b].pso)).then(a.cmp(&b)));
+        }
         sc.blend_order.sort_unstable_by(|&a, &b| parts[draws[b].inst].far.total_cmp(&parts[draws[a].inst].far).then(a.cmp(&b))); // A stable sort allocates a buffer, so the order is fixed by index
         sc.disp_order.sort_unstable_by(|&a, &b| parts[draws[b].inst].far.total_cmp(&parts[draws[a].inst].far).then(a.cmp(&b)));
     }
@@ -100,7 +107,16 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
         draw_one(rp, d);
     };
     // With render bundles, sky and opaque in one go (passes/bundle.rs, arguments filled each frame). Pass state is empty after executing bundles, so rebind below
-    if let Some(b) = &sc.bundles { rp.execute_bundles(std::iter::once(&b.scene)); } else { for di in 0..nopaque { draw(&mut rp, di, &mut cur); } }
+    if let Some(b) = &sc.bundles {
+        rp.execute_bundles(std::iter::once(&b.scene));
+    } else if r.front_to_back {
+        for i in 0..sc.opaque_order.len() { draw(&mut rp, sc.opaque_order[i], &mut cur); }
+        for di in 0..nopaque {
+            if sc.draws[di].pipe == P_CUT { draw(&mut rp, di, &mut cur); }
+        }
+    } else {
+        for di in 0..nopaque { draw(&mut rp, di, &mut cur); }
+    }
     // Cloud composite: after opaque, before translucent 
     if let Some(g) = r.grass { g.draw(&mut rp); cur = usize::MAX; }
     if let Some(cl) = r.clouds { cl.composite(&mut rp); cur = usize::MAX; }
@@ -121,7 +137,7 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
         cur = usize::MAX;
     }
     for i in 0..sc.blend_order.len() { let di = sc.blend_order[i]; draw(&mut rp, di, &mut cur); }
-    if let Some(p) = r.particles { p.draw(&mut rp, r.scene_bg); }
+    if let Some(p) = r.particles { p.draw_filtered(&mut rp, r.scene_bg, if r.half_res_mist { Some(false) } else { None }); }
     // Display pass: same images through non-sRGB views, so blending works on the stored display values (as WebGL does)
     if let (true, Some((cu, ru))) = (disp, r.disp_target) {
         drop(rp);
