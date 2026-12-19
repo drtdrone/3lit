@@ -243,6 +243,8 @@ pub struct Renderer {
     timer: Option<GpuTimer>,
     /// Post-processing & MSAA depth resolve pass (passes/post.rs)
     post: crate::passes::post::PostPass,
+    /// Procedural sky IBL cubemap + GGX BRDF LUT (passes/ibl.rs)
+    ibl: crate::passes::ibl::IblPass,
     /// Scene draw target format (Rgba16Float when HDR post-processing is enabled at startup, else surface format)
     scene_fmt: wgpu::TextureFormat,
     /// Resolution scale (0.5~1), device scale (Retina 2), scene draw size
@@ -571,6 +573,7 @@ impl Renderer {
             wgpu::BindGroupLayoutEntry { binding: 9, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison), count: None },
             tex_entry(10, wgpu::TextureViewDimension::D2),
             ro_storage_entry(21), ro_storage_entry(22), v_storage_entry(23),
+            tex_entry(24, wgpu::TextureViewDimension::Cube), tex_entry(25, wgpu::TextureViewDimension::D2),
             ].into_iter().chain(ext_bind.iter().enumerate().map(|(k, b)| { let n = crate::ext::EXT_BINDING0 + k as u32; match b {
                 crate::ext::ExtBinding::Uniform { .. } => ubo_entry(n, fv), crate::ext::ExtBinding::Texture { filterable: true } => tex_entry(n, wgpu::TextureViewDimension::D2),
                 crate::ext::ExtBinding::Texture { filterable: false } => raw_entry(n) } })).collect::<Vec<_>>() });
@@ -643,7 +646,7 @@ impl Renderer {
             let hs: Vec<_> = (0..14).map(|k| { let (device, kit, none) = (&device, &kit, &none); sc.spawn(move || { let pp = make_pipe(device, kit, k, none); if let Some(p) = progress { p.step(); } pp }) }).collect();
             hs.into_iter().map(|h| h.join().expect("pipeline build")).collect()
         });
-        let s_lin = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
+        let s_lin = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::MipmapFilterMode::Linear, ..Default::default() });
         let s_rep = device.create_sampler(&wgpu::SamplerDescriptor { address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat, mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::MipmapFilterMode::Linear, anisotropy_clamp: 8, ..Default::default() });
         let s_cmp = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, compare: Some(wgpu::CompareFunction::LessEqual), ..Default::default() });
         let ov = crate::overlay::Painter::new(&device, format);
@@ -670,9 +673,10 @@ impl Renderer {
         let white_lin = mk_1x1("white-lin", wgpu::TextureFormat::Rgba8Unorm, &[255, 255, 255, 255]);
         let flat_nrm = mk_1x1("flat-nrm", wgpu::TextureFormat::Rgba8Unorm, &[128, 128, 255, 255]);
         let post = crate::passes::post::PostPass::new(&device, &queue, format, DEPTH);
+        let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.post.active(), &post);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, scene_fmt, scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, scene_fmt, scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -763,7 +767,8 @@ impl Renderer {
         let spot_t: u32 = if self.tune.shadows { if self.quality.name == "low" { 512 } else { 1024 } } else { 1 };
         let (aw, ah) = ((sh_size * sh_n).max(spot_t * SPOT_SHADOWS as u32), sh_size + spot_t);
         fu.atlas = [sh_size as f32 / aw as f32, sh_size as f32 / ah as f32, spot_t as f32 / aw as f32, spot_t as f32 / ah as f32];
-        fu.atlas2 = [sh_size as f32 / ah as f32, 1.0 / spot_t as f32, 0.0, 0.0];
+        fu.atlas2 = [sh_size as f32 / ah as f32, 1.0 / spot_t as f32, if self.tune.ibl { 1.0 } else { 0.0 }, 0.0];
+        if let Some(e) = &scene.env { if self.tune.ibl { self.ibl.bake_env(&self.device, &self.queue, e); } }
         let sh_tex = self.device.create_texture(&wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some("shadow"), size: wgpu::Extent3d { width: aw, height: ah, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: d2, format: DEPTH,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] });
         let sh_view = sh_tex.create_view(&Default::default());
@@ -803,7 +808,9 @@ impl Renderer {
             wgpu::BindGroupEntry { binding: 10, resource: tv(&macro_v) },
             wgpu::BindGroupEntry { binding: 21, resource: self.light_culler.counts_buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 22, resource: self.light_culler.indices_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 23, resource: self.joint_buf.as_entire_binding() }].into_iter().chain(ext_res.iter().enumerate().map(|(k, r)| wgpu::BindGroupEntry { binding: crate::ext::EXT_BINDING0 + k as u32, resource: match r { ExtRes::Buf(b) => b.as_entire_binding(), ExtRes::Tex(t) => tv(t) } })).collect::<Vec<_>>() });
+            wgpu::BindGroupEntry { binding: 23, resource: self.joint_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 24, resource: tv(&self.ibl.env_view) },
+            wgpu::BindGroupEntry { binding: 25, resource: tv(&self.ibl.brdf_view) }].into_iter().chain(ext_res.iter().enumerate().map(|(k, r)| wgpu::BindGroupEntry { binding: crate::ext::EXT_BINDING0 + k as u32, resource: match r { ExtRes::Buf(b) => b.as_entire_binding(), ExtRes::Tex(t) => tv(t) } })).collect::<Vec<_>>() });
         let cull_bg = self.light_culler.make_bg(&self.device, &frame_buf);
         let shadow_bgl = self.shadow_pipe.get_bind_group_layout(0);
         let frame_buf2 = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("frame2"), size: std::mem::size_of::<FrameU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
@@ -1283,6 +1290,7 @@ impl Renderer {
     }
     pub fn set_lighting(&mut self, e: &Env) {
         if let Some(sc) = &mut self.scene { let on = sc.frame_u.sun_col[3] > 0.5; light_u(&mut sc.frame_u, e, on); }
+        if self.tune.ibl { self.ibl.bake_env(&self.device, &self.queue, e); }
     }
     /// Toggle scene copy after opaque: when on, blended materials can read group(2) color and depth copies (water refraction and thickness, heat haze).
     /// Works both with and without MSAA (resolving MSAA depth when MSAA is active). When off, the pass is not split, so it costs nothing

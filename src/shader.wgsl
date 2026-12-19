@@ -74,6 +74,8 @@ struct Mat {
 @group(0) @binding(21) var<storage, read> cluster_counts: array<u32>;
 @group(0) @binding(22) var<storage, read> cluster_indices: array<u32>;
 @group(0) @binding(23) var<storage, read> joints: array<mat4x4<f32>>;
+@group(0) @binding(24) var t_env: texture_cube<f32>;
+@group(0) @binding(25) var t_brdf: texture_2d<f32>;
 
 const CLUSTER_X: u32 = 16u;
 const CLUSTER_Y: u32 = 9u;
@@ -801,9 +803,15 @@ fn shade(i: VOut, ff: bool) -> vec4<f32> {
         if (ndl > 0.0) { c += fr.sun_col.rgb * (ndl * sh) * ggx_brdf(n, V, Ls, F0, a2, ndv, ndl); }
         c += pbr_dyn_spec(n, V, i.wpos, F0, a2, ndv, recv);
         let R = reflect(-V, n);
-        let env_s = mix(fr.hemi_gnd.rgb, mix(fr.horizon.rgb, fr.zenith.rgb, pow(clamp(R.z, 0.0, 1.0), 0.5)), smoothstep(-0.1, 0.15, R.z));
         let F_env = F0 + (max(vec3<f32>(1.0 - r), F0) - F0) * pow(1.0 - ndv, 5.0);
-        c += env_s * F_env * (1.0 - r * 0.5) * ao * 0.31830988618;
+        if (fr.atlas2.z > 0.5) {
+          let prefiltered = textureSampleLevel(t_env, s_lin, R, r * 4.0).rgb;
+          let brdf = textureSampleLevel(t_brdf, s_lin, vec2<f32>(ndv, r), 0.0).rg;
+          c += prefiltered * (F_env * brdf.x + brdf.y) * ao;
+        } else {
+          let env_s = mix(fr.hemi_gnd.rgb, mix(fr.horizon.rgb, fr.zenith.rgb, pow(clamp(R.z, 0.0, 1.0), 0.5)), smoothstep(-0.1, 0.15, R.z));
+          c += env_s * F_env * (1.0 - r * 0.5) * ao * 0.31830988618;
+        }
       }
     }
   }

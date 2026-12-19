@@ -69,7 +69,7 @@ fn roughness_and_metallic_control_ggx_specular() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let (qv, qi) = quad();
     // Place camera at (0, -3, 3) and sun at (0, +3, 3) so H = (0, 0, 1) aligns exactly with N!
-    let env = Env { sun_dir: Vec3::new(0.0, 1.0, 1.0).normalize().into(), sun: [2.5, 2.5, 2.5], hemi_sky: [0.02; 3], hemi_ground: [0.02; 3], shadow: false, ..Env::default() };
+    let env = Env { sun_dir: Vec3::new(0.0, 1.0, 1.0).normalize().into(), sun: [2.5, 2.5, 2.5], hemi_sky: [0.02; 3], hemi_ground: [0.02; 3], zenith: [0.02; 3], horizon: [0.02; 3], sun_disc: [0.0; 3], sun_visible: 0.0, shadow: false, ..Env::default() };
     let v = view(Vec3::new(0.0, -3.0, 3.0), Vec3::ZERO);
 
     // Smooth surface via mr_map (G = 38/255 ≈ 0.15 roughness, B = 230/255 ≈ 0.9 metal)
