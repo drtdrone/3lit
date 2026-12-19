@@ -937,6 +937,11 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
 }
 
 // Shadow map: depth only, from the sun direction
+@vertex
+fn vs_shadow_clear(@builtin(vertex_index) k: u32) -> @builtin(position) vec4<f32> {
+  let p = vec2<f32>(f32((k << 1u) & 2u) * 2.0 - 1.0, f32(k & 2u) * 2.0 - 1.0);
+  return vec4<f32>(p, 1.0, 1.0);
+}
 struct ShOut { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> };
 @group(0) @binding(20) var<uniform> spot_cam: mat4x4<f32>;
 @vertex

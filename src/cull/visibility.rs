@@ -9,6 +9,8 @@ pub(crate) struct Params {
     pub planes: [[glam::Vec4; 6]; crate::render::VIEWS],
     /// Shadow passes present (cascade 0, cascade 1, cascade 2)
     pub shadow: [bool; 3],
+    /// World-space texel size [m] per sun shadow cascade (0 = skip texel culling)
+    pub shadow_texel: [f32; 3],
     /// Spot shadow views in use (views 4..4 + spots)
     pub spots: usize,
     /// Culling on (when off, single-LOD parts use the original buffer as is)
@@ -42,13 +44,24 @@ pub(crate) fn select(parts: &mut [PartGpu], scratch: &mut Vec<[f32; 20]>, q: &Pa
             // If there is no such LOD level, leave the entry empty (not drawn)
             if (k == 2 && !q.shadow[1]) || (k == 3 && !q.shadow[2]) || (k >= 4 && k - 4 >= q.spots) { for l in 0..nlev { p.vis[l][k] = (0, 0, false); } continue; }
             if (!q.cull && nlev == 1 && !p.moving) || (k == 1 && !q.shadow[0]) { p.vis[0][k] = (0, n, true); for l in 1..nlev { p.vis[l][k] = (0, 0, false); } continue; }
+            let sh_texel = if (1..=3).contains(&k) { q.shadow_texel[k - 1] } else { 0.0 };
             for l in 0..nlev {
                 // Sort this LOD level's visible instances front-to-back (occluded surfaces drawn later, less overdraw)
                 p.keys.clear();
                 for (i, s) in p.sph.iter().enumerate() {
-                    if p.lv[i] as usize != l || (q.cull && !inside(&q.planes[k], s)) { continue; }
+                    let lv_use = match k {
+                        0 => p.lv[i] as usize,
+                        1 if nlev > 1 => (p.lv[i] as usize + 1).min(nlev - 1),
+                        2 if nlev > 1 => (p.lv[i] as usize + 2).min(nlev - 1),
+                        3 if nlev > 1 => nlev - 1,
+                        _ if nlev > 1 => (p.lv[i] as usize + 1).min(nlev - 1),
+                        _ => p.lv[i] as usize,
+                    };
+                    if lv_use != l || (q.cull && !inside(&q.planes[k], s)) { continue; }
+                    // Skip sub-texel shadow casters in far sun cascades (diameter < 1.5 shadow texels)
+                    if sh_texel > 0.0 && 2.0 * s[3] < 1.5 * sh_texel { continue; }
                     let d2 = Vec3::new(s[0], s[1], s[2]).distance_squared(q.eye);
-                    if q.px_cull > 0.0 && 2.0 * s[3] * q.kpx < q.px_cull * (d2.sqrt() - s[3]) { continue; }
+                    if k == 0 && q.px_cull > 0.0 && 2.0 * s[3] * q.kpx < q.px_cull * (d2.sqrt() - s[3]) { continue; }
                     p.keys.push((d2, i as u32));
                 }
                 let cnt = p.keys.len() as u32;

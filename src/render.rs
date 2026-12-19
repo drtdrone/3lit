@@ -141,6 +141,8 @@ pub(crate) struct SceneGpu {
     pub(crate) frame_res: FrameRes,
     /// Bumped when parts are added or removed or a part starts to move (the fixed-light shadow cache is redrawn)
     pub(crate) rev: u64,
+    /// True once all sun shadow cascades have been initialized (enables time-sliced far cascade updates)
+    pub(crate) shadow_init: bool,
     pub(crate) cull_bg: wgpu::BindGroup,
     pub(crate) shadow_bg: wgpu::BindGroup,
     pub(crate) parts: Vec<PartGpu>,
@@ -191,6 +193,8 @@ pub struct Renderer {
     disp_pipes: [Option<wgpu::RenderPipeline>; 4],
     sky_pipe: wgpu::RenderPipeline,
     shadow_pipe: wgpu::RenderPipeline,
+    shadow_opaque_pipe: wgpu::RenderPipeline,
+    shadow_clear_pipe: wgpu::RenderPipeline,
     s_lin: wgpu::Sampler,
     s_rep: wgpu::Sampler,
     s_cmp: wgpu::Sampler,
@@ -221,7 +225,7 @@ pub struct Renderer {
     /// Optional water surface height [m] for shoreline/piling/rock wetness darkening & gloss (`set_wetness_level`)
     wetness: Option<f32>,
     /// Spot shadow pass: pipeline, per-tile camera buffer (256-byte slots, dynamic offset) and its bind group; spot_req = some light asks for shadows
-    spot_pipe: wgpu::RenderPipeline, spot_buf: wgpu::Buffer, spot_bg: wgpu::BindGroup, spot_req: bool,
+    spot_pipe: wgpu::RenderPipeline, spot_opaque_pipe: wgpu::RenderPipeline, spot_buf: wgpu::Buffer, spot_bg: wgpu::BindGroup, spot_req: bool,
     /// Clustered Forward+ compute light culling pass and cluster tables (bound at group 0 bindings 21-22)
     light_culler: crate::passes::lights::LightCuller,
     /// Skeletal skinning joint matrix palette (bound at group 0 binding 23 in vertex stage)
@@ -648,6 +652,24 @@ impl Renderer {
             depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::LessEqual), stencil: Default::default(), bias: wgpu::DepthBiasState { constant: 2, slope_scale: 1.5, clamp: 0.0 } }),
             multisample: Default::default(), multiview_mask: None, cache: None,
         });
+        // Opaque depth-only shadow pipeline (fragment: None -> hardware Early-Z / fast depth rasterization)
+        let shadow_opaque_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow-opaque"), layout: Some(&sh_layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_shadow"), compilation_options: Default::default(), buffers: &vbl },
+            fragment: None,
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::LessEqual), stencil: Default::default(), bias: wgpu::DepthBiasState { constant: 2, slope_scale: 1.5, clamp: 0.0 } }),
+            multisample: Default::default(), multiview_mask: None, cache: None,
+        });
+        let clear_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("shadow-clear"), bind_group_layouts: &[], immediate_size: 0 });
+        let shadow_clear_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow-clear"), layout: Some(&clear_layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_shadow_clear"), compilation_options: Default::default(), buffers: &[] },
+            fragment: None,
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
+            multisample: Default::default(), multiview_mask: None, cache: None,
+        });
         if let Some(p) = progress { p.step(); }
         // Spot shadows: same shading-free depth pass, camera from a small uniform with a dynamic offset per tile (frame binding 20, reserved)
         let spot_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("spot-shadow"), entries: &[
@@ -660,6 +682,14 @@ impl Renderer {
             label: Some("spot-shadow"), layout: Some(&spot_layout),
             vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_spot_shadow"), compilation_options: Default::default(), buffers: &vbl },
             fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_shadow"), compilation_options: Default::default(), targets: &[] }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::LessEqual), stencil: Default::default(), bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 } }),
+            multisample: Default::default(), multiview_mask: None, cache: None,
+        });
+        let spot_opaque_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("spot-shadow-opaque"), layout: Some(&spot_layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_spot_shadow"), compilation_options: Default::default(), buffers: &vbl },
+            fragment: None,
             primitive: Default::default(),
             depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::LessEqual), stencil: Default::default(), bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 } }),
             multisample: Default::default(), multiview_mask: None, cache: None,
@@ -710,8 +740,8 @@ impl Renderer {
         let post = crate::passes::post::PostPass::new(&device, &queue, format, DEPTH);
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.post.active(), &post);
-        Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, refl: Default::default(), wetness: None, light_pick: Vec::new(), spot_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
+        Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, shadow_opaque_pipe, shadow_clear_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, refl: Default::default(), wetness: None, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -963,7 +993,7 @@ impl Renderer {
         self.fix.rev = u64::MAX;
         self.probes.rev = u64::MAX;
         self.probes.ready = 0;
-        self.scene = Some(SceneGpu { frame_res, rev: 0, frame_u: fu, frame_buf, frame_bg, cull_bg, shadow_bg, frame_buf2, shadow_bg2, frame_buf3, shadow_bg3, parts, vis_buf, scratch, draws, opaque_order, blend_order, disp_order, outdoor: scene.env.is_some(), atlas, spot_t, spot_y: sh_size, spots: 0, shadow, bundles: None });
+        self.scene = Some(SceneGpu { frame_res, rev: 0, shadow_init: false, frame_u: fu, frame_buf, frame_bg, cull_bg, shadow_bg, frame_buf2, shadow_bg2, frame_buf3, shadow_bg3, parts, vis_buf, scratch, draws, opaque_order, blend_order, disp_order, outdoor: scene.env.is_some(), atlas, spot_t, spot_y: sh_size, spots: 0, shadow, bundles: None });
         self.rebuild_frame_bgs();
         for (si, sk) in &scene.skins {
             if let Some(&gi) = gpu_of.get(*si).filter(|&&i| i != usize::MAX) {
@@ -1488,7 +1518,7 @@ impl Renderer {
     /// Cached fixed-light shadow layers still to draw (0 once the cache is complete)
     pub fn fixed_shadows_pending(&self) -> usize { if self.scene.as_ref().is_some_and(|sc| sc.rev != self.fix.rev) { self.fix_lights_shadowed.len() } else { self.fix.pending.len() } }
     pub fn set_lighting(&mut self, e: &Env) {
-        if let Some(sc) = &mut self.scene { let on = sc.frame_u.sun_col[3] > 0.5; light_u(&mut sc.frame_u, e, on); }
+        if let Some(sc) = &mut self.scene { let on = sc.frame_u.sun_col[3] > 0.5; light_u(&mut sc.frame_u, e, on); sc.shadow_init = false; }
         if self.tune.ibl { self.ibl.bake_env(&self.device, &self.queue, e); }
     }
     /// Toggle scene copy after opaque: when on, blended materials can read group(2) color and depth copies (water refraction and thickness, heat haze).
@@ -1565,6 +1595,10 @@ impl Renderer {
                 sc.spots = pick_lights(&mut sc.frame_u, &self.lights, self.n_dyn, self.n_fix, self.fix.size, &mut self.light_pick, v.eye, sc.spot_t, self.tune.shadows && self.spot_req, self.tune.light_clusters);
                 for k in 0..sc.spots as usize { self.queue.write_buffer(&self.spot_buf, 256 * k as u64, bytemuck::cast_slice(&sc.frame_u.spot_vp[k])); }
                 let kpx = self.rsize.1 as f32 / (2.0 * (v.fov_y * 0.5).tan());
+                // Time-sliced far shadow cascades: cascade 0 every frame, cascade 1 every 2nd frame, cascade 2 every 4th frame (all on first frame)
+                let clear_all_shadows = !sc.shadow_init;
+                let upd_c1 = clear_all_shadows || (self.frame_n & 1) == 0;
+                let upd_c2 = clear_all_shadows || (self.frame_n & 3) == 1;
                 if let Some((_, size, half, far, half2, half3)) = &sc.shadow {
                     // Shadow box follows the camera, snapped to shadow texels (prevents shimmering)
                     let l = Vec3::from_slice(&sc.frame_u.sun_dir[..3]).normalize();
@@ -1591,8 +1625,8 @@ impl Renderer {
                         let lv = Mat4::look_to_rh(center + l * (far_d * 0.5), -l, up);
                         (Mat4::orthographic_rh(-h, h, -h, h, 0.0, far_d) * lv).to_cols_array_2d()
                     };
-                    if *half2 > 0.0 { sc.frame_u.shadow_vp2 = make_far(*half2); }
-                    if *half3 > 0.0 { sc.frame_u.shadow_vp3 = make_far(*half3); }
+                    if *half2 > 0.0 && upd_c1 { sc.frame_u.shadow_vp2 = make_far(*half2); }
+                    if *half3 > 0.0 && upd_c2 { sc.frame_u.shadow_vp3 = make_far(*half3); }
                 }
                 // Screen height in pixels / (2 tan(fov/2)): same value for tree leaf thinning (shader) and LOD selection
                 sc.frame_u.shadow_px[3] = kpx;
@@ -1605,8 +1639,8 @@ impl Renderer {
                 self.queue.write_buffer(&sc.frame_buf, 0, bytemuck::bytes_of(&sc.frame_u));
                 // Frustum culling: main view uses the view frustum (four sides + near plane), shadow uses a sun-aligned box
                 let shadow_vp = sc.shadow.as_ref().map(|_| Mat4::from_cols_array_2d(&sc.frame_u.shadow_vp));
-                let shadow_vp2 = sc.shadow.as_ref().filter(|s| s.4 > 0.0).map(|_| Mat4::from_cols_array_2d(&sc.frame_u.shadow_vp2));
-                let shadow_vp3 = sc.shadow.as_ref().filter(|s| s.5 > 0.0).map(|_| Mat4::from_cols_array_2d(&sc.frame_u.shadow_vp3));
+                let shadow_vp2 = sc.shadow.as_ref().filter(|s| s.4 > 0.0 && upd_c1).map(|_| Mat4::from_cols_array_2d(&sc.frame_u.shadow_vp2));
+                let shadow_vp3 = sc.shadow.as_ref().filter(|s| s.5 > 0.0 && upd_c2).map(|_| Mat4::from_cols_array_2d(&sc.frame_u.shadow_vp3));
                 // Only shadow_vp (64 bytes) is read by vs_shadow, avoiding two full ~10 KB FrameU copies per frame
                 if shadow_vp2.is_some() { self.queue.write_buffer(&sc.frame_buf2, SHADOW_VP_OFF, bytemuck::cast_slice(&sc.frame_u.shadow_vp2)); }
                 if shadow_vp3.is_some() { self.queue.write_buffer(&sc.frame_buf3, SHADOW_VP_OFF, bytemuck::cast_slice(&sc.frame_u.shadow_vp3)); }
@@ -1618,7 +1652,11 @@ impl Renderer {
                 for k in 0..sc.spots as usize { planes[4 + k] = crate::cull::visibility::frustum(&Mat4::from_cols_array_2d(&sc.frame_u.spot_vp[k]), true); }
                 // LOD selection, culling, front-to-back sort (cull/visibility.rs)
                 let cpx = if self.px_cull { self.quality.px_cull } else { 0.0 };
-                let drawn = crate::cull::visibility::select(&mut sc.parts, &mut sc.scratch, &crate::cull::visibility::Params { eye: v.eye, planes, shadow: [shadow_vp.is_some(), shadow_vp2.is_some(), shadow_vp3.is_some()], spots: sc.spots as usize, cull: self.cull, kpx, lod_px: self.lod_px, px_cull: cpx });
+                let shadow_texel = sc.shadow.as_ref().map_or([0.0; 3], |(_, sz, h1, _, h2, h3)| {
+                    let inv = 2.0 / (*sz as f32).max(1.0);
+                    [*h1 * inv, *h2 * inv, *h3 * inv]
+                });
+                let drawn = crate::cull::visibility::select(&mut sc.parts, &mut sc.scratch, &crate::cull::visibility::Params { eye: v.eye, planes, shadow: [shadow_vp.is_some(), shadow_vp2.is_some(), shadow_vp3.is_some()], shadow_texel, spots: sc.spots as usize, cull: self.cull, kpx, lod_px: self.lod_px, px_cull: cpx });
                 self.drawn = drawn;
                 if self.diag.part_stats && { static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 120 == 0 } { // Diagnostics: parts with many visible instances
                     let mut v: Vec<(u32, u64, &str)> = sc.parts.iter().filter(|p| p.show).map(|p| { let n: u32 = (0..p.lod_err.len()).map(|l| p.vis[l][0].1).sum(); let t: u64 = (0..p.lod_err.len()).map(|l| p.lod_tris[l] * p.vis[l][0].1 as u64).sum(); (n, t, p.name.as_str()) }).collect();
@@ -1640,7 +1678,12 @@ impl Renderer {
                         if sc.rev != self.fix.rev { self.fix.rev = sc.rev; self.fix.pending.clear(); self.fix.pending.extend_from_slice(&self.fix_lights_shadowed); }
                         if !self.fix.pending.is_empty() && self.tune.shadows { crate::passes::fixed_shadow::record(&mut enc, sc, &mut self.fix, &self.spot_pipe); }
                         if sc.rev != self.probes.rev { self.probes.rev = sc.rev; self.probes.queue_all(); }
-                        let sun = sc.shadow.as_ref().map(|(_, size, _, _, h2, h3)| (*size, if *h3 > 0.0 { 3 } else if *h2 > 0.0 { 2 } else { 1 })); if sun.is_some() || sc.spots > 0 { crate::passes::shadow::record(&mut enc, sc, sun, &self.shadow_pipe, (&self.spot_pipe, &self.spot_bg), tw(Pass::Shadow)); } }
+                        let sh_mask = 1u8 | if upd_c1 { 2u8 } else { 0u8 } | if upd_c2 { 4u8 } else { 0u8 };
+                        let sun = sc.shadow.as_ref().map(|(_, size, _, _, h2, h3)| (*size, if *h3 > 0.0 { 3 } else if *h2 > 0.0 { 2 } else { 1 }, sh_mask));
+                        if sun.is_some() || sc.spots > 0 {
+                            crate::passes::shadow::record(&mut enc, sc, sun, (&self.shadow_opaque_pipe, &self.shadow_pipe, &self.shadow_clear_pipe), (&self.spot_opaque_pipe, &self.spot_pipe, &self.spot_bg), clear_all_shadows, tw(Pass::Shadow));
+                            sc.shadow_init = true;
+                        } }
                     Pass::GrassBake => {
                         if let Some(g) = &mut self.grass { g.prepare(&self.queue, v.view_proj, v.eye, self.water[0], [self.water[1], self.water[2]]); let ts = if g.needs_bake() { tw(Pass::GrassBake) } else { None }; g.bake(&self.queue, &mut enc, &sc.frame_bg, ts); }
                     }

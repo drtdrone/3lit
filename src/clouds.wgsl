@@ -111,6 +111,32 @@ fn fs_march(i: VO) -> MO {
   if (dir.z < -1e-5 && ro.z > c.cfg.w) { sceneT = (c.cfg.w - ro.z) / dir.z; }
   t1 = min(t1, sceneT); // do not march below the ground (plane)
   var S = vec3<f32>(0.0); var T = 1.0; var tw = 0.0; var ws = 0.0; var tfront = 0.0;
+  // 2x2 temporal checkerboard update when history is valid: only 1 in 4 pixels raymarches per frame,
+  // while the other 3 reuse reprojected history (falling back to full raymarch on disocclusion).
+  if (t1 > t0 && c.cfg2.y > 0.0 && c.cfg2.w > 0.5) {
+    let pix = vec2<u32>(floor(i.pos.xy));
+    let slot = (pix.x & 1u) + (pix.y & 1u) * 2u;
+    let do_march = slot == (u32(c.cfg2.z) & 3u);
+    if (!do_march) {
+      let mid_p = ro + dir * (0.5 * (t0 + t1));
+      let q0 = c.prev_vp * vec4<f32>(mid_p, 1.0);
+      if (q0.w >= 1.0) {
+        let pu0 = vec2<f32>(q0.x / q0.w * 0.5 + 0.5, 0.5 - q0.y / q0.w * 0.5);
+        if (all(pu0 >= vec2<f32>(0.0)) && all(pu0 <= vec2<f32>(1.0))) {
+          let n = vec2<i32>(c.size.xy);
+          let hd0 = textureLoad(h_dep, clamp(vec2<i32>(pu0 * c.size.xy), vec2<i32>(0), n - 1), 0);
+          let d_est = select(min(maxd, sceneT), hd0.x, hd0.x > 0.0);
+          var hc = vec4<f32>(0.0);
+          if (reproject(ro + dir * d_est, sceneT, &hc)) {
+            var o: MO;
+            o.col = hc;
+            o.dep = vec4<f32>(hd0.x, hd0.y, sceneT, 0.0);
+            return o;
+          }
+        }
+      }
+    }
+  }
   if (t1 > t0) {
     let LS = i32(c.cfg.y);
     let L = t1 - t0;

@@ -3,7 +3,7 @@ use crate::scene::{Part, Vertex};
 
 /// Parts that get LOD levels: when the piece triangle total exceeds this and instance count x triangles exceeds this
 const LOD_MIN_TRIS: u64 = 1500;
-const LOD_MIN_TOTAL: u64 = 300_000;
+const LOD_MIN_TOTAL: u64 = 40_000;
 
 /// Simplification result: merged vertices and indices per piece (used for drawing when LOD levels exist), the LOD levels produced (error, indices per piece)
 pub(crate) struct Auto { pub welded: Vec<Option<(Vec<Vertex>, Vec<u32>)>>, pub levels: Vec<(f32, Vec<Vec<u32>>)> }
@@ -22,7 +22,7 @@ pub fn build(part: &mut Part, tune: &crate::options::Tune) {
 pub(crate) fn auto(part: &Part, tune: &crate::options::Tune, stats: bool) -> Option<Auto> {
     let tris: u64 = part.prims.iter().map(|p| p.idx.len() as u64 / 3).sum();
     if tris < LOD_MIN_TRIS || tris * (part.instances.len() as u64) < LOD_MIN_TOTAL { return None; }
-    let errs = [0.0005f32, 0.0015, 0.004, 0.01, 0.025];
+    let errs = [0.0005f32, 0.002, 0.008, 0.025, 0.075, 0.18];
     let mut welded: Vec<Option<(Vec<Vertex>, Vec<u32>)>> = part.prims.iter().map(|_| None).collect();
     let mut all: Vec<Vec<(Vec<u32>, f32)>> = Vec::new();
     for (k, p) in part.prims.iter().enumerate() {
@@ -65,14 +65,39 @@ fn make_lods(p: &crate::scene::Prim, errs: &[f32], nw: f32) -> (Vec<Vertex>, Vec
     let nw = if p.mat.photo.is_some() { nw * 10.0 } else { nw };
     let size = ext(&|v| v.pos.to_vec());
     let uvr = ext(&|v| v.uv.to_vec());
-    let uw = if uvr > 1e-6 { size / uvr } else { 0.0 };
+    let uw = if uvr > 1e-6 { (size / uvr).min(2.0) } else { 0.0 };
     // Give only an error limit per level and simplify as far as possible within it (pieces shrink by different amounts, but the part's level error stays under the same limit)
-    let lv = errs.iter().map(|&lim| {
+    let lv = errs.iter().enumerate().map(|(li, &lim)| {
         let target = 3;
         let mut err = 0.0f32;
         // Normal weight 0.02: a normal deviation of 1 counts as 2 cm error (shading changes count as error so the switch does not happen too early)
-        let out = meshopt::simplify_with_attributes_and_locks(&idx, &ad, &fl[3..], &[nw, nw, nw, uw, uw], stride, &lock, target, lim,
+        let mut out = meshopt::simplify_with_attributes_and_locks(&idx, &ad, &fl[3..], &[nw, nw, nw, uw, uw], stride, &lock, target, lim,
             meshopt::SimplifyOptions::ErrorAbsolute | meshopt::SimplifyOptions::LockBorder, Some(&mut err)); // Lock borders: keeps seams with pieces of other materials from opening
+        // For mid/far LODs (lim >= 0.025 m, only used at >25 m or shadow cascades), if UV/border locking prevented
+        // simplification (e.g. high-poly tree trunks/twigs with tiled UVs), fall back to pure geometric simplification.
+        if p.mat.cut <= 0.0 && lim >= 0.025 && out.len() * 10 > idx.len() * 6 {
+            let mut g_err = 0.0f32;
+            let g_out = meshopt::simplify(&idx, &ad, target, lim, meshopt::SimplifyOptions::ErrorAbsolute, Some(&mut g_err));
+            if g_out.len() >= 3 && g_out.len() < out.len() {
+                out = g_out;
+                err = g_err.max(lim * 0.5);
+            }
+        }
+        // Disconnected alpha-cut foliage cards cannot be collapsed with LockBorder: apply deterministic golden-ratio thinning for far LODs
+        if p.mat.cut > 0.0 && lim >= 0.025 && out.len() * 10 > idx.len() * 8 && idx.len() >= 180 {
+            let keep_frac = match li { 3 => 0.60f32, 4 => 0.36, _ => 0.22 };
+            let ntri = idx.len() / 3;
+            let mut thinned = Vec::with_capacity(((ntri as f32 * keep_frac) as usize + 1) * 3);
+            for t in 0..ntri {
+                if ((t as f32 * 0.618_034).fract()) < keep_frac {
+                    thinned.extend_from_slice(&idx[t * 3..t * 3 + 3]);
+                }
+            }
+            if thinned.len() >= 3 {
+                out = thinned;
+                err = lim;
+            }
+        }
         (out, err)
     }).collect();
     (verts, idx, lv)

@@ -656,6 +656,8 @@ impl Demo for DuskHangar {
         opt.tune.skinning = self.cfg.skin;
         opt.tune.particle_sort = self.cfg.sort;
         opt.tune.scene_copy = true;
+        opt.tune.front_to_back = true;
+        opt.tune.half_res_mist = true;
         if self.cfg.msaa { opt.tune.msaa = Some(true); }
         if self.cfg.post {
             opt.tune.post = Post {
