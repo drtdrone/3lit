@@ -13,6 +13,8 @@
 //! the flat mirror is then the intended pane-to-pane break-up; shimmer shows whether it stays stable.
 //! --mp4 encodes each frame folder with ffmpeg (if found) and puts the modes of one clip side by side
 //! (`<clip>_<modes>.mp4`, left to right in the order given). Results: `<dir>/results.csv` and a table on stdout.
+//! Reflections seen almost edge-on (expected strip under `SLIVER_PX` wide) are listed as `sliver` and not scored; strips under
+//! `NARROW_PX` wide are scored across their long axis only, and the largest error along them is reported apart (`along max`).
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use std::path::{Path, PathBuf};
 use trilit::ext::ShaderExt;
@@ -140,6 +142,17 @@ fn project_poly(vp: &Mat4, pts: &[Vec3], w: u32, h: u32) -> Vec<Vec2> {
     c.iter().map(|q| Vec2::new((q.x / q.w * 0.5 + 0.5) * w as f32, (0.5 - q.y / q.w * 0.5) * h as f32)).collect()
 }
 
+/// Mean width of a polygon (area over half the perimeter): about w for a long w-wide strip
+fn width(p: &[Vec2]) -> f32 { area(p).abs() / ((0..p.len()).map(|i| p[i].distance(p[(i + 1) % p.len()])).sum::<f32>() * 0.5).max(1e-3) }
+/// Expected reflections narrower than this are not scored: a target seen almost edge-on in the mirror is a 1–2 px strip
+/// whose found pixels cover only part of its length, so the centroid error measures the strip, not the reflection
+const SLIVER_PX: f32 = 3.0;
+/// Expected reflections narrower than this (but at least SLIVER_PX) are scored across their long axis only. Along a narrow
+/// strip the found centroid follows how much of the strip keeps the target's colour (probe texels at a building's edge
+/// blend into its side wall), not where the reflection is
+const NARROW_PX: f32 = 8.0;
+/// Direction of a polygon's longest edge
+fn long_axis(p: &[Vec2]) -> Vec2 { (0..p.len()).map(|i| p[(i + 1) % p.len()] - p[i]).max_by(|a, b| a.length().total_cmp(&b.length())).unwrap_or(Vec2::X).normalize_or(Vec2::X) }
 fn area(p: &[Vec2]) -> f32 { (0..p.len()).map(|i| p[i].perp_dot(p[(i + 1) % p.len()])).sum::<f32>() * 0.5 }
 fn centroid(p: &[Vec2]) -> Vec2 {
     let a = area(p);
@@ -183,7 +196,7 @@ fn is_mark(k: usize, px: &image::Rgba<u8>) -> bool {
 }
 
 #[derive(Default)]
-struct Stats { n: u32, sum: f64, max: f64, missed: u32, spurious: u32, shimmer: f64, shimmer_n: u32, gpu: f64, gpu_n: u32 }
+struct Stats { n: u32, sum: f64, max: f64, missed: u32, spurious: u32, sliver: u32, narrow: u32, along_max: f64, shimmer: f64, shimmer_n: u32, gpu: f64, gpu_n: u32 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -278,10 +291,16 @@ fn main() {
                                     for i in 0..e.len() { let (p, q) = (e[i], e[(i + 1) % e.len()]); for k in 0..400 { let x = p + (q - p) * (k as f32 / 400.0); if x.x >= 0.0 && x.y >= 0.0 && (x.x as u32) < w && (x.y as u32) < h { im.put_pixel(x.x as u32, x.y as u32, image::Rgba([255, 255, 255, 255])); } } }
                                     im.save(dir.join(format!("outline_{f}.png"))).expect("outline");
                                 } }
+                                if let Some(e) = exp.as_ref().filter(|e| width(e) < SLIVER_PX) {
+                                    st.sliver += 1;
+                                    let ec = centroid(e);
+                                    csv += &format!("{clip},{mode},{f},{fk},{name},{:.1},{:.1},{},{},sliver\n", ec.x, ec.y, found.map_or(String::new(), |p| format!("{:.1}", p.x)), found.map_or(String::new(), |p| format!("{:.1}", p.y)));
+                                    continue;
+                                }
                                 match (exp, found) {
                                     (Some(e), Some(fp)) => {
                                         let ec = centroid(&e);
-                                        let err = ec.distance(fp) as f64;
+                                        let err = if width(&e) < NARROW_PX { st.narrow += 1; st.along_max = st.along_max.max((fp - ec).dot(long_axis(&e)).abs() as f64); (fp - ec).perp_dot(long_axis(&e)).abs() as f64 } else { ec.distance(fp) as f64 };
                                         st.n += 1; st.sum += err; st.max = st.max.max(err);
                                         csv += &format!("{clip},{mode},{f},{fk},{name},{:.1},{:.1},{:.1},{:.1},{err:.2}\n", ec.x, ec.y, fp.x, fp.y);
                                     }
@@ -298,9 +317,9 @@ fn main() {
             }
             let mean = if st.n > 0 { st.sum / st.n as f64 } else { f64::NAN };
             let sh = if st.shimmer_n > 0 { st.shimmer / st.shimmer_n as f64 } else { 0.0 };
-            println!("{clip:>6} {mode:>6}: error mean {mean:6.2} px, max {:6.2} px over {} hits, missed {}, spurious {}, moving Δ {sh:.2}/255, still Δ {:.3}/255, GPU {:.2} ms ({:.1} s)",
-                st.max, st.n, st.missed, st.spurious, table.last().map(|t| t.3).unwrap_or(0.0), if st.gpu_n > 0 { st.gpu / st.gpu_n as f64 } else { f64::NAN }, t0.elapsed().as_secs_f32());
-            csv += &format!("{clip},{mode},summary,,,,,,mean={mean:.2} max={:.2} hits={} missed={} spurious={} moving_delta={sh:.2},\n", st.max, st.n, st.missed, st.spurious);
+            println!("{clip:>6} {mode:>6}: error mean {mean:6.2} px, max {:6.2} px over {} hits, missed {}, spurious {}, slivers {}, narrow {} (along max {:.1} px), moving Δ {sh:.2}/255, still Δ {:.3}/255, GPU {:.2} ms ({:.1} s)",
+                st.max, st.n, st.missed, st.spurious, st.sliver, st.narrow, st.along_max, table.last().map(|t| t.3).unwrap_or(0.0), if st.gpu_n > 0 { st.gpu / st.gpu_n as f64 } else { f64::NAN }, t0.elapsed().as_secs_f32());
+            csv += &format!("{clip},{mode},summary,,,,,,mean={mean:.2} max={:.2} hits={} missed={} spurious={} slivers={} narrow={} along_max={:.2} moving_delta={sh:.2},\n", st.max, st.n, st.missed, st.spurious, st.sliver, st.narrow, st.along_max);
             if mp4 { encode(&dir, &out.join(format!("{clip}_{mode}.mp4"))); }
         }
         if mp4 && modes.len() > 1 { stack(&modes.iter().map(|m| out.join(format!("{clip}_{m}.mp4"))).collect::<Vec<_>>(), &out.join(format!("{clip}_{}.mp4", modes.join("-")))); }
