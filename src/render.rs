@@ -116,6 +116,10 @@ pub(crate) struct PartGpu {
     pub(crate) vis: Vec<[(u32, u32, bool); VIEWS]>,
     /// Skeletal skinning joint palette slice `(offset, count)` in `Renderer::joint_buf`, if skinned
     pub(crate) skin: Option<(u32, u32)>,
+    /// Instances grouped into grid cells for per-view culling
+    pub(crate) cl: crate::cull::visibility::Clusters,
+    /// Some piece casts shadows (otherwise shadow views are skipped)
+    pub(crate) cast: bool,
 }
 
 /// Parts that get LOD meshes: high triangle count per part and high in total across the scene (e.g. many repeated loads, barrels, boxes).
@@ -1077,7 +1081,7 @@ impl Renderer {
         let c = (lo + hi) * 0.5;
         let r = part.prims.iter().flat_map(|p| p.verts.iter()).map(|v| Vec3::from(v.pos).distance(c)).fold(0.0f32, f32::max);
         let scl: Vec<f32> = part.instances.iter().map(|m| m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length())).collect();
-        let sph = part.instances.iter().zip(&scl).map(|(m, s)| { let w = m.transform_point3(c); [w.x, w.y, w.z, r * s] }).collect();
+        let sph: Vec<[f32; 4]> = part.instances.iter().zip(&scl).map(|(m, s)| { let w = m.transform_point3(c); [w.x, w.y, w.z, r * s] }).collect();
         let tris: u64 = part.prims.iter().map(|p| p.idx.len() as u64 / 3).sum();
         // LOD levels: versions simplified directly from the original with increasing error limits. Skipped unless reduced by more than 15 % from the previous level
         let mut prim_lods: Vec<Vec<Vec<u32>>> = part.prims.iter().map(|_| vec![]).collect();
@@ -1094,7 +1098,7 @@ impl Renderer {
         let nlev = lod_err.len();
         let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(&part.name), contents: bytemuck::cast_slice(&data), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST });
         let n = data.len() as u32;
-        let pg = PartGpu { moving: false, gen: self.next_gen(), name: part.name.clone(), lsph: [c.x, c.y, c.z, r], buf, data, sph, scl, base: part.instances.clone(), lod_err, lod_shape, lod_tris, lv: vec![0; n as usize], keys: Vec::with_capacity(n as usize), blend: false, far: 0.0, dith: DITH_ALL, show: false, vis: vec![[(0, n, true); VIEWS]; nlev], skin: None };
+        let mut pg = PartGpu { moving: false, gen: self.next_gen(), name: part.name.clone(), lsph: [c.x, c.y, c.z, r], buf, data, sph, scl, base: part.instances.clone(), lod_err, lod_shape, lod_tris, lv: vec![0; n as usize], keys: Vec::with_capacity(n as usize), blend: false, far: 0.0, dith: DITH_ALL, show: false, vis: vec![[(0, n, true); VIEWS]; nlev], skin: None, cl: crate::cull::visibility::Clusters::default(), cast: true };
         let mut draws = Vec::new();
         for p in &part.prims {
             let pk = part.prims.iter().position(|q| std::ptr::eq(q, p)).unwrap();
@@ -1158,6 +1162,8 @@ impl Renderer {
             for k in self.base_keys(m, outdoor) { self.ensure_base(k); }
             draws.push(Draw { vb, lods, inst: usize::MAX, mat, pipe, cast, show: !m.shadow_only, pso, mbuf: mb, dr: DITH_ALL, dith: false, disp });
         }
+        pg.cast = draws.iter().any(|d| d.cast);
+        pg.cl = crate::cull::visibility::Clusters::new(&pg.sph, &pg.scl);
         Some((pg, draws))
     }
     fn make_frame_bg(&self, frame_buf: &wgpu::Buffer, res: &FrameRes) -> wgpu::BindGroup {
@@ -1269,7 +1275,7 @@ impl Renderer {
         if sc.parts.get(i).is_none_or(|p| p.gen != id.gen || id.gen == 0) { return false; }
         sc.draws.retain(|d| d.inst != i);
         let p = &mut sc.parts[i];
-        p.gen = 0; p.data.clear(); p.sph.clear(); p.scl.clear(); p.base.clear(); p.lv.clear(); p.keys.clear(); p.show = false; p.blend = false;
+        p.gen = 0; p.data.clear(); p.sph.clear(); p.scl.clear(); p.base.clear(); p.lv.clear(); p.keys.clear(); p.cl.clear(); p.show = false; p.blend = false;
         for v in &mut p.vis { *v = [(0, 0, false); VIEWS]; }
         true
     }
@@ -1355,6 +1361,7 @@ impl Renderer {
             let w = m.transform_point3(Vec3::new(p.lsph[0], p.lsph[1], p.lsph[2]));
             p.sph[j] = [w.x, w.y, w.z, p.lsph[3] * s]; p.scl[j] = s;
         }
+        p.cl.dirty = true;
         // Not uploaded to the GPU separately: next frame's selection packs instances into the visible-instance buffer and uploads once
         if !p.moving { p.moving = true; sc.rev += 1; }
     }
@@ -1386,6 +1393,7 @@ impl Renderer {
         let n = n as usize;
         p.data.resize(n, [0.0; 20]); p.sph.resize(n, [0.0, 0.0, 0.0, f32::NEG_INFINITY]); p.scl.resize(n, 1e-6); p.base.resize(n, Mat4::ZERO); p.lv.resize(n, 0);
         if p.keys.capacity() < n { p.keys.reserve(n - p.keys.len()); }
+        p.cl.reserve(n);
         p.buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(&p.name), size: (n.max(1) * 80) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         p.moving = true;
         sc.bundles = None;
