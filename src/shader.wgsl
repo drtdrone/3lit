@@ -59,6 +59,7 @@ struct Mat {
   pbr_uv: vec4<f32>,   // (offset_u, offset_v, scale_u, scale_v) for Mode 0 PBR maps
   skin: vec4<u32>,     // x = joint palette offset + 1 (0 = unskinned), y = joint count
   pane: vec4<f32>,     // curtain-wall panes (Material::panes): width, height [m], tilt [rad], bow [rad]; width 0 = off
+  wire: vec4<f32>,     // welded wire mesh (Material::wire): pitch along the face, pitch up it, wire width [m], 0; pitch 0 = off
 };
 @group(0) @binding(0) var<uniform> fr: Frame;
 @group(0) @binding(1) var t_floor: texture_2d<f32>;
@@ -524,7 +525,7 @@ fn fs_cut_pre(i: VOut) -> @location(0) vec4<f32> {
     if (imp_frag(i).a < mat.flags.w || swap_noise(i.clip.xy) < i.ln.z) { discard; }
     return vec4<f32>(0.0);
   }
-  let a = surface(mat.base * i.col, i.uv, i.lp, i.ln, i.vo).a;
+  let a = surface(mat.base * i.col, i.uv, i.lp, i.ln, i.vo).a * wire_cover(i.wpos, i.nrm);
   if (leaf_alpha(i, a / fade(i)) < mat.flags.w || faded(i)) { discard; }
   if (mmode() > 0.5 && mmode() < 2.5 && swap_noise(i.clip.xy) >= i.vo.x) { discard; }
   return vec4<f32>(0.0);
@@ -584,7 +585,8 @@ fn shade_in(i: VOutI, ff: bool) -> vec4<f32> {
   var n = normalize(i.nrm);
   if (!ff) { n = -n; }
   let vo = vec3<f32>(f32(i.vo & 32767u) / 32767.0, f32((i.vo >> 15u) & 32767u) / 32767.0, f32((i.vo >> 30u) & 1u));
-  let base = surface(mat.base * i.col, i.uv, i.lp, i.ln, vo);
+  var base = surface(mat.base * i.col, i.uv, i.lp, i.ln, vo);
+  base.a *= wire_cover(i.wpos, i.nrm);
   if (mat.photo.z > 0.5) { return base; }
   let pf = select(0u, u32(mat.pbr.w), mmode() < 0.5);
   let puv = i.uv * mat.pbr_uv.zw + mat.pbr_uv.xy;
@@ -839,6 +841,7 @@ fn shade(i: VOut, ff: bool) -> vec4<f32> {
   var base: vec4<f32>;
   if (mmode() > 2.5 && mmode() < 3.5) { base = vec4<f32>(i.col.rgb + i.col.a * textureSample(t_base, s_rep, i.uv).rgb, 1.0); }
   else { base = surface(mat.base * i.col, i.uv, i.lp, i.ln, i.vo); }
+  base.a *= wire_cover(i.wpos, i.nrm);
   let pf = select(0u, u32(mat.pbr.w), mmode() < 0.5);
   let puv = i.uv * mat.pbr_uv.zw + mat.pbr_uv.xy;
   if ((pf & 1u) != 0u) {
@@ -1021,6 +1024,27 @@ fn rip(p: vec2<f32>) -> vec2<f32> {
 }
 fn fnoise(p: vec2<f32>) -> f32 { return 0.5 + 0.5 * sin(p.x * 2.3 + sin(p.y * 1.7)) * sin(p.y * 2.9 + sin(p.x * 1.3)); }
 fn rh(c: vec2<f32>) -> f32 { return fract(sin(dot(c, vec2<f32>(127.1, 311.7))) * 43758.5453); }
+// Welded wire mesh (Material::wire): coverage of the wires at world point p on a face with normal n (1 = wire, 0 = gap).
+// Vertical wires run along the face's horizontal tangent, horizontal wires up world z. Past the pixel size the coverage
+// blends to the mesh's average (1.6 x wire / pitch, a little denser than geometric to read like the web build's film)
+fn wire_cover(p: vec3<f32>, nrm: vec3<f32>) -> f32 {
+  if (mmode() > 0.5 || mat.wire.x <= 0.0) { return 1.0; }
+  let n = normalize(nrm);
+  let t = normalize(vec3<f32>(-n.y, n.x, 0.0) + vec3<f32>(1e-5, 0.0, 0.0));
+  let u = dot(p, t);
+  let v = p.z;
+  let au = fwidth(u);
+  let av = fwidth(v);
+  let pu = mat.wire.x;
+  let pv = mat.wire.y;
+  let hw = mat.wire.z * 0.5;
+  let lu = 1.0 - smoothstep(hw, hw + au, abs(fract(u / pu + 0.5) - 0.5) * pu);
+  let lv = 1.0 - smoothstep(hw, hw + av, abs(fract(v / pv + 0.5) - 0.5) * pv);
+  let a = max(mix(lu, min(1.0, mat.wire.z / pu * 1.6), smoothstep(pu * 0.3, pu * 0.9, au)),
+              mix(lv, min(1.0, mat.wire.z / pv * 1.6), smoothstep(pv * 0.3, pv * 0.9, av)));
+  return select(clamp(a, 0.0, 1.0), 0.0, abs(n.z) > 0.9);
+}
+
 // Curtain-wall panes (Material::panes): the normal of each pane tilts by a random angle up to `tilt` about both pane axes and
 // bows by `bow` toward the pane edges (convex). Panes are laid out in world space on the surface: u along the wall (horizontal),
 // v up it; near-horizontal surfaces use world X for u. Fades out where a pane spans less than about two pixels, so distant

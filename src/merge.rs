@@ -12,7 +12,7 @@ pub struct Stats { pub before: usize, pub merged_from: usize, pub after: usize }
 
 /// Mergeable material: normal mode, no texture, opaque (not blend, additive or alpha-cut), no extension values
 fn mergeable(m: &Material) -> bool {
-    m.mode == 0 && m.billboard == crate::scene::Billboard::Off && m.image.is_none() && m.photo.is_none() && !m.blend && !m.add && m.cut <= 0.0 && m.ext.iter().all(|v| *v == [0.0; 4])
+    m.mode == 0 && m.billboard == crate::scene::Billboard::Off && m.image.is_none() && m.photo.is_none() && !m.blend && !m.add && m.cut <= 0.0 && m.wire.pitch[0] <= 0.0 && m.ext.iter().all(|v| *v == [0.0; 4])
 }
 
 /// Material key without color

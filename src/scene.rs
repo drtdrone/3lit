@@ -56,7 +56,18 @@ pub struct Material { pub base: [f32; 4], pub emissive: [f32; 3], pub metal: f32
     /// Extension material values (mat.ext in the shader; meaning is defined by the extension)
     pub ext: [[f32; 4]; 22],
     /// Standard materials (mode 0): curtain-wall panes that each tilt and bow a little, so reflections break up per pane (see [`Panes`])
-    pub panes: Panes }
+    pub panes: Panes,
+    /// Standard materials (mode 0): see-through welded wire mesh (fence panels); see [`WireMesh`]
+    pub wire: WireMesh }
+
+/// Welded wire mesh (`Material::wire`): only the wires are drawn, the gaps are transparent. The grid is laid out in world space on
+/// each face (vertical wires every `pitch[0]` \[m\] along the face, horizontal wires every `pitch[1]` \[m\] up it), so stretched panels
+/// keep the same mesh size and adjoining panels line up. `width` = wire thickness \[m\]. Where wires get thinner than a pixel, the mesh
+/// fades to a film of its average coverage (no shimmer or moiré). Near-horizontal faces (panel top and bottom edges) are not drawn.
+/// The pattern sets alpha, so use it with `blend` (or `cut` for a hard, alpha-tested edge that loses the distant film).
+/// Blended materials do not cast shadows. `pitch[0]` = 0 turns it off
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub struct WireMesh { pub pitch: [f32; 2], pub width: f32 }
 
 /// Glass panes of a curtain wall (`Material::panes`, or `pane_normal` in shader extensions). Panes are laid out in world space on
 /// the surface (horizontal along the wall, vertical up it; on near-horizontal surfaces along world X), so they do not swim with the
