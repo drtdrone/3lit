@@ -10,11 +10,13 @@
 //!
 //! Examples:
 //!   cargo run --release --example dusk_hangar
+//!   cargo run --release --example dusk_hangar -- --quality medium
 //!   cargo run --release --example dusk_hangar -- --bench-segments --size 1280x720
 //!   cargo run --release --example dusk_hangar -- --bench-segments --save-segments /tmp/dusk
 //!   cargo run --release --example dusk_hangar -- --shot out.png --frame 580
 //!
 //! Feature toggles for A/B comparison:
+//!   --quality <auto|low|medium|high|native>
 //!   --no-clusters   --no-ibl   --no-post   --no-bloom   --no-fxaa   --no-skin   --no-sort   --msaa
 #[allow(dead_code)]
 mod common;
@@ -50,6 +52,7 @@ struct Cfg {
     skin: bool,
     sort: bool,
     msaa: bool,
+    quality: String,
     bench_segments: bool,
     size: (u32, u32),
     shot: Option<std::path::PathBuf>,
@@ -67,6 +70,7 @@ fn parse_cfg() -> Cfg {
         skin: true,
         sort: true,
         msaa: false,
+        quality: "high".into(),
         bench_segments: false,
         size: (1280, 720),
         shot: None,
@@ -84,6 +88,11 @@ fn parse_cfg() -> Cfg {
             "--no-skin" => c.skin = false,
             "--no-sort" => c.sort = false,
             "--msaa" => c.msaa = true,
+            "--quality" => {
+                if let Some(q) = it.next() {
+                    c.quality = q;
+                }
+            }
             "--bench-segments" => c.bench_segments = true,
             "--save-segments" => c.save_prefix = it.next(),
             "--frame" => c.frame = it.next().and_then(|v| v.parse().ok()).unwrap_or(c.frame),
@@ -652,6 +661,7 @@ impl DuskHangar {
 impl Demo for DuskHangar {
     fn options(&self) -> Options {
         let mut opt = Options::default();
+        opt.quality = self.cfg.quality.clone();
         opt.tune.light_clusters = self.cfg.clusters;
         opt.tune.ibl = self.cfg.ibl;
         opt.tune.skinning = self.cfg.skin;
