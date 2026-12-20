@@ -591,7 +591,8 @@ impl Renderer {
         if let Some(v) = opt.tune.shadow_size { quality.shadow = v; }
         if let Some(v) = opt.tune.macro_layers { quality.macro_layers = v; }
         let msaa = if quality.msaa { MSAA } else { 1 };
-        let info = format!("{} ({:?}), {tinfo}, quality {} (MSAA {msaa}, shadow {})", ai.name, ai.backend, quality.name, quality.shadow);
+        let info = format!("{} ({:?}), {tinfo}, quality {} (MSAA {msaa}, shadow {}){}", ai.name, ai.backend, quality.name, quality.shadow,
+            if ai.backend == wgpu::Backend::Dx12 { format!(", shaders {}", crate::backend::gpu::dx12_compiler_hint()) } else { String::new() });
 
         let shader_src = crate::ext::source(opt.ext.as_ref());
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("shader"), source: wgpu::ShaderSource::Wgsl({ let mut w = shader_src.clone(); for (a, b) in &opt.diag.wgsl_patches { assert!(w.contains(a.as_str()), "wgsl patch target not found: {a}"); w = w.replacen(a.as_str(), b, 1); } w.into() }) });

@@ -2,7 +2,10 @@
 pub fn instance(pick: Option<wgpu::Backends>) -> wgpu::Instance {
     let mut d = wgpu::InstanceDescriptor::new_without_display_handle();
     d.backends = pick.or_else(wgpu::Backends::from_env).unwrap_or(wgpu::Backends::PRIMARY);
-        // Backend options come from environment variables (WGPU_DX12_COMPILER=dxc: compile DX12 shaders with DXC. The default FXC makes pipeline creation very slow; needs dxcompiler.dll and dxil.dll)
+    // Backend options come from environment variables. On DX12 the default (Auto) uses DXC when dxcompiler.dll
+    // (DirectXShaderCompiler v1.8.2502 or newer) can be loaded, e.g. placed beside the executable, else FXC.
+    // FXC recompiles the large scene shader for every pipeline and makes scene upload take minutes.
+    // A dxcompiler.dll older than v1.8.2502 makes DX12 instance creation fail instead of falling back.
     d.backend_options = wgpu::BackendOptions::from_env_or_default();
     wgpu::Instance::new(d)
 }
@@ -20,4 +23,20 @@ pub fn open(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, exit
         .map_err(crate::Error::Device)?;
     device.on_uncaptured_error(std::sync::Arc::new(move |e| { if exit_on_error { eprintln!("wgpu error: {e:?}"); std::process::exit(3); } panic!("wgpu error: {e}"); }));
     Ok((adapter, device, queue))
+}
+
+/// Which DX12 shader compiler wgpu will most likely use, for the startup info line.
+/// wgpu does not report it, so this mirrors its choice: WGPU_DX12_COMPILER first, then Auto
+/// (dxcompiler.dll beside the executable means DXC; otherwise FXC unless the DLL is on the DLL search path).
+pub fn dx12_compiler_hint() -> String {
+    if let Some(c) = wgpu::Dx12Compiler::from_env() {
+        return match c {
+            wgpu::Dx12Compiler::Fxc => "FXC (env)".into(),
+            wgpu::Dx12Compiler::DynamicDxc { dxc_path } => format!("DXC {dxc_path} (env)"),
+            wgpu::Dx12Compiler::StaticDxc => "static DXC (env)".into(),
+            wgpu::Dx12Compiler::Auto => "auto (env)".into(),
+        };
+    }
+    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("dxcompiler.dll"))).is_some_and(|p| p.is_file());
+    if beside { "DXC (dxcompiler.dll beside exe)".into() } else { "FXC (no dxcompiler.dll beside exe)".into() }
 }

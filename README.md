@@ -255,6 +255,11 @@ These keep tile-based GPUs (Apple) fast and cost nothing on desktop GPUs:
   ```bash
   cargo test --release
   ```
+- **Windows DX12 shader compiler**: wgpu falls back to FXC, which recompiles the large scene shader for every
+  pipeline and can make startup take minutes. Ship `dxcompiler.dll` from
+  [DirectXShaderCompiler](https://github.com/microsoft/DirectXShaderCompiler/releases) v1.8.2502 or newer next to
+  the executable and wgpu uses DXC automatically (an older DLL makes DX12 fail to start). `Renderer::info` ends with
+  the compiler in use on DX12. Vulkan is unaffected.
 
 ## Screenshots
 
