@@ -78,8 +78,20 @@ fn make_lods(p: &crate::scene::Prim, errs: &[f32], nw: f32) -> (Vec<Vertex>, Vec
         // Normal weight 0.02: a normal deviation of 1 counts as 2 cm error (shading changes count as error so the switch does not happen too early)
         let mut out = meshopt::simplify_with_attributes_and_locks(&idx, &ad, &fl[3..], &[nw, nw, nw, uw, uw], stride, &lock, target, lim,
             meshopt::SimplifyOptions::ErrorAbsolute | meshopt::SimplifyOptions::LockBorder, Some(&mut err)); // Lock borders: keeps seams with pieces of other materials from opening
-        // For mid/far LODs (lim >= 0.025 m), if UV/border locking prevented simplification (e.g. high-poly tree trunks/twigs with
-        // tiled UVs), fall back to pure geometric simplification. Its error measures the shape only: textures and shading can shift
+        // If LockBorder blocked simplification on UV-heavy organic/scanned meshes (e.g. rocks, tree bark, timber planks),
+        // retry WITH full normal+UV attribute weights before falling back to shape-only simplification.
+        // Because normals & UVs are still protected by the error metric, this stays safe on `high`/`native` tiers.
+        if p.mat.cut <= 0.0 && p.mat.photo.is_none() && out.len() * 10 > idx.len() * 7 {
+            let mut a_err = 0.0f32;
+            let a_out = meshopt::simplify_with_attributes_and_locks(&idx, &ad, &fl[3..], &[nw, nw, nw, uw, uw], stride, &lock, target, lim,
+                meshopt::SimplifyOptions::ErrorAbsolute, Some(&mut a_err));
+            if a_out.len() >= 3 && a_out.len() * 10 < out.len() * 9 {
+                out = a_out;
+                err = a_err;
+            }
+        }
+        // For mid/far LODs (lim >= 0.025 m), if attribute-preserving simplification still could not reduce the piece,
+        // fall back to pure geometric simplification. Its error measures the shape only: textures and shading can shift
         // well before that, so the level is marked shape-only and the main view uses it only on tiers that allow it (Quality::shape_lod)
         if p.mat.cut <= 0.0 && lim >= 0.025 && out.len() * 10 > idx.len() * 6 {
             let mut g_err = 0.0f32;
