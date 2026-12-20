@@ -98,15 +98,21 @@ All scenes are built in code; no asset files are needed.
 Every example also takes `--bench <seconds>`: it runs in a window without display sync and prints
 the frame time and the GPU time of each pass.
 
+![dusk_hangar pier skim](docs/dusk_hangar.gif)
+
+![dusk_hangar hangar close-up](docs/dusk_hangar_close.gif)
+
+![pbr_post_skin showcase](docs/pbr_post_skin.gif)
+
+![bench_scene stress benchmark](docs/bench_scene.gif)
+
+![water_grass demo](docs/water_grass.gif)
+
+![particles demo](docs/particles.gif)
+
+![lights demo](docs/lights.gif)
+
 ![examples](docs/examples.jpg)
-
-![pbr_post_skin showcase](docs/pbr_post_skin.jpg)
-
-![bench_scene stress benchmark](docs/bench_scene.jpg)
-
-![dusk_hangar pier skim](docs/dusk_hangar.jpg)
-
-![dusk_hangar hangar close-up](docs/dusk_hangar_close.jpg)
 
 ## API overview
 

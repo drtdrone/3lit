@@ -36,14 +36,16 @@ pub trait Demo {
 }
 
 /// `file` = first argument that is not an option (for examples that open a file)
-pub struct Args { pub shot: Option<PathBuf>, pub frames: u32, pub size: (u32, u32), pub file: Option<PathBuf>, pub bench: Option<f32> }
+pub struct Args { pub shot: Option<PathBuf>, pub seq: Option<PathBuf>, pub every: u32, pub frames: u32, pub size: (u32, u32), pub file: Option<PathBuf>, pub bench: Option<f32> }
 
 pub fn args() -> Args {
-    let mut a = Args { shot: None, frames: 120, size: (1280, 720), file: None, bench: None };
+    let mut a = Args { shot: None, seq: None, every: 4, frames: 120, size: (1280, 720), file: None, bench: None };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         match k.as_str() {
             "--shot" => a.shot = it.next().map(PathBuf::from),
+            "--seq" => a.seq = it.next().map(PathBuf::from),
+            "--every" => a.every = it.next().and_then(|v| v.parse().ok()).unwrap_or(a.every).max(1),
             "--frames" => a.frames = it.next().and_then(|v| v.parse().ok()).unwrap_or(a.frames),
             "--size" => if let Some((w, h)) = it.next().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))) { a.size = (w, h) },
             other if !other.starts_with("--") && a.file.is_none() => a.file = Some(PathBuf::from(other)),
@@ -58,18 +60,30 @@ pub fn args() -> Args {
 /// Runs a demo: headless with `--shot`, otherwise in a window (Esc closes).
 pub fn run<D: Demo + 'static>(title: &str, mut demo: D) -> Result<(), Box<dyn std::error::Error>> {
     let a = args();
-    if let Some(shot) = a.shot.clone() {
+    if a.shot.is_some() || a.seq.is_some() {
         let mut r = Renderer::new_headless(a.size, &Options { vsync: false, ..demo.options() })?;
         let sc = demo.scene();
         r.set_scene(&sc);
         demo.setup(&mut r);
+        if let Some(dir) = &a.seq { std::fs::create_dir_all(dir)?; }
+        let mut saved = 0u32;
         for k in 0..a.frames {
             let t = k as f32 / 60.0;
             let view = demo.update(&mut r, t);
             let last = k + 1 == a.frames;
-            demo.draw(&mut r, &view, last.then_some(shot.as_path()))?;
+            let path = if let Some(dir) = &a.seq {
+                if k % a.every == 0 {
+                    let p = dir.join(format!("{saved:04}.png"));
+                    saved += 1;
+                    Some(p)
+                } else { None }
+            } else if last {
+                a.shot.clone()
+            } else { None };
+            demo.draw(&mut r, &view, path.as_deref())?;
         }
-        println!("saved {}", shot.display());
+        if let Some(shot) = &a.shot { println!("saved {}", shot.display()); }
+        if let Some(dir) = &a.seq { println!("saved {saved} frames to {}", dir.display()); }
         return Ok(());
     }
     let el = EventLoop::new()?;

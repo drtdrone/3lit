@@ -56,6 +56,9 @@ struct Cfg {
     bench_segments: bool,
     size: (u32, u32),
     shot: Option<std::path::PathBuf>,
+    seq: Option<std::path::PathBuf>,
+    every: u32,
+    frames: u32,
     frame: u32,
     save_prefix: Option<String>,
 }
@@ -74,6 +77,9 @@ fn parse_cfg() -> Cfg {
         bench_segments: false,
         size: (1280, 720),
         shot: None,
+        seq: None,
+        every: 4,
+        frames: 180,
         frame: 580,
         save_prefix: None,
     };
@@ -97,6 +103,9 @@ fn parse_cfg() -> Cfg {
             "--save-segments" => c.save_prefix = it.next(),
             "--frame" => c.frame = it.next().and_then(|v| v.parse().ok()).unwrap_or(c.frame),
             "--shot" => c.shot = it.next().map(std::path::PathBuf::from),
+            "--seq" => c.seq = it.next().map(std::path::PathBuf::from),
+            "--every" => c.every = it.next().and_then(|v| v.parse().ok()).unwrap_or(c.every).max(1),
+            "--frames" => c.frames = it.next().and_then(|v| v.parse().ok()).unwrap_or(c.frames).max(1),
             "--size" => {
                 if let Some((w, h)) = it.next().and_then(|v| {
                     v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
@@ -104,7 +113,7 @@ fn parse_cfg() -> Cfg {
                     c.size = (w, h);
                 }
             }
-            "--bench" | "--frames" => { let _ = it.next(); }
+            "--bench" => { let _ = it.next(); }
             _ => {}
         }
     }
@@ -1545,6 +1554,29 @@ fn summarize(label: &str, cpu: &mut [f32], gpu: &mut [f32], pass_sum: &[f32; NPA
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = parse_cfg();
     let mut demo = DuskHangar::new(cfg.clone());
+
+    if let Some(seq) = cfg.seq.clone() {
+        std::fs::create_dir_all(&seq)?;
+        let mut opt = demo.options();
+        opt.vsync = false;
+        let mut r = Renderer::new_headless(cfg.size, &opt)?;
+        let sc = demo.scene();
+        r.set_scene(&sc);
+        demo.setup(&mut r);
+        demo.frame_k = cfg.frame;
+        let mut saved = 0u32;
+        for k in 0..cfg.frames {
+            let vw = demo.update(&mut r, k as f32 * DT);
+            let path = (k % cfg.every == 0).then(|| {
+                let p = seq.join(format!("{saved:04}.png"));
+                saved += 1;
+                p
+            });
+            r.frame(Some(&vw), None, path.as_deref())?;
+        }
+        println!("saved {saved} frames to {}", seq.display());
+        return Ok(());
+    }
 
     if let Some(shot) = cfg.shot.clone() {
         let mut opt = demo.options();
