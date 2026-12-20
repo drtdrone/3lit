@@ -1359,8 +1359,28 @@ impl Demo for DuskHangar {
             if phase != self.last_phase || self.cfg.shot.is_some() {
                 self.last_phase = phase;
                 r.set_lighting(&phase_env(phase));
+                let wdir = if phase == 3 { -1.0f32 } else { 1.0 };
+                let srot = if phase == 3 { Quat::from_rotation_z(std::f32::consts::PI) } else { Quat::IDENTITY };
+                if let Some(id) = self.socks {
+                    r.update_instances(id, 0, &[
+                        Mat4::from_rotation_translation(srot, Vec3::new(-18.0, 15.5, 5.80)),
+                        Mat4::from_rotation_translation(srot, Vec3::new( 18.0, 15.5, 5.80)),
+                        Mat4::from_rotation_translation(srot, Vec3::new( 3.25, -29.0, 4.40)),
+                    ]);
+                }
+                if let Some(sp) = self.spray {
+                    r.set_particle_forces(sp, Forces { accel: [0.0, 0.0, -9.81], wind: [1.1 * wdir, 0.4 * wdir, 0.0], drag: 0.25, floor: Some((0.0, 0.0)), ..Default::default() });
+                }
+                if let Some(mi) = self.mist {
+                    r.set_particle_forces(mi, Forces { accel: [0.0, 0.0, 0.25], wind: [1.2 * wdir, 0.4 * wdir, 0.0], drag: 1.8, ..Default::default() });
+                }
+                if let Some(sm) = self.smoke {
+                    r.set_particle_forces(sm, Forces { accel: [0.0, 0.0, 0.45], wind: [1.9 * wdir, 0.55 * wdir, 0.0], drag: 0.78, ..Default::default() });
+                }
             }
         }
+        let wdir = if !self.cfg.bench_segments && self.last_phase == 3 { -1.0f32 } else { 1.0 };
+        r.water = [t, 2.6 * wdir, 1.1 * wdir];
 
         // Animate 3-bone GPU-skinned aviation windsocks
         if let (Some(id), Some(sk), Some(cl)) = (self.socks, &self.skin, &self.clip) {
@@ -1368,25 +1388,31 @@ impl Demo for DuskHangar {
             r.update_joints(id, &self.joints);
         }
 
-        // Dynamic lights (102 total): 20 pier streetlamps + 6 hangar pendants + 72 open-water channel buoys + 4 shadowed searchlights
+        // Dynamic lights (102 total): 20 pier streetlamps + 6 hangar pendants + 72 open-water channel buoys + 4 shadowed searchlights.
+        // Turn all lamps off during Midday (phase 3).
+        let lamps_on = self.cfg.bench_segments || self.last_phase != 3;
         self.lights.clear();
         self.buoy_mats.clear();
         self.mark_mats.clear();
 
         // 1) 20 warm cast-iron pier streetlamps (lantern glass center at z = 0.92 + 3.32*0.95 = 4.07 m)
-        for k in 0..10 {
-            let y = -31.8 + k as f32 * 4.65;
-            for x in [-3.30f32, 3.30] {
-                let p = Vec3::new(x, y, 4.05);
-                self.lights.push(Light { pos: p.into(), color: [1.0, 0.68, 0.30], intensity: 18.0, range: 17.0, spot: None, shadow: false });
+        if lamps_on {
+            for k in 0..10 {
+                let y = -31.8 + k as f32 * 4.65;
+                for x in [-3.30f32, 3.30] {
+                    let p = Vec3::new(x, y, 4.05);
+                    self.lights.push(Light { pos: p.into(), color: [1.0, 0.68, 0.30], intensity: 18.0, range: 17.0, spot: None, shadow: false });
+                }
             }
         }
 
         // 2) 6 warm industrial high-bay pendant lamps illuminating the bush floatplane inside the hangar (glass dome at z = 4.95..5.24 m)
-        for y in [20.5f32, 25.5, 30.5] {
-            for x in [-4.2f32, 4.2] {
-                let p = Vec3::new(x, y, 4.92);
-                self.lights.push(Light { pos: p.into(), color: [1.0, 0.74, 0.40], intensity: 28.0, range: 18.0, spot: None, shadow: false });
+        if lamps_on {
+            for y in [20.5f32, 25.5, 30.5] {
+                for x in [-4.2f32, 4.2] {
+                    let p = Vec3::new(x, y, 4.92);
+                    self.lights.push(Light { pos: p.into(), color: [1.0, 0.74, 0.40], intensity: 28.0, range: 18.0, spot: None, shadow: false });
+                }
             }
         }
 
