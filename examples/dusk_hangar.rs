@@ -693,6 +693,7 @@ fn camera_at(frame: u32) -> (Vec3, Vec3, f32, u8) {
 struct DuskHangar {
     cfg: Cfg,
     frame_k: u32,
+    last_phase: u32,
     skin: Option<Skin>,
     clip: Option<Clip>,
     joints: Vec<Mat4>,
@@ -721,6 +722,7 @@ impl DuskHangar {
         Self {
             cfg,
             frame_k: 0,
+            last_phase: 0,
             skin: None,
             clip: None,
             joints: Vec::new(),
@@ -1351,6 +1353,15 @@ impl Demo for DuskHangar {
     fn update(&mut self, r: &mut Renderer, _t_wall: f32) -> View {
         let t = self.frame_k as f32 * DT;
         r.water = [t, 2.6, 1.1];
+        // Switch Dusk -> Midnight -> Dawn -> Midday once per 18 s camera turn (4x loop = 72 s); no mid-turn stepping.
+        // Keep --bench-segments fixed at Dusk.
+        if !self.cfg.bench_segments {
+            let phase = (self.frame_k / TOTAL_FRAMES) % 4;
+            if phase != self.last_phase || self.cfg.shot.is_some() {
+                self.last_phase = phase;
+                r.set_lighting(&phase_env(phase));
+            }
+        }
 
         // Animate 3-bone GPU-skinned aviation windsocks
         if let (Some(id), Some(sk), Some(cl)) = (self.socks, &self.skin, &self.clip) {
