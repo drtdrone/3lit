@@ -182,7 +182,17 @@ pub struct GrassField {
     pub mask: Option<GrassMask>,
     pub strip: Option<([f32; 4], f32)>,
     pub height: Option<GrassHeight>,
+    /// None = lawn clumps (`clump_verts` heights normalised to 1, scaled to 7–13 cm, procedural lawn colour tinted by the vertex
+    /// colour). Some = the clump is a real grass mesh in metres, coloured by its vertex colours; see [`GrassMesh`]
+    pub mesh: Option<GrassMesh>,
 }
+/// Real grass mesh clumps (`GrassField::mesh`): `clump_verts` in metres (Y up, root at y = 0), vertex colour = linear albedo,
+/// `tb.x` = height share along each blade (0 at the root, 1 at the tip; drives wind bending), `tb.y` = per-blade random 0..1 (far
+/// clumps keep only the blades below a share that falls with distance), `tb.z` = per-blade phase. One clump per cell of
+/// `spacing` metres on the high tier (coarser on lower tiers, in the same ratio as lawn clumps), each scaled by a random factor in
+/// `scale` and turned to a random heading
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GrassMesh { pub spacing: f32, pub scale: [f32; 2] }
 pub struct GrassMask { pub data: Vec<u8>, pub w: u32, pub h: u32, pub origin: [f32; 2], pub size: [f32; 2] }
 /// Heights (w x rows f32), origin and size \[m\], cell count, grass fraction (0-1, own size)
 pub struct GrassHeight { pub h: Vec<f32>, pub w: u32, pub rows: u32, pub origin: [f32; 2], pub size: [f32; 2], pub n: [f32; 2], pub share: Option<(Vec<f32>, u32, u32)> }

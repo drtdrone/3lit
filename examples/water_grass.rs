@@ -73,7 +73,7 @@ impl Demo for WaterGrass {
             if inside(x, y, (30.0, 50.0), (90.0, 50.0)) || inside(x, y, (-20.0, 150.0), (6.0, 200.0)) { 255 } else { 0 }
         }).collect();
         let mask = GrassMask { data, w, h, origin, size: [w as f32, h as f32] };
-        r.set_grass(Some(&GrassField { clump_verts, clump_idx, ground: 0.0, mask: Some(mask), strip: None, height: None }));
+        r.set_grass(Some(&GrassField { clump_verts, clump_idx, ground: 0.0, mask: Some(mask), strip: None, height: None, mesh: None }));
     }
     fn update(&mut self, r: &mut Renderer, t: f32) -> View {
         r.water = [t, 3.0, 1.5]; // time [s], wind east and north [m/s]

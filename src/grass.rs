@@ -12,7 +12,7 @@ const BARE_STEP: f32 = 8.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct GrassU { cfg: [f32; 4], wind: [f32; 4], mask: [f32; 4], mflag: [f32; 4], strip: [f32; 4], hm: [f32; 4], hmn: [f32; 4], bare: [f32; 4], tiles: [[f32; 4]; MAX_TILES] }
+struct GrassU { cfg: [f32; 4], wind: [f32; 4], mask: [f32; 4], mflag: [f32; 4], strip: [f32; 4], hm: [f32; 4], hmn: [f32; 4], bare: [f32; 4], mesh: [f32; 4], tiles: [[f32; 4]; MAX_TILES] }
 
 /// Cell spacing \[m\] per quality tier: off on low
 pub fn spacing(quality: &str) -> f32 { match quality { "medium" => 0.24, "high" | "native" => 0.16, _ => 0.0 } }
@@ -51,17 +51,35 @@ pub struct Grass {
     bare_want: (i32, i32),
     /// True when the shader extension defines no `ext_bare` mask (bake always returns 0 -> skip entirely)
     bare_disabled: bool,
+    /// Clump spacing per lawn spacing (1 for lawn clumps; mesh spacing / high-tier lawn spacing for mesh clumps)
+    sp_scale: f32,
+    /// Mesh clumps: clump order in a tile (random rank, so far tiles thin out without a lattice of rows). Rewritten when the spacing changes
+    order: Option<(wgpu::Buffer, Vec<u32>, bool)>,
+}
+
+/// Most clumps per tile for mesh clumps (size of the order table)
+const MAX_ORDER: u32 = 4096;
+
+/// Cells 0..n in a fixed pseudo-random order (rank by an integer hash of the cell index)
+fn random_order(n: u32) -> Vec<u32> {
+    let h = |k: u32| { let mut x = k.wrapping_mul(0x9E37_79B9) ^ 0x85EB_CA6B; x ^= x >> 16; x = x.wrapping_mul(0x7FEB_352D); x ^= x >> 15; x = x.wrapping_mul(0x846C_A68B); x ^ (x >> 16) };
+    let mut v: Vec<u32> = (0..n).collect();
+    v.sort_by_key(|&k| h(k));
+    v.resize(MAX_ORDER as usize, 0);
+    v
 }
 
 
 impl Grass {
     /// Change the clump spacing at runtime (quality step-down). false if the tile grid would not fit (keep the old spacing)
     pub fn set_spacing(&mut self, sp: f32) -> bool {
+        let sp = sp * self.sp_scale;
         let cells = ((TILE / sp).round() as u32).max(1);
         let tm = cells as f32 * sp;
         let n = ((2.0 * R) / tm).ceil() as u32 + 1;
         if sp <= 0.0 || (n * n) as usize > MAX_TILES { return false; }
         let full = cells * cells;
+        if let Some(o) = &mut self.order { if full > MAX_ORDER { return false; } o.1 = random_order(full); o.2 = true; }
         self.u.cfg = [sp, cells as f32, perm_stride(full) as f32, full as f32];
         (self.tm, self.n, self.full) = (tm, n, full);
         true
@@ -70,7 +88,8 @@ impl Grass {
     #[allow(clippy::too_many_arguments)]
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, field: &crate::scene::GrassField, quality: &str, frame_bgl: &wgpu::BindGroupLayout,
                format: wgpu::TextureFormat, msaa: u32, depth: wgpu::TextureFormat, shader_src: &str) -> Option<Self> {
-        let sp = spacing(quality);
+        let sp_scale = field.mesh.map_or(1.0, |m| m.spacing.max(0.05) / spacing("high"));
+        let sp = spacing(quality) * sp_scale;
         if sp <= 0.0 { return None; }
         let (verts, idx) = (&field.clump_verts, &field.clump_idx);
         use wgpu::util::DeviceExt;
@@ -103,21 +122,27 @@ impl Grass {
         let n = ((2.0 * R) / tm).ceil() as u32 + 1;
         if (n * n) as usize > MAX_TILES { return None; }
         let full = cells * cells;
+        if field.mesh.is_some() && full > MAX_ORDER { return None; }
         u.cfg = [sp, cells as f32, perm_stride(full) as f32, full as f32];
         u.wind[3] = ground;
+        if let Some(m) = &field.mesh { u.mesh = [1.0, m.scale[0], m.scale[1], 0.0]; }
         let buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("grass-u"), size: std::mem::size_of::<GrassU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let vs = wgpu::ShaderStages::VERTEX;
         let tex = |b| wgpu::BindGroupLayoutEntry { binding: b, visibility: vs, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None };
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("grass"), entries: &[
-            wgpu::BindGroupLayoutEntry { binding: 10, visibility: vs, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
-            tex(11), tex(12), tex(13), tex(14)] });
+            wgpu::BindGroupLayoutEntry { binding: 10, visibility: vs | wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+            tex(11), tex(12), tex(13), tex(14),
+            wgpu::BindGroupLayoutEntry { binding: 15, visibility: vs, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None }] });
+        let order_v = if field.mesh.is_some() { random_order(full) } else { vec![0; MAX_ORDER as usize] };
+        let order_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("grass-order"), contents: bytemuck::cast_slice(&order_v), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST });
         let bare_tex = device.create_texture(&wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some("grass-bare"), size: wgpu::Extent3d { width: BARE_PX, height: BARE_PX, depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::R8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[] });
         let bare_view = bare_tex.create_view(&Default::default());
         let tv = wgpu::BindingResource::TextureView;
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &bgl, entries: &[
             wgpu::BindGroupEntry { binding: 10, resource: buf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 11, resource: tv(&mask_v) },
-            wgpu::BindGroupEntry { binding: 12, resource: tv(&hm_v) }, wgpu::BindGroupEntry { binding: 13, resource: tv(&gm_v) }, wgpu::BindGroupEntry { binding: 14, resource: tv(&bare_view) }] });
+            wgpu::BindGroupEntry { binding: 12, resource: tv(&hm_v) }, wgpu::BindGroupEntry { binding: 13, resource: tv(&gm_v) }, wgpu::BindGroupEntry { binding: 14, resource: tv(&bare_view) },
+            wgpu::BindGroupEntry { binding: 15, resource: order_buf.as_entire_binding() }] });
         let src = format!("{shader_src}\n{}", include_str!("grass.wgsl"));
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("grass"), source: wgpu::ShaderSource::Wgsl(src.into()) });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(frame_bgl), Some(&bgl)], immediate_size: 0 });
@@ -138,7 +163,7 @@ impl Grass {
             vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_bare"), compilation_options: Default::default(), buffers: &[] },
             fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_bare"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
             primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview_mask: None, cache: None });
-        Some(Self { pipe, bg, buf, vb, ib, nidx: idx.len() as u32, u, tm, n, full, ground, hm, draws: Vec::with_capacity(MAX_TILES), bare_pipe, bare_bg, bare_buf, bare_view, bare_at: None, bare_want: (0, 0), bare_disabled: false })
+        Some(Self { pipe, bg, buf, vb, ib, nidx: idx.len() as u32, u, tm, n, full, ground, hm, draws: Vec::with_capacity(MAX_TILES), bare_pipe, bare_bg, bare_buf, bare_view, bare_at: None, bare_want: (0, 0), bare_disabled: false, sp_scale, order: field.mesh.is_some().then(|| (order_buf, Vec::new(), false)) })
     }
 
     /// Disable the `grass-bare` mask bake pass when no `ShaderExt` is active (`DEFAULT_HOOKS::ext_bare` always returns 0).
@@ -194,6 +219,7 @@ impl Grass {
         let c = self.bare_at.unwrap_or(self.bare_want);
         self.u.bare = [c.0 as f32 * BARE_STEP - BARE_M / 2.0, c.1 as f32 * BARE_STEP - BARE_M / 2.0, BARE_M, if self.bare_at.is_some() { 1.0 } else { 0.0 }];
         queue.write_buffer(&self.buf, 0, bytemuck::bytes_of(&self.u));
+        if let Some((b, v, dirty)) = &mut self.order { if *dirty { queue.write_buffer(b, 0, bytemuck::cast_slice(v)); *dirty = false; } }
     }
 
     /// Before the scene pass: rebake the bare ground map if it does not match the current cell. frame_bg = frame value group (including extension resources, image). After a bake, its values go into the shader values

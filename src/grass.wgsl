@@ -10,6 +10,7 @@ struct GrassU {
   hm: vec4<f32>,      // heightmap origin (ENU x, y), size [m]
   hmn: vec4<f32>,     // heightmap column and row counts, 0, 0
   bare: vec4<f32>,    // bare ground map origin (ENU x, y), size [m], on
+  mesh: vec4<f32>,    // x = 1 for real grass mesh clumps (GrassField::mesh), y, z = scale range, 0
   tiles: array<vec4<f32>, 128>, // tile origins (Y-up axes x, z)
 };
 @group(1) @binding(10) var<uniform> gu: GrassU;
@@ -17,6 +18,7 @@ struct GrassU {
 @group(1) @binding(12) var g_hm: texture_2d<f32>;
 @group(1) @binding(13) var g_gm: texture_2d<f32>;
 @group(1) @binding(14) var g_bare: texture_2d<f32>;
+@group(1) @binding(15) var<uniform> g_order: array<vec4<u32>, 1024>; // mesh clumps: cell of the i-th clump in a tile
 
 // Bare ground map bake (square around the camera): the extension's ext_bare (man-made floor) = 1. Default ground (grass field) = 0
 struct BakeU { o: vec4<f32> } // origin (ENU x, y), size [m], pixel count
@@ -72,7 +74,8 @@ fn vs_grass(v: GIn, @builtin(instance_index) ii: u32) -> GOut {
   let sp = gu.cfg.x; let side = u32(gu.cfg.y); let stride = u32(gu.cfg.z); let full = u32(gu.cfg.w);
   let tile = ii / full; let id = ii % full;
   let org = gu.tiles[tile].xy;
-  let k = (id * stride) % (side * side);
+  let mesh = gu.mesh.x > 0.5;
+  let k = select((id * stride) % (side * side), g_order[id / 4u][id % 4u], mesh);
   let cell = floor(org / sp + 0.5) + vec2<f32>(f32(k % side), f32(k / side));
   let root = (cell + vec2<f32>(ghash(cell), ghash(cell + 17.3))) * sp;
   var ground = gu.wind.w; var gmask = 1.0;
@@ -85,14 +88,14 @@ fn vs_grass(v: GIn, @builtin(instance_index) ii: u32) -> GOut {
   let dist = length(vec3<f32>(root.x, ground, root.y) - cam);
   let c0 = fr.view_proj * vec4<f32>(rootE + vec3<f32>(0.0, 0.0, 0.08), 1.0);
   let lim = c0.w * 1.08 + 0.3;
-  let early = dist > 30.0 || c0.w < -0.3 || abs(c0.x) > lim || abs(c0.y) > lim || v.tb.y > clamp(4.0 / max(dist, 0.01), 0.3, 1.0);
+  let early = dist > 30.0 || c0.w < -0.3 || abs(c0.x) > lim || abs(c0.y) > lim || v.tb.y > clamp(select(4.0, 8.0, mesh) / max(dist, 0.01), 0.3, 1.0);
   var o: GOut;
   var p = vec3<f32>(root.x, ground - 1.0, root.y);
   var nrm = vec3<f32>(0.0, 1.0, 0.0);
   o.axis = vec3<f32>(0.0, 0.0, 1.0); o.col = v.col; o.k = vec4<f32>(0.0, 0.0, 0.0, 1.0); o.gnd = 0.0;
   if (!early) {
     var keep = 1.0 - smoothstep(20.0, 30.0, dist);
-    var h = mix(0.07, 0.13, ghash(cell + 5.1));
+    var h = select(mix(0.07, 0.13, ghash(cell + 5.1)), mix(gu.mesh.y, gu.mesh.z, ghash(cell + 5.1)), mesh);
     keep *= smoothstep(1.005, 1.995, h * fr.shadow_px.w / max(dist, 0.01));
     keep *= smoothstep(0.35, 0.65, gmask);
     let fr2 = clamp(pow(3.0 / max(dist, 3.0), 2.0), 0.05, 1.0); let rk = (f32(id) + 0.5) / f32(full);
@@ -120,7 +123,7 @@ fn vs_grass(v: GIn, @builtin(instance_index) ii: u32) -> GOut {
     if (!gone) {
       let yaw = ghash(cell + 9.9) * 6.2832;
       let rot = mat2x2<f32>(vec2<f32>(cos(yaw), sin(yaw)), vec2<f32>(-sin(yaw), cos(yaw)));
-      let local = rot * v.pos.xz * grow;
+      let local = rot * v.pos.xz * grow * select(1.0, h, mesh);
       let t = v.tb.x; let ph = v.tb.z * 6.2832;
       let gw = gu.wind.xy; let s = length(gw); let tm = gu.wind.z;
       var wd = vec2<f32>(1.0, 0.0); if (s > 1e-3) { wd = gw / s; }
@@ -161,6 +164,8 @@ fn fs_grass(i: GOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> 
   let t = i.k.x;
   var c = mix(mix(lin(vec3<f32>(0.435, 0.561, 0.333)), lin(vec3<f32>(0.62, 0.74, 0.42)), t * t) * (0.88 + 0.24 * i.k.y), lin(vec3<f32>(0.415, 0.535, 0.315)), i.gnd);
   c = mix(c * i.col.rgb, lin(vec3<f32>(0.66, 0.62, 0.42)) * (0.7 + 0.3 * t), i.col.a * (1.0 - i.gnd));
+  // Real grass mesh: its own (baked texture) colour, varied per clump, blending into the ground grass colour far away
+  if (gu.mesh.x > 0.5) { c = mix(i.col.rgb * (0.88 + 0.24 * i.k.y), lin(vec3<f32>(0.415, 0.535, 0.315)), i.gnd); }
   let L = fr.sun_dir.xyz; let C = fr.sun_col.rgb;
   let ndl = dot(n, L); let nl = max(ndl, 0.0);
   let sh = select(1.0, shadow_at(i.wpos, n), nl > 0.0);

@@ -1302,6 +1302,7 @@ impl Demo for DuskHangar {
             mask: Some(GrassMask { data: g_data, w: gw, h: gh, origin: g_orig, size: [gw as f32, gh as f32] }),
             strip: None,
             height: None,
+            mesh: None,
         }));
 
         // Dockside washdown water pump jet arcing cleanly over the open lake water (sparkling white/cyan spray + mist)
