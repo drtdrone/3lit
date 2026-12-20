@@ -34,8 +34,6 @@ const DT: f32 = 1.0 / 60.0;
 const SEG_A_END: u32 = 360;
 const SEG_B_END: u32 = 780;
 const TOTAL_FRAMES: u32 = 1080;
-/// Full 4-phase day-night showcase cycle (Dusk -> Midnight -> Dawn -> Midday = 4 x 18 s = 72 s at 60 fps).
-const DAY_FRAMES: u32 = TOTAL_FRAMES * 4;
 const HUD_N: usize = 120;
 
 const N_PIER_LAMPS: usize = 20;
@@ -571,10 +569,6 @@ fn magic_hour_env() -> Env {
     }
 }
 
-fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
-}
-
 fn midnight_env() -> Env {
     Env {
         // High cool moonlight casting subtle crisp silhouettes while pier lamps & buoys dominate
@@ -650,32 +644,14 @@ fn midday_env() -> Env {
     }
 }
 
-/// Smoothly interpolate Dusk -> Midnight -> Dawn -> Midday -> Dusk over DAY_FRAMES (72 s).
-fn cycle_env(frame: u32) -> Env {
-    let keys = [magic_hour_env(), midnight_env(), dawn_env(), midday_env()];
-    let p = (frame % DAY_FRAMES) as f32 / DAY_FRAMES as f32 * 4.0;
-    let i = (p.floor() as usize) % 4;
-    let j = (i + 1) % 4;
-    let f = p.fract();
-    // Hold each time of day clearly in the first ~45% of its 18 s slot, then smoothly blend.
-    let u = ((f - 0.45) / 0.55).clamp(0.0, 1.0);
-    let t = u * u * (3.0 - 2.0 * u);
-    let a = &keys[i];
-    let b = &keys[j];
-    let dir = Vec3::from(a.sun_dir).lerp(Vec3::from(b.sun_dir), t).normalize_or(Vec3::Z);
-    Env {
-        sun_dir: dir.into(),
-        sun: lerp3(a.sun, b.sun, t),
-        hemi_sky: lerp3(a.hemi_sky, b.hemi_sky, t),
-        hemi_ground: lerp3(a.hemi_ground, b.hemi_ground, t),
-        zenith: lerp3(a.zenith, b.zenith, t),
-        horizon: lerp3(a.horizon, b.horizon, t),
-        sun_disc: lerp3(a.sun_disc, b.sun_disc, t),
-        cloud: lerp3(a.cloud, b.cloud, t),
-        cover: a.cover + (b.cover - a.cover) * t,
-        fog: lerp3(a.fog, b.fog, t),
-        fog_a: a.fog_a + (b.fog_a - a.fog_a) * t,
-        ..a.clone()
+/// Discrete time-of-day environment for each 18 s camera turn (no mid-turn stepped jumps).
+/// 0 = Dusk, 1 = Midnight, 2 = Dawn, 3 = Midday.
+fn phase_env(phase: u32) -> Env {
+    match phase % 4 {
+        0 => magic_hour_env(),
+        1 => midnight_env(),
+        2 => dawn_env(),
+        _ => midday_env(),
     }
 }
 
