@@ -156,6 +156,42 @@ pub struct Env {
     pub cover: f32,
     /// Ground macro variation (prefabs.json groundMacro): dark-side and bright-side colors (normalized to mean 1)
     pub macro_lo: [f32; 3], pub macro_hi: [f32; 3],
+    /// Night and twilight sky terms (None = day sky only, unchanged). See [`NightSky`]
+    pub night: Option<NightSky>,
+}
+
+/// Night and twilight additions to the sky (`Env::night`). The base colours (`Env::zenith`, `horizon`) and the lights stay the
+/// caller's; this adds what a day sky has not: a glow low on the horizon toward the set sun, the glow of a city's lights near the
+/// horizon, a generated star field with a limiting magnitude, and the Milky Way. Stars turn with the sky (`sky_rot`), fade near
+/// the horizon, keep the same total light at any resolution, and are dimmed by the thin cloud veil (`Env::veil`).
+/// The glow terms also reach reflections of the sky; stars and the Milky Way are drawn on the sky background only
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NightSky {
+    /// Share of the twilight glow (0 = none, 1 = full)
+    pub night_w: f32,
+    /// Twilight glow colour toward the sun's bearing, low over the horizon (linear)
+    pub glow: [f32; 3],
+    /// City light glow near the horizon in every direction (linear, added)
+    pub city_glow: [f32; 3],
+    /// Star strength (0 = none, 1 = full)
+    pub stars: f32,
+    /// Faintest visible star magnitude (6 = dark country sky, 3 = city)
+    pub mag_limit: f32,
+    /// Milky Way strength (0 = none)
+    pub milky_way: f32,
+    /// World (ENU) to equatorial axes (x toward right ascension 0 h, y toward 6 h, z the north celestial pole), rows:
+    /// `e = sky_rot · d`. Turn it with sidereal time and the observer's latitude so the stars move across the sky
+    pub sky_rot: [[f32; 3]; 3],
+    /// Star field: cells across a unit direction, share of cells holding a star, brightest and faintest generated magnitude
+    pub star_grid: f32, pub star_density: f32, pub mag_min: f32, pub mag_max: f32,
+}
+
+impl Default for NightSky {
+    /// A dark sky: full stars to magnitude 6, a faint Milky Way (0.1), no glow; equatorial axes equal to ENU (north pole at the zenith)
+    fn default() -> Self {
+        Self { night_w: 0.0, glow: [0.0; 3], city_glow: [0.0; 3], stars: 1.0, mag_limit: 6.0, milky_way: 0.1,
+               sky_rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], star_grid: 72.0, star_density: 0.11, mag_min: -1.0, mag_max: 6.5 }
+    }
 }
 
 
@@ -204,7 +240,7 @@ impl Default for Env {
         Env { sun_dir: d.into(), sun: [3.0, 2.9, 2.7], hemi_sky: [0.55, 0.65, 0.85], hemi_ground: [0.3, 0.27, 0.22], shadow: true, shadow_half: 60.0, shadow_far: 400.0, shadow_size: 2048, shadow_half2: 0.0, shadow_half3: 0.0,
             fog_mode: 0, fog: [0.7, 0.8, 0.9], fog_a: 0.0, fog_b: 0.0,
             zenith: [0.12, 0.3, 0.7], horizon: [0.55, 0.7, 0.88], sun_disc: [12.0, 11.0, 10.0], sun_visible: 1.0, cloud: [1.0; 3], veil: 0.0,
-            cover: 0.0, macro_lo: [1.0; 3], macro_hi: [1.0; 3] }
+            cover: 0.0, macro_lo: [1.0; 3], macro_hi: [1.0; 3], night: None }
     }
 }
 

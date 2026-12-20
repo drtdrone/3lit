@@ -44,6 +44,7 @@ struct Frame {
   refl2: vec4<f32>,  // (single origin, mode: 0 sky only, 1 ground, 2 ground seen from the single origin)
   probe: vec4<f32>,  // (probes usable, highest roughness mip, 0, 0)
   glow: array<vec4<f32>, 4>, // glow channel gains (channel c at [c / 4][c % 4]; channel 0 = 1)
+  night: array<vec4<f32>, 7>, // Env::night: (night_w, stars, mag_limit, milky_way), (glow, star_grid), (city_glow, star_density), (mag_min, mag_max, 0, 0), sky_rot rows
 };
 // pos.w = range [m]; dir = unit spot direction, w = cos(outer) (-2 for a point light); col = colour x intensity, w = cos(inner)
 struct LightU { pos: vec4<f32>, dir: vec4<f32>, col: vec4<f32>, sh: vec4<f32> }; // sh = (shadow tile or -1, texel world size at 1 m, 0, 0)
@@ -447,6 +448,62 @@ fn sky_color(d: vec3<f32>) -> vec3<f32> {
   col = mix(col, fr.cloud.rgb * mix(0.85, 1.0, max(d.z, 0.0)), fr.cloud.w * 0.6 * smoothstep(0.0, 0.2, d.z));
   let disc = smoothstep(0.99935, 0.9997, s);
   col = mix(col, fr.sun_disc.rgb, disc * sqrt(fr.sun_disc.w) * (1.0 - 0.6 * fr.cloud.w));
+  let nw = fr.night[0].x;
+  if (nw > 0.0) {
+    // Twilight glow low over the horizon toward the sun's bearing, and city light glow near the horizon all around
+    let sh = sd.xy; let dh = d.xy;
+    var az = 0.0;
+    if (dot(sh, sh) > 1e-8 && dot(dh, dh) > 1e-8) { az = max(dot(normalize(sh), normalize(dh)), 0.0); }
+    let up = max(d.z, 0.0);
+    col = mix(col, fr.night[1].rgb, nw * 0.85 * az * az * az * exp(-up * 6.0));
+  }
+  if (dot(fr.night[2].rgb, vec3<f32>(1.0)) > 0.0) {
+    let up = max(d.z, 0.0);
+    col += fr.night[2].rgb * (0.9 * exp(-up * 10.0) + 0.15 * exp(-up * 2.5));
+  }
+  return col;
+}
+
+fn n_h31(q: vec3<f32>) -> f32 { var p = fract(q * vec3<f32>(0.1031, 0.1030, 0.0973)); p += dot(p, p.yzx + 33.33); return fract((p.x + p.y) * p.z); }
+fn n_h33(q: vec3<f32>) -> vec3<f32> { var p = fract(q * vec3<f32>(0.1031, 0.1030, 0.0973)); p += dot(p, p.yxz + 33.33); return fract((p.xxy + p.yxx) * p.zyx); }
+fn n_vnoise(q: vec3<f32>) -> f32 {
+  let i = floor(q); let f = q - i; let u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(n_h31(i), n_h31(i + vec3<f32>(1.0, 0.0, 0.0)), u.x), mix(n_h31(i + vec3<f32>(0.0, 1.0, 0.0)), n_h31(i + vec3<f32>(1.0, 1.0, 0.0)), u.x), u.y),
+             mix(mix(n_h31(i + vec3<f32>(0.0, 0.0, 1.0)), n_h31(i + vec3<f32>(1.0, 0.0, 1.0)), u.x), mix(n_h31(i + vec3<f32>(0.0, 1.0, 1.0)), n_h31(i + vec3<f32>(1.0, 1.0, 1.0)), u.x), u.y), u.z);
+}
+// Generated star field around equatorial direction e: one star in a share of grid cells, magnitude m = mag_max + 2 log10(u) so
+// bright stars are rare (N(<m) ∝ 10^(0.5 m)); fades out near the limiting magnitude; brightness ∝ (10^(−0.4 (m − limit)))^0.35;
+// a Gaussian 0.7–1.6 pixel angles wide; px = pixel angle [rad]. Pixels wider than 0.0008 rad divide the light by their area so a
+// star's total light does not depend on resolution
+fn n_star(e: vec3<f32>, px: f32, lim: f32) -> vec3<f32> {
+  let c = floor(e * fr.night[1].w);
+  if (n_h31(c) > fr.night[2].w) { return vec3<f32>(0.0); }
+  let r = n_h33(c + 7.1);
+  let sd = normalize(c + 0.25 + 0.5 * r);
+  let m = max(fr.night[3].x, fr.night[3].y + 2.0 * log(max(fract(r.x * 13.7 + r.y), 1e-4)) / log(10.0));
+  let vis = smoothstep(lim + 0.4, lim - 0.6, m);
+  if (vis <= 0.0) { return vec3<f32>(0.0); }
+  let flux = exp(-0.4 * (m - lim) * log(10.0));
+  let ang = length(e - sd);
+  let rad = px * clamp(0.7 + 0.18 * log(flux), 0.7, 1.6);
+  let tint = mix(vec3<f32>(0.74, 0.82, 1.0), vec3<f32>(1.0, 0.86, 0.66), r.z * r.z);
+  let px0 = 0.0008;
+  return tint * vis * min(1.2, 0.1 * pow(flux, 0.35)) * min(1.0, (px0 * px0) / (px * px)) * exp(-(ang * ang) / (rad * rad));
+}
+// Stars and the Milky Way seen along d (world, unit) on the sky background; px = pixel angle [rad] from the caller (fwidth)
+fn night_stars(d: vec3<f32>, px: f32) -> vec3<f32> {
+  let k = fr.night[0].y;
+  if (k <= 0.001 || d.z <= -0.02) { return vec3<f32>(0.0); }
+  let e = vec3<f32>(dot(fr.night[4].xyz, d), dot(fr.night[5].xyz, d), dot(fr.night[6].xyz, d));
+  let ext = smoothstep(-0.02, 0.25, d.z) * (1.0 - 0.6 * fr.cloud.w * smoothstep(0.0, 0.2, d.z)); // dimmed near the horizon and by the veil
+  var col = n_star(e, px, fr.night[0].z) * k * ext;
+  let milky = fr.night[0].w;
+  if (milky > 0.0) {
+    // Band around the galactic equator (north galactic pole at RA 192.9°, Dec 27.1°), broken by noise
+    let gb = dot(e, vec3<f32>(-0.8677, -0.1981, 0.4560));
+    let n = n_vnoise(e * 9.0) * 0.5 + n_vnoise(e * 23.0 + 3.7) * 0.3 + n_vnoise(e * 61.0 + 7.1) * 0.2;
+    col += vec3<f32>(0.78, 0.84, 1.0) * milky * k * ext * exp(-gb * gb / 0.03) * smoothstep(0.25, 0.85, n);
+  }
   return col;
 }
 
@@ -957,6 +1014,9 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
   let a = fr.inv_vp * vec4<f32>(i.ndc, 1.0, 1.0);
   let d = normalize(a.xyz / a.w);
   var c = sky_color(d);
+  // Pixel angle (derivatives in uniform control flow, before the night branch)
+  let px = max(length(fwidth(d)), 1e-5);
+  if (fr.night[0].y > 0.001) { c += night_stars(d, px); }
   // exponential fog (light haze) turns the background into the horizon color (the sky layer has no fog)
   return vec4<f32>(c, 1.0);
 }

@@ -35,6 +35,8 @@ pub(crate) struct FrameU {
     pub(crate) probe: [f32; 4],
     /// Glow channel gains (`Renderer::set_glow_gain`): channel c at glow[c / 4][c % 4]; channel 0 is always 1
     glow: [[f32; 4]; 4],
+    /// Night sky (`Env::night`): (night_w, stars, mag_limit, milky_way), (glow, star_grid), (city_glow, star_density), (mag_min, mag_max, 0, 0), sky_rot rows
+    night: [[f32; 4]; 7],
 }
 /// Shadowed spot lights per frame (tiles in the second row of the shadow atlas)
 pub const SPOT_SHADOWS: usize = 4;
@@ -2085,6 +2087,11 @@ fn light_u(fu: &mut FrameU, e: &Env, shadow: bool) {
     fu.hemi_sky = v4(e.hemi_sky, 0.0); fu.hemi_gnd = v4(e.hemi_ground, 0.0);
     fu.fog = [e.fog_mode as f32, e.fog_a, e.fog_b, 0.0]; fu.fog_col = v4(e.fog, 0.0);
     fu.zenith = v4(e.zenith, 0.0); fu.horizon = v4(e.horizon, 0.0); fu.sun_disc = v4(e.sun_disc, e.sun_visible); fu.cloud = v4(e.cloud, e.veil);
+    fu.night = match &e.night {
+        Some(n) => [[n.night_w.clamp(0.0, 1.0), n.stars.max(0.0), n.mag_limit, n.milky_way.max(0.0)], v4(n.glow, n.star_grid.max(1.0)), v4(n.city_glow, n.star_density.clamp(0.0, 1.0)),
+                    [n.mag_min, n.mag_max, 0.0, 0.0], v4(n.sky_rot[0], 0.0), v4(n.sky_rot[1], 0.0), v4(n.sky_rot[2], 0.0)],
+        None => [[0.0; 4]; 7],
+    };
 }
 
 #[cfg(test)]
