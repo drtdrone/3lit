@@ -11,6 +11,7 @@ pub(crate) mod post;
 pub mod probes;
 pub(crate) mod scene;
 pub(crate) mod shadow;
+pub(crate) mod water_refl;
 
 /// Per draw and LOD level: map this frame's selected instances (k = 0 main view, 1 shadow, 2 far shadow) to a range of the vis buffer or the original buffer
 pub(crate) fn draw_part(rp: &mut wgpu::RenderPass, parts: &[crate::render::PartGpu], vis_buf: &wgpu::Buffer, d: &crate::render::Draw, k: usize) {

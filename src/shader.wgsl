@@ -94,6 +94,8 @@ struct Probe { pos: vec4<f32>, lo: vec4<f32>, hi: vec4<f32> };
 /// Scene copy after opaque + clouds (set_scene_copy(true)): color & reverse-Z depth for water absorption/contact foam and shader extensions.
 @group(2) @binding(0) var t_scene: texture_2d<f32>;
 @group(2) @binding(1) var t_sdepth: texture_depth_2d;
+/// Optional half-res planar water reflection (set_water_reflection(Some(z))); 1x1 dummy when off.
+@group(2) @binding(2) var t_refl: texture_2d<f32>;
 
 const CLUSTER_X: u32 = 16u;
 const CLUSTER_Y: u32 = 9u;
@@ -542,12 +544,13 @@ fn fs_cut(i: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
   dither(i.clip.xy);
   if (mmode() > 3.5) {
     let t = imp_frag(i);
+    if (fr.probe.z > 0.5) { discard; }
     if (t.a < mat.flags.w || swap_noise(i.clip.xy) < i.ln.z) { discard; }
     return vec4<f32>(fog_mix(sunlit(t.rgb, normalize(i.nrm), i.wpos), i.wpos), 1.0);
   }
   let c = shade(i, ff);
   if (leaf_alpha(i, c.a / fade(i)) < mat.flags.w || faded(i)) { discard; }
-  if (mmode() > 0.5 && mmode() < 2.5 && swap_noise(i.clip.xy) >= i.vo.x) { discard; }
+  if (fr.probe.z < 0.5 && mmode() > 0.5 && mmode() < 2.5 && swap_noise(i.clip.xy) >= i.vo.x) { discard; }
   return c;
 }
 
@@ -604,7 +607,7 @@ fn shade_in(i: VOutI, ff: bool) -> vec4<f32> {
   }
   metal = clamp(metal, 0.0, 1.0);
   let ao = select(1.0, mix(1.0, textureSample(t_ao, s_rep, puv).r, mat.pbr.z), (pf & 4u) != 0u);
-  let emi = select(mat.emissive.rgb, mat.emissive.rgb * textureSample(t_emi, s_rep, puv).rgb, (pf & 8u) != 0u);
+  var emi = select(mat.emissive.rgb, mat.emissive.rgb * textureSample(t_emi, s_rep, puv).rgb, (pf & 8u) != 0u);
   let recv = !mflag(0u);
   let irr = indoor_irr(i.wpos, n);
   let amb = irr * fr.lamp.rgb * ao;
@@ -858,7 +861,7 @@ fn shade(i: VOut, ff: bool) -> vec4<f32> {
   }
   metal = clamp(metal, 0.0, 1.0);
   let ao = select(1.0, mix(1.0, textureSample(t_ao, s_rep, puv).r, mat.pbr.z), (pf & 4u) != 0u);
-  let emi = select(mat.emissive.rgb, mat.emissive.rgb * textureSample(t_emi, s_rep, puv).rgb, (pf & 8u) != 0u);
+  var emi = select(mat.emissive.rgb, mat.emissive.rgb * textureSample(t_emi, s_rep, puv).rgb, (pf & 8u) != 0u);
   let diffuse = base.rgb * (1.0 - metal);
   var d = diffuse;
   // ground macro variation: a prebuilt 256² texture read at two scales (173 m, 1130 m), strength 0.6. Layer count depends on quality tier (macro_hi.w)
@@ -870,7 +873,7 @@ fn shade(i: VOut, ff: bool) -> vec4<f32> {
   }
   // extension: paint the ground (outdoor ground material only), change the surface (false = this pixel transparent; alpha 0 instead of discard preserves hidden surface removal for opaque faces)
   if (mground() > 0.5) { d = ext_ground(i.wpos.xy, d); }
-  // Shoreline / piling / rock wetness line (0..0.25 m above water level when Renderer::set_wetness_level is set)
+  // Shoreline / piling / rock wetness line (0..0.25 m above water level) & underwater caustics (below water level) when Renderer::set_wetness_level is set
   var wet = 0.0;
   if (fr.shadow_px3.z > 0.5 && (mmode() < 0.5 || (mmode() > 2.5 && mmode() < 3.5))) {
     let wz = i.wpos.z - fr.shadow_px3.w;
@@ -879,6 +882,19 @@ fn shade(i: VOut, ff: bool) -> vec4<f32> {
       wet = 1.0 - smoothstep(0.02, 0.25 + w_jit, wz);
       d = mix(d, d * 0.52, wet);
       rough = mix(rough, 0.15, wet);
+      if (wz < 0.0 && wz > -4.5 && n.z > 0.1) {
+        let ct = fr.water.x;
+        let cd = distance(fr.cam.xyz, i.wpos);
+        let cfade = smoothstep(0.0, 0.16, -wz) * (1.0 - smoothstep(1.2, 4.5, -wz)) * smoothstep(0.1, 0.45, n.z) * (1.0 - smoothstep(35.0, 95.0, cd));
+        if (cfade > 0.005) {
+          let cp = i.wpos.xy * 0.85;
+          let c1 = vnoise(cp + vec2<f32>(ct * 0.22, -ct * 0.16));
+          let c2 = vnoise(cp * 1.35 + vec2<f32>(-ct * 0.19, ct * 0.25) + vec2<f32>(c1 * 1.1, c1 * 0.8));
+          let ridge = exp(-abs(c1 - 0.5) * 26.0) * exp(-abs(c2 - 0.5) * 16.0);
+          let c_net = max(exp(-abs(c2 - 0.5) * 30.0) * 0.65, ridge * 1.6);
+          emi += fr.sun_col.rgb * (c_net * cfade * 0.26);
+        }
+      }
     }
   }
   var alpha = base.a;
@@ -1112,6 +1128,7 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
   let ndv = max(dot(nW, V), 1e-4);
   let fres = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
   // Depth-delta contact foam, soft edge & Beer-Lambert underwater absorption when scene_copy is active
+  let uv_sc = clamp(i.clip.xy * fr.water2.zw, vec2<f32>(0.0), vec2<f32>(1.0));
   let sdim = textureDimensions(t_sdepth);
   let has_copy = sdim.x > 1u && sdim.y > 1u && ff;
   var contact_h = depth;
@@ -1119,7 +1136,6 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
   var bg_col = vec3<f32>(0.0);
   var has_bg = false;
   if (has_copy) {
-    let uv_sc = clamp(i.clip.xy * fr.water2.zw, vec2<f32>(0.0), vec2<f32>(1.0));
     let px = clamp(vec2<i32>(uv_sc * vec2<f32>(sdim)), vec2<i32>(0), vec2<i32>(sdim) - vec2<i32>(1));
     let d_bg = textureLoad(t_sdepth, px, 0);
     if (d_bg > 1e-6) {
@@ -1159,9 +1175,16 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
   // sun glint GGX (same formula as standard PBR: α² = 0.07⁴ + removed wave variance + far capillary ripple variance)
   if (ndl > 0.0 && ff) { c += fr.sun_col.rgb * (ndl * sh) * ggx_brdf(nW, V, Ls, vec3<f32>(0.02), a2, ndv, ndl); }
   if (ff) { c += dl.spec; }
-  // sky reflection
+  // sky / planar water reflection
   let rW = reflect(-V, nW);
-  c = mix(c, mix(fr.horizon.rgb, fr.zenith.rgb, pow(clamp(rW.z, 0.0, 1.0), 0.5)), fres);
+  var refl_col = mix(fr.horizon.rgb, fr.zenith.rgb, pow(clamp(rW.z, 0.0, 1.0), 0.5));
+  let rdim = textureDimensions(t_refl);
+  if (rdim.x > 1u && ff) {
+    let r_fade = smoothstep(0.0, 0.25, contact_h);
+    let ruv = clamp(vec2<f32>(uv_sc.x, 1.0 - uv_sc.y) + nW.xy * (0.032 * r_fade), vec2<f32>(0.002), vec2<f32>(0.998));
+    refl_col = textureSampleLevel(t_refl, s_lin, ruv, 0.0).rgb;
+  }
+  c = mix(c, refl_col, fres);
   var a: f32;
   if (kind > 1.5 && kind < 2.5) {
     let t = fr.water2.y;

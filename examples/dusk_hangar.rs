@@ -1164,6 +1164,7 @@ impl Demo for DuskHangar {
         r.set_clouds(Some(&evening_clouds()));
         // Shoreline, pier piling & coastal boulder wetness darkening + gloss (0..0.25 m above z = 0)
         r.set_wetness_level(Some(0.0));
+        r.set_water_reflection(Some(0.0));
         // Box-projected reflection probes: (1) inside the hangar bay for realistic wall/window/pendant reflections on the floatplane & floor,
         // (2) over the lakeside pier & moored floatplane cove for pier-lamp & forested-shore reflections.
         r.set_probes(

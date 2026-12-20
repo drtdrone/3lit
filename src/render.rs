@@ -234,6 +234,11 @@ pub struct Renderer {
     refl: crate::scene::Reflections,
     /// Optional water surface height [m] for shoreline/piling/rock wetness darkening & gloss (`set_wetness_level`)
     wetness: Option<f32>,
+    /// Optional half-res planar water reflection plane height [m] (`set_water_reflection`)
+    water_refl: Option<f32>,
+    water_refl_tex: Option<crate::passes::water_refl::WaterRefl>,
+    refl_dummy_v: wgpu::TextureView,
+    dummy_scene_bg: wgpu::BindGroup,
     /// Spot shadow pass: pipeline, per-tile camera buffer (256-byte slots, dynamic offset) and its bind group; spot_req = some light asks for shadows
     spot_pipe: wgpu::RenderPipeline, spot_opaque_pipe: wgpu::RenderPipeline, spot_buf: wgpu::Buffer, spot_bg: wgpu::BindGroup, spot_req: bool,
     /// Clustered Forward+ compute light culling pass and cluster tables (bound at group 0 bindings 21-22)
@@ -350,7 +355,7 @@ fn make_pipe(device: &wgpu::Device, kit: &PipeKit, k: usize, consts: &[(&str, f6
 
 #[allow(clippy::too_many_arguments)]
 /// grab = scene copy (works with or without MSAA): draw the scene to an offscreen single-sample (or MSAA-resolved) image so color and depth can be copied for refraction/soft particles
-fn make_targets(device: &wgpu::Device, out_format: wgpu::TextureFormat, format: wgpu::TextureFormat, out_size: (u32, u32), rs: (u32, u32), msaa: u32, bgl: &wgpu::BindGroupLayout, smp: &wgpu::Sampler, late: bool, grab_bgl: &wgpu::BindGroupLayout, grab: bool, half_copy: bool, post_on: bool, post: &mut crate::passes::post::PostPass) -> Targets {
+fn make_targets(device: &wgpu::Device, out_format: wgpu::TextureFormat, format: wgpu::TextureFormat, out_size: (u32, u32), rs: (u32, u32), msaa: u32, bgl: &wgpu::BindGroupLayout, smp: &wgpu::Sampler, late: bool, grab_bgl: &wgpu::BindGroupLayout, grab: bool, half_copy: bool, post_on: bool, post: &mut crate::passes::post::PostPass, refl_v: &wgpu::TextureView) -> Targets {
     let size = wgpu::Extent3d { width: rs.0, height: rs.1, depth_or_array_layers: 1 };
     // Colour targets also get a non-sRGB view format (display-space blending pass, Material::display)
     let vf = [format.remove_srgb_suffix()];
@@ -389,7 +394,8 @@ fn make_targets(device: &wgpu::Device, out_format: wgpu::TextureFormat, format: 
     let depth_copy_v = depth_copy.create_view(&Default::default());
     let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("scene-copy"), layout: grab_bgl, entries: &[
         wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&color_copy_v) },
-        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&depth_copy_v) }] });
+        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&depth_copy_v) },
+        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(refl_v) }] });
     let msaa_depth_bg = (grab && msaa > 1).then(|| post.make_depth_resolve_bg(device, &depth));
     let half_copy_bg = do_half.then(|| {
         post.ensure_half_copy(device, format);
@@ -648,9 +654,10 @@ impl Renderer {
             tex_entry(6, wgpu::TextureViewDimension::D2),
         ] });
         let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("shadow"), entries: &[ubo_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT), v_storage_entry(23)] });
-        // group(2) scene copy: 0 = color (scene drawn through opaque and clouds), 1 = depth (reverse-Z)
+        // group(2) scene copy: 0 = color (scene drawn through opaque and clouds), 1 = depth (reverse-Z), 2 = optional half-res planar water reflection
         let grab_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("scene-copy"), entries: &[tex_entry(0, wgpu::TextureViewDimension::D2),
-            wgpu::BindGroupLayoutEntry { binding: 1, visibility: fv, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None }] });
+            wgpu::BindGroupLayoutEntry { binding: 1, visibility: fv, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+            tex_entry(2, wgpu::TextureViewDimension::D2)] });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&frame_bgl), Some(&mat_bgl), Some(&grab_bgl)], immediate_size: 0 });
         let sh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&shadow_bgl), Some(&mat_bgl)], immediate_size: 0 });
 
@@ -757,11 +764,17 @@ impl Renderer {
         let white = mk_1x1("white", wgpu::TextureFormat::Rgba8UnormSrgb, &[255, 255, 255, 255]);
         let white_lin = mk_1x1("white-lin", wgpu::TextureFormat::Rgba8Unorm, &[255, 255, 255, 255]);
         let flat_nrm = mk_1x1("flat-nrm", wgpu::TextureFormat::Rgba8Unorm, &[128, 128, 255, 255]);
+        let refl_dummy_v = mk_1x1("refl-dummy", wgpu::TextureFormat::Rgba8Unorm, &[0, 0, 0, 0]);
+        let dummy_dep_v = device.create_texture(&wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some("dep-dummy"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: DEPTH, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }).create_view(&Default::default());
+        let dummy_scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("scene-dummy"), layout: &grab_bgl, entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&refl_dummy_v) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&dummy_dep_v) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&refl_dummy_v) }] });
         let mut post = crate::passes::post::PostPass::new(&device, &queue, format, DEPTH);
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
-        let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.half_res_scene_copy, opt.tune.post.active(), &mut post);
+        let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.half_res_scene_copy, opt.tune.post.active(), &mut post, &refl_dummy_v);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, shadow_opaque_pipe, shadow_clear_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, refl: Default::default(), wetness: None, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -1215,8 +1228,13 @@ impl Renderer {
         let Some(sc) = &self.scene else { return };
         let bg = self.make_frame_bg(&sc.frame_buf, &sc.frame_res);
         let cap: Vec<wgpu::BindGroup> = self.probes.frame_bufs.iter().map(|b| self.make_frame_bg(b, &sc.frame_res)).collect();
+        let wr_bg = self.water_refl_tex.as_ref().map(|w| self.make_frame_bg(&w.frame_buf, &sc.frame_res));
         self.scene.as_mut().expect("scene").frame_bg = bg;
         self.probes.frame_bgs = cap;
+        if let (Some(w), Some(bg)) = (&mut self.water_refl_tex, wr_bg) {
+            w.frame_bg = Some(bg);
+            w.invalidate();
+        }
     }
     fn next_gen(&mut self) -> u32 { self.gen_n = self.gen_n.wrapping_add(1).max(1); self.gen_n }
 
@@ -1466,7 +1484,12 @@ impl Renderer {
     fn retarget(&mut self) {
         let (w, h) = self.target.size();
         self.rsize = crate::quality::render_size(w, h, self.dpr, &self.quality, self.scale);
-        self.tg = make_targets(&self.device, self.target.format(), self.scene_fmt, (w, h), self.rsize, if self.quality.msaa { MSAA } else { 1 }, &self.blit_bgl, &self.s_lin, self.target.late(), &self.grab_bgl, self.grab, self.tune.half_res_scene_copy, self.tune.post.active(), &mut self.post);
+        let msaa = if self.quality.msaa { MSAA } else { 1 };
+        if let Some(wr) = &mut self.water_refl_tex {
+            wr.resize(&self.device, self.scene_fmt, msaa, self.rsize);
+        }
+        let refl_v = self.water_refl_tex.as_ref().map(|w| &w.view).unwrap_or(&self.refl_dummy_v);
+        self.tg = make_targets(&self.device, self.target.format(), self.scene_fmt, (w, h), self.rsize, msaa, &self.blit_bgl, &self.s_lin, self.target.late(), &self.grab_bgl, self.grab, self.tune.half_res_scene_copy, self.tune.post.active(), &mut self.post, refl_v);
         if let Some(hr) = &mut self.half_res { hr.invalidate_bg(); }
         self.post.invalidate_bgs();
         self.particles.invalidate_sim_bg();
@@ -1591,6 +1614,26 @@ impl Renderer {
         if let Some(sc) = &mut self.scene {
             sc.frame_u.shadow_px3[2] = if z.is_some() { 1.0 } else { 0.0 };
             sc.frame_u.shadow_px3[3] = z.unwrap_or(0.0);
+        }
+    }
+    /// Enable half-resolution planar water reflection across horizontal plane `z` (None = off).
+    /// Updated every 2nd frame or immediately when the camera moves/rotates.
+    pub fn set_water_reflection(&mut self, z: Option<f32>) {
+        let changed = self.water_refl.is_some() != z.is_some();
+        self.water_refl = z;
+        if z.is_some() {
+            if self.water_refl_tex.is_none() {
+                let msaa = if self.quality.msaa { MSAA } else { 1 };
+                self.water_refl_tex = Some(crate::passes::water_refl::WaterRefl::new(&self.device, self.scene_fmt, msaa, self.rsize));
+                self.rebuild_frame_bgs();
+            } else if let Some(w) = &mut self.water_refl_tex {
+                w.invalidate();
+            }
+        } else {
+            self.water_refl_tex = None;
+        }
+        if changed {
+            self.retarget();
         }
     }
     /// Update post-processing settings (tone mapping, exposure, bloom, FXAA) at runtime
@@ -1781,6 +1824,10 @@ impl Renderer {
                         if !self.probes.pending.is_empty() {
                             let res = crate::passes::probes::Res { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, sky: &self.sky_pipe, scene_bg: &self.tg.scene_bg, clear };
                             crate::passes::probes::record(&mut enc, &self.queue, sc, &mut self.probes, &self.probe_kit, &res, self.probe_budget);
+                        }
+                        if let (Some(plane_z), Some(wr)) = (self.water_refl, &mut self.water_refl_tex) {
+                            let res = crate::passes::probes::Res { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, sky: &self.sky_pipe, scene_bg: &self.dummy_scene_bg, clear };
+                            crate::passes::water_refl::record(&mut enc, &self.queue, sc, wr, &res, &self.dummy_scene_bg, v, self.rsize, plane_z, self.frame_n.into());
                         }
                         // Scene target: (with MSAA, multisample → resolve) scene image (off when drawn smaller, otherwise the surface)
                         // Diagnostics (NATIVE_BENCH=n): draw the scene pass n times to keep the GPU busy and time only the last (background windows lower clocks and make values unstable)
