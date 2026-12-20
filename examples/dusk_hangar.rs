@@ -34,6 +34,8 @@ const DT: f32 = 1.0 / 60.0;
 const SEG_A_END: u32 = 360;
 const SEG_B_END: u32 = 780;
 const TOTAL_FRAMES: u32 = 1080;
+/// Full 4-phase day-night showcase cycle (Dusk -> Midnight -> Dawn -> Midday = 4 x 18 s = 72 s at 60 fps).
+const DAY_FRAMES: u32 = TOTAL_FRAMES * 4;
 const HUD_N: usize = 120;
 
 const N_PIER_LAMPS: usize = 20;
@@ -566,6 +568,114 @@ fn magic_hour_env() -> Env {
         fog: [0.036, 0.032, 0.064],
         fog_a: 0.00135,
         ..Env::default()
+    }
+}
+
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+fn midnight_env() -> Env {
+    Env {
+        // High cool moonlight casting subtle crisp silhouettes while pier lamps & buoys dominate
+        sun_dir: Vec3::new(0.42, 0.58, 0.70).normalize().into(),
+        sun: [0.16, 0.22, 0.40],
+        hemi_sky: [0.008, 0.016, 0.045],
+        hemi_ground: [0.002, 0.004, 0.008],
+        shadow: true,
+        shadow_half: 22.0,
+        shadow_half2: 85.0,
+        shadow_half3: 250.0,
+        shadow_size: 2048,
+        zenith: [0.001, 0.003, 0.012],
+        horizon: [0.008, 0.016, 0.042],
+        sun_disc: [2.2, 2.6, 3.8],
+        sun_visible: 1.0,
+        cloud: [0.03, 0.05, 0.10],
+        cover: 0.24,
+        fog_mode: 2,
+        fog: [0.003, 0.006, 0.016],
+        fog_a: 0.00145,
+        ..Env::default()
+    }
+}
+
+fn dawn_env() -> Env {
+    Env {
+        // Crisp low eastern sunrise breaking through cool rose-gold morning air
+        sun_dir: Vec3::new(0.78, 0.58, 0.17).normalize().into(),
+        sun: [3.20, 1.95, 1.18],
+        hemi_sky: [0.11, 0.14, 0.26],
+        hemi_ground: [0.024, 0.020, 0.022],
+        shadow: true,
+        shadow_half: 22.0,
+        shadow_half2: 85.0,
+        shadow_half3: 250.0,
+        shadow_size: 2048,
+        zenith: [0.035, 0.072, 0.20],
+        horizon: [0.68, 0.38, 0.28],
+        sun_disc: [15.0, 9.0, 5.2],
+        sun_visible: 1.0,
+        cloud: [0.95, 0.68, 0.56],
+        cover: 0.34,
+        fog_mode: 2,
+        fog: [0.055, 0.048, 0.072],
+        fog_a: 0.00165,
+        ..Env::default()
+    }
+}
+
+fn midday_env() -> Env {
+    Env {
+        // Bright clear high-noon sun revealing Beer-Lambert water depth and underwater caustics
+        sun_dir: Vec3::new(0.24, -0.36, 0.90).normalize().into(),
+        sun: [4.20, 4.00, 3.65],
+        hemi_sky: [0.24, 0.34, 0.52],
+        hemi_ground: [0.08, 0.075, 0.060],
+        shadow: true,
+        shadow_half: 22.0,
+        shadow_half2: 85.0,
+        shadow_half3: 250.0,
+        shadow_size: 2048,
+        zenith: [0.055, 0.16, 0.44],
+        horizon: [0.42, 0.56, 0.74],
+        sun_disc: [18.0, 17.0, 15.0],
+        sun_visible: 1.0,
+        cloud: [1.10, 1.12, 1.16],
+        cover: 0.32,
+        fog_mode: 2,
+        fog: [0.16, 0.24, 0.36],
+        fog_a: 0.00085,
+        ..Env::default()
+    }
+}
+
+/// Smoothly interpolate Dusk -> Midnight -> Dawn -> Midday -> Dusk over DAY_FRAMES (72 s).
+fn cycle_env(frame: u32) -> Env {
+    let keys = [magic_hour_env(), midnight_env(), dawn_env(), midday_env()];
+    let p = (frame % DAY_FRAMES) as f32 / DAY_FRAMES as f32 * 4.0;
+    let i = (p.floor() as usize) % 4;
+    let j = (i + 1) % 4;
+    let f = p.fract();
+    // Hold each time of day clearly in the first ~45% of its 18 s slot, then smoothly blend.
+    let u = ((f - 0.45) / 0.55).clamp(0.0, 1.0);
+    let t = u * u * (3.0 - 2.0 * u);
+    let a = &keys[i];
+    let b = &keys[j];
+    let dir = Vec3::from(a.sun_dir).lerp(Vec3::from(b.sun_dir), t).normalize_or(Vec3::Z);
+    Env {
+        sun_dir: dir.into(),
+        sun: lerp3(a.sun, b.sun, t),
+        hemi_sky: lerp3(a.hemi_sky, b.hemi_sky, t),
+        hemi_ground: lerp3(a.hemi_ground, b.hemi_ground, t),
+        zenith: lerp3(a.zenith, b.zenith, t),
+        horizon: lerp3(a.horizon, b.horizon, t),
+        sun_disc: lerp3(a.sun_disc, b.sun_disc, t),
+        cloud: lerp3(a.cloud, b.cloud, t),
+        cover: a.cover + (b.cover - a.cover) * t,
+        fog: lerp3(a.fog, b.fog, t),
+        fog_a: a.fog_a + (b.fog_a - a.fog_a) * t,
+        ..a.clone()
     }
 }
 
