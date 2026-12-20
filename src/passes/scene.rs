@@ -22,6 +22,8 @@ pub(crate) struct Res<'a> {
     pub scene_bg: &'a wgpu::BindGroup,
     /// GPU particles, drawn after blended materials
     pub particles: Option<&'a crate::particles::Particles>,
+    /// Light points, drawn after particles
+    pub points: Option<&'a crate::lightpoints::LightPoints>,
     /// When true, half-res mist particles are skipped here and rendered in the half-res bilateral upsample pass
     pub half_res_mist: bool,
 }
@@ -145,6 +147,7 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
     }
     for i in 0..sc.blend_order.len() { let di = sc.blend_order[i]; draw(&mut rp, di, &mut cur); }
     if let Some(p) = r.particles { p.draw_filtered(&mut rp, r.scene_bg, if r.half_res_mist { Some(false) } else { None }); }
+    if let Some(p) = r.points { rp.set_bind_group(0, &sc.frame_bg, &[]); p.draw(&mut rp); }
     // Display pass: same images through non-sRGB views, so blending works on the stored display values (as WebGL does)
     if let (true, Some((cu, ru))) = (disp, r.disp_target) {
         drop(rp);
