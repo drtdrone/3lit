@@ -33,9 +33,13 @@ pub(crate) struct FrameU {
     refl: [f32; 4], refl2: [f32; 4],
     /// Reflection probes: (probes usable, highest roughness mip, 0, 0)
     pub(crate) probe: [f32; 4],
+    /// Glow channel gains (`Renderer::set_glow_gain`): channel c at glow[c / 4][c % 4]; channel 0 is always 1
+    glow: [[f32; 4]; 4],
 }
 /// Shadowed spot lights per frame (tiles in the second row of the shadow atlas)
 pub const SPOT_SHADOWS: usize = 4;
+/// Glow channels (`Material::glow_ch`, `Renderer::set_glow_gain`), channel 0 = not on a channel
+pub const GLOW_CHANNELS: usize = 16;
 /// Culling views: main, sun near, sun mid, sun far, then one per spot shadow
 pub(crate) const VIEWS: usize = 4 + SPOT_SHADOWS;
 /// Dynamic lights drawn per frame (the nearest and brightest when more are set). Culled per 3D frustum cluster in `passes::lights`
@@ -231,6 +235,8 @@ pub struct Renderer {
     probe_kit: crate::passes::probes::Kit, probes: crate::passes::probes::Probes,
     /// Probe faces captured per frame (set_probe_budget)
     probe_budget: usize,
+    /// Glow channel gains (set_glow_gain), kept across scenes
+    glow: [[f32; 4]; 4],
     refl: crate::scene::Reflections,
     /// Optional water surface height [m] for shoreline/piling/rock wetness darkening & gloss (`set_wetness_level`)
     wetness: Option<f32>,
@@ -774,7 +780,7 @@ impl Renderer {
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.half_res_scene_copy, opt.tune.post.active(), &mut post, &refl_dummy_v);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, shadow_opaque_pipe, shadow_clear_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -899,6 +905,7 @@ impl Renderer {
         let h16 = |v: &[f32]| v.iter().map(|x| half::f16::from_f32(*x).to_bits()).collect::<Vec<u16>>();
         let mut fu: FrameU = bytemuck::Zeroable::zeroed();
         fu.view_proj = Mat4::IDENTITY.to_cols_array_2d();
+        fu.glow = self.glow;
         // Indoor baked lighting (outdoor scenes get a 1-cell empty texture)
         let (floor_v, vola_v, volb_v, det_v, meta_v, idx_v) = if let Some(b) = &scene.bake {
             fu.floor0 = b.f0; fu.vol0 = [b.v0[0], b.v0[1], b.v0[2], 0.0]; fu.vols = [b.vs[0], b.vs[1], b.vs[2], 0.0]; fu.lamp = [b.lamp_rgb[0], b.lamp_rgb[1], b.lamp_rgb[2], 0.0];
@@ -952,7 +959,7 @@ impl Renderer {
             match (b, d) {
                 (crate::ext::ExtBinding::Uniform { size }, d) => {
                     let mut v = match d { Some(crate::ext::ExtData::Uniform(v)) => v.clone(), _ => vec![] }; v.resize(*size as usize, 0);
-                    ExtRes::Buf(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("ext"), contents: &v, usage: wgpu::BufferUsages::UNIFORM }))
+                    ExtRes::Buf(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("ext"), contents: &v, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST }))
                 }
                 (_, Some(crate::ext::ExtData::Texture { w, h, format, data })) => ExtRes::Tex(self.mk_tex(*w, *h, 1, d2, *format, format.block_copy_size(None).unwrap_or(4), data)),
                 (crate::ext::ExtBinding::Texture { filterable: true }, _) => ExtRes::Tex(self.mk_tex(1, 1, 1, d2, wgpu::TextureFormat::Rgba8Unorm, 4, &[0u8; 4])),
@@ -1168,7 +1175,7 @@ impl Renderer {
                 pbr_flags,
             ];
             let pbr_uv = if m.pbr_uv[2] == 0.0 && m.pbr_uv[3] == 0.0 { [m.pbr_uv[0], m.pbr_uv[1], 1.0, 1.0] } else { m.pbr_uv };
-            let mu = MatU { base: m.base, emissive: [m.emissive[0], m.emissive[1], m.emissive[2], m.metal], flags: [mode, size, gain, m.cut], photo: [turn, vary, m.unlit as u8 as f32, m.ground as u8 as f32], extra: [layer_pull(m.layer), m.mode as f32, m.swap[0], m.swap[1]], imp: if m.mode == 0 { [m.imp[0], m.imp[1], (m.no_receive as u8 | (m.billboard as u8) << 1) as f32, m.imp[3]] } else { m.imp }, ext: m.ext, dith: [0.0, 1.0, 0.0, 0.0], pbr, pbr_uv, skin: [0; 4], pane: [m.panes.size[0], m.panes.size[1], m.panes.tilt, m.panes.bow], wire: [m.wire.pitch[0], m.wire.pitch[1], m.wire.width, 0.0] };
+            let mu = MatU { base: m.base, emissive: [m.emissive[0], m.emissive[1], m.emissive[2], m.metal], flags: [mode, size, gain, m.cut], photo: [turn, vary, m.unlit as u8 as f32, m.ground as u8 as f32], extra: [layer_pull(m.layer), m.mode as f32, m.swap[0], m.swap[1]], imp: if m.mode == 0 { [m.imp[0], m.imp[1], (m.no_receive as u8 | (m.billboard as u8) << 1) as f32, m.imp[3]] } else { m.imp }, ext: m.ext, dith: [0.0, 1.0, 0.0, 0.0], pbr, pbr_uv, skin: [0; 4], pane: [m.panes.size[0], m.panes.size[1], m.panes.tilt, m.panes.bow], wire: [m.wire.pitch[0], m.wire.pitch[1], m.wire.width, m.glow_ch.min(GLOW_CHANNELS as u8 - 1) as f32] };
             let mb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&mu), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST });
             let mat = {
                 let tvw = m.image.or(m.photo.as_ref().map(|p| p.image)).and_then(|i| img_views.get(i)).map(|v| &v.srgb).unwrap_or(&self.white);
@@ -1616,6 +1623,27 @@ impl Renderer {
             sc.frame_u.shadow_px3[3] = z.unwrap_or(0.0);
         }
     }
+    /// Replaces the start of a shader extension uniform (`binding` = index in `ShaderExt::bindings`) for the current scene, for
+    /// values that change while running (time of day, a lighting level). Bytes past `data` keep their value. Returns false (and
+    /// changes nothing) without a scene, for a texture binding, when `data` is longer than the declared size or its length is not a
+    /// multiple of 4 bytes
+    pub fn update_ext(&mut self, binding: usize, data: &[u8]) -> bool {
+        let (Some(sc), Some(crate::ext::ExtBinding::Uniform { size })) = (self.scene.as_ref(), self.ext_bind.get(binding)) else { return false };
+        let Some(ExtRes::Buf(b)) = sc.frame_res.ext.get(binding) else { return false };
+        if data.len() as u64 > *size || data.len() % 4 != 0 { return false; }
+        self.queue.write_buffer(b, 0, data);
+        true
+    }
+    /// Brightness of glow channel `ch` (1..15; see `Material::glow_ch`), taking effect on the next frame without uploading
+    /// anything again: lamp heads, lit windows or LEDs dimmed or switched by the time of day. 1 = as authored, 0 = off.
+    /// Kept across scenes. Channel 0 and channels past the last are ignored
+    pub fn set_glow_gain(&mut self, ch: u8, gain: f32) {
+        let c = ch as usize;
+        if c == 0 || c >= GLOW_CHANNELS { return; }
+        self.glow[c / 4][c % 4] = gain.max(0.0);
+        if let Some(sc) = &mut self.scene { sc.frame_u.glow = self.glow; }
+    }
+    pub fn glow_gain(&self, ch: u8) -> f32 { let c = ch as usize; if c == 0 || c >= GLOW_CHANNELS { 1.0 } else { self.glow[c / 4][c % 4] } }
     /// Enable half-resolution planar water reflection across horizontal plane `z` (None = off).
     /// Updated every 2nd frame or immediately when the camera moves/rotates.
     pub fn set_water_reflection(&mut self, z: Option<f32>) {

@@ -43,6 +43,7 @@ struct Frame {
   refl: vec4<f32>,   // reflected ground (albedo, z)
   refl2: vec4<f32>,  // (single origin, mode: 0 sky only, 1 ground, 2 ground seen from the single origin)
   probe: vec4<f32>,  // (probes usable, highest roughness mip, 0, 0)
+  glow: array<vec4<f32>, 4>, // glow channel gains (channel c at [c / 4][c % 4]; channel 0 = 1)
 };
 // pos.w = range [m]; dir = unit spot direction, w = cos(outer) (-2 for a point light); col = colour x intensity, w = cos(inner)
 struct LightU { pos: vec4<f32>, dir: vec4<f32>, col: vec4<f32>, sh: vec4<f32> }; // sh = (shadow tile or -1, texel world size at 1 m, 0, 0)
@@ -59,7 +60,7 @@ struct Mat {
   pbr_uv: vec4<f32>,   // (offset_u, offset_v, scale_u, scale_v) for Mode 0 PBR maps
   skin: vec4<u32>,     // x = joint palette offset + 1 (0 = unskinned), y = joint count
   pane: vec4<f32>,     // curtain-wall panes (Material::panes): width, height [m], tilt [rad], bow [rad]; width 0 = off
-  wire: vec4<f32>,     // welded wire mesh (Material::wire): pitch along the face, pitch up it, wire width [m], 0; pitch 0 = off
+  wire: vec4<f32>,     // welded wire mesh (Material::wire): pitch along the face, pitch up it, wire width [m], glow channel (Material::glow_ch); pitch 0 = off
 };
 @group(0) @binding(0) var<uniform> fr: Frame;
 @group(0) @binding(1) var t_floor: texture_2d<f32>;
@@ -590,7 +591,7 @@ fn shade_in(i: VOutI, ff: bool) -> vec4<f32> {
   let vo = vec3<f32>(f32(i.vo & 32767u) / 32767.0, f32((i.vo >> 15u) & 32767u) / 32767.0, f32((i.vo >> 30u) & 1u));
   var base = surface(mat.base * i.col, i.uv, i.lp, i.ln, vo);
   base.a *= wire_cover(i.wpos, i.nrm);
-  if (mat.photo.z > 0.5) { return base; }
+  if (mat.photo.z > 0.5) { return vec4<f32>(base.rgb * glow_gain(), base.a); }
   let pf = select(0u, u32(mat.pbr.w), mmode() < 0.5);
   let puv = i.uv * mat.pbr_uv.zw + mat.pbr_uv.xy;
   if ((pf & 1u) != 0u) {
@@ -607,7 +608,7 @@ fn shade_in(i: VOutI, ff: bool) -> vec4<f32> {
   }
   metal = clamp(metal, 0.0, 1.0);
   let ao = select(1.0, mix(1.0, textureSample(t_ao, s_rep, puv).r, mat.pbr.z), (pf & 4u) != 0u);
-  var emi = select(mat.emissive.rgb, mat.emissive.rgb * textureSample(t_emi, s_rep, puv).rgb, (pf & 8u) != 0u);
+  var emi = select(mat.emissive.rgb, mat.emissive.rgb * textureSample(t_emi, s_rep, puv).rgb, (pf & 8u) != 0u) * glow_gain();
   let recv = !mflag(0u);
   let irr = indoor_irr(i.wpos, n);
   let amb = irr * fr.lamp.rgb * ao;
@@ -833,6 +834,8 @@ fn sunlit_r(d: vec3<f32>, n: vec3<f32>, p: vec3<f32>, recv: bool) -> vec3<f32> {
   let hemi = mix(fr.hemi_gnd.rgb, fr.hemi_sky.rgb, n.z * 0.5 + 0.5);
   return d * (fr.sun_col.rgb * ndl * sh + hemi + dyn_lights_r(n, p, recv)) * 0.31830988618;
 }
+// Glow channel gain of this material (Material::glow_ch, Renderer::set_glow_gain); 1 when not on a channel. Extensions may call it
+fn glow_gain() -> f32 { let c = u32(mat.wire.w); return select(fr.glow[c / 4u][c % 4u], 1.0, c == 0u); }
 // Standard-material flags packed in imp.z (render.rs MatU): bit 0 = does not receive shadows
 fn mflag(bit: u32) -> bool { return mmode() < 0.5 && ((u32(mat.imp.z) >> bit) & 1u) == 1u; }
 
@@ -861,7 +864,7 @@ fn shade(i: VOut, ff: bool) -> vec4<f32> {
   }
   metal = clamp(metal, 0.0, 1.0);
   let ao = select(1.0, mix(1.0, textureSample(t_ao, s_rep, puv).r, mat.pbr.z), (pf & 4u) != 0u);
-  var emi = select(mat.emissive.rgb, mat.emissive.rgb * textureSample(t_emi, s_rep, puv).rgb, (pf & 8u) != 0u);
+  var emi = select(mat.emissive.rgb, mat.emissive.rgb * textureSample(t_emi, s_rep, puv).rgb, (pf & 8u) != 0u) * glow_gain();
   let diffuse = base.rgb * (1.0 - metal);
   var d = diffuse;
   // ground macro variation: a prebuilt 256² texture read at two scales (173 m, 1130 m), strength 0.6. Layer count depends on quality tier (macro_hi.w)
@@ -901,7 +904,7 @@ fn shade(i: VOut, ff: bool) -> vec4<f32> {
   if (!ext_surface(i, &d, &alpha)) { return vec4<f32>(0.0); }
 
   var c: vec3<f32>;
-  if (mat.photo.z > 0.5) { c = base.rgb; }
+  if (mat.photo.z > 0.5) { c = base.rgb * glow_gain(); }
   else {
     let recv = !mflag(0u);
     let use_spec = mmode() < 0.5 && (mat.pbr.x > 0.0 || (pf & 2u) != 0u || wet > 0.05);

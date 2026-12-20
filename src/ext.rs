@@ -16,7 +16,7 @@
 //!
 //! - Material modes 0-5 belong to the renderer (default, tree leaves, tree bark, heightmap terrain, tree impostor, water). Extensions use 6 and up and branch with `mmode()`.
 //! - Available: material values `mat.ext[0..22]` (`Material::ext`), vertex values `v.ext` (`Vertex::ext`), frame values and the sun/fog functions (`fr`, `sunlit`, `fog_mix`; `sunlit` includes the dynamic lights, `dyn_lights(n, p)` gives them alone). Frame bindings 20-25 are reserved (20 = spot shadow camera, 21-22 = clustered light tables, 23 = skeletal skinning joint matrices, 24-25 = procedural sky IBL cubemap and BRDF LUT).
-//! - Declare extension resources as `@group(0) @binding(EXT_BINDING0 + k)` (11, 12, ..., up to 19) and list them in the same order in `ShaderExt::bindings`. They are visible only in the fragment shader. Per-scene values come from `Scene::ext` (zero-filled if absent).
+//! - Declare extension resources as `@group(0) @binding(EXT_BINDING0 + k)` (11, 12, ..., up to 19) and list them in the same order in `ShaderExt::bindings`. They are visible only in the fragment shader. Per-scene values come from `Scene::ext` (zero-filled if absent); uniforms can be changed while running with `Renderer::update_ext`.
 //! - `ext_ground_refl` is optional (a pass-through is added when the extension does not define it). `refl_ground` is inlined into every
 //!   standard (Mode 0) pipeline and every caller of it, so keep it cheap: a flat tint or a coarse lookup, not the full `ext_ground`
 //!   painting. Large ground painting inlined at several call sites overflows the DX12 (FXC) shader compiler's stack.

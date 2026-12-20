@@ -58,7 +58,10 @@ pub struct Material { pub base: [f32; 4], pub emissive: [f32; 3], pub metal: f32
     /// Standard materials (mode 0): curtain-wall panes that each tilt and bow a little, so reflections break up per pane (see [`Panes`])
     pub panes: Panes,
     /// Standard materials (mode 0): see-through welded wire mesh (fence panels); see [`WireMesh`]
-    pub wire: WireMesh }
+    pub wire: WireMesh,
+    /// Glow channel (1..15, 0 = none): `Renderer::set_glow_gain` scales `emissive` (and `emissive_map`) of every material on the
+    /// channel, and the whole colour of `unlit` materials, at run time. For lamp heads, lit windows, LEDs that follow the time of day
+    pub glow_ch: u8 }
 
 /// Welded wire mesh (`Material::wire`): only the wires are drawn, the gaps are transparent. The grid is laid out in world space on
 /// each face (vertical wires every `pitch[0]` \[m\] along the face, horizontal wires every `pitch[1]` \[m\] up it), so stretched panels
