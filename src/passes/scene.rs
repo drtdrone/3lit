@@ -41,6 +41,7 @@ pub(crate) struct Grab<'a> {
     pub color_copy: &'a wgpu::Texture,
     pub depth_copy: &'a wgpu::Texture,
     pub msaa_resolve: Option<(&'a crate::passes::post::PostPass, &'a wgpu::BindGroup, &'a wgpu::TextureView)>,
+    pub half_copy: Option<(&'a crate::passes::post::PostPass, &'a wgpu::BindGroup, &'a wgpu::TextureView, &'a wgpu::TextureView)>,
 }
 
 /// color = (target, resolve target, store op): with MSAA, resolve the multisample target into a single-sample target
@@ -126,12 +127,16 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
     rp.set_bind_group(2, r.scene_bg, &[]);
     if let Some(g) = &grab {
         drop(rp);
-        let ext = g.color.size();
-        enc.copy_texture_to_texture(g.color.as_image_copy(), g.color_copy.as_image_copy(), ext);
-        if let Some((post, bg, dst)) = g.msaa_resolve {
-            post.resolve_depth(enc, bg, dst);
+        if let Some((post, bg, dc, dd)) = g.half_copy {
+            post.half_copy(enc, bg, dc, dd);
         } else {
-            enc.copy_texture_to_texture(g.depth.as_image_copy(), g.depth_copy.as_image_copy(), ext);
+            let ext = g.color.size();
+            enc.copy_texture_to_texture(g.color.as_image_copy(), g.color_copy.as_image_copy(), ext);
+            if let Some((post, bg, dst)) = g.msaa_resolve {
+                post.resolve_depth(enc, bg, dst);
+            } else {
+                enc.copy_texture_to_texture(g.depth.as_image_copy(), g.depth_copy.as_image_copy(), ext);
+            }
         }
         rp = begin(enc, false, ts_b);
         rp.set_bind_group(0, &sc.frame_bg, &[]);

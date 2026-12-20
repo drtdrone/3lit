@@ -18,7 +18,8 @@ pub fn open(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, exit
         | wgpu::Features::INDIRECT_FIRST_INSTANCE
         | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
         | wgpu::Features::TEXTURE_COMPRESSION_BC
-        | wgpu::Features::TEXTURE_COMPRESSION_ASTC;
+        | wgpu::Features::TEXTURE_COMPRESSION_ASTC
+        | wgpu::Features::RG11B10UFLOAT_RENDERABLE;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: None, default_queue: wgpu::QueueDescriptor { label: None }, required_features: adapter.features() & want, required_limits: adapter.limits(), memory_hints: wgpu::MemoryHints::Performance, experimental_features: wgpu::ExperimentalFeatures::disabled(), trace: wgpu::Trace::Off }))
         .map_err(crate::Error::Device)?;
     device.on_uncaptured_error(std::sync::Arc::new(move |e| { if exit_on_error { eprintln!("wgpu error: {e:?}"); std::process::exit(3); } panic!("wgpu error: {e}"); }));

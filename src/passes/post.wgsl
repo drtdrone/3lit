@@ -31,6 +31,31 @@ fn fs_depth_resolve(i: VOut) -> @builtin(frag_depth) f32 {
   return max(max(d0, d1), max(d2, d3));
 }
 
+// --- Half-resolution scene copy downsample (color + reverse-Z depth in one pass) ---
+@group(0) @binding(0) var t_hc_col: texture_2d<f32>;
+@group(0) @binding(1) var s_hc_lin: sampler;
+@group(0) @binding(2) var t_hc_dep: texture_depth_2d;
+
+struct HalfCopyOut {
+  @location(0) col: vec4<f32>,
+  @builtin(frag_depth) dep: f32,
+};
+
+@fragment
+fn fs_half_copy(i: VOut) -> HalfCopyOut {
+  let col = textureSampleLevel(t_hc_col, s_hc_lin, i.uv, 0.0);
+  let dim = vec2<i32>(textureDimensions(t_hc_dep));
+  let p = min(vec2<i32>(i.pos.xy) * 2, dim - vec2<i32>(1));
+  let p1 = min(p + vec2<i32>(1, 0), dim - vec2<i32>(1));
+  let p2 = min(p + vec2<i32>(0, 1), dim - vec2<i32>(1));
+  let p3 = min(p + vec2<i32>(1, 1), dim - vec2<i32>(1));
+  let d = max(
+    max(textureLoad(t_hc_dep, p, 0), textureLoad(t_hc_dep, p1, 0)),
+    max(textureLoad(t_hc_dep, p2, 0), textureLoad(t_hc_dep, p3, 0)),
+  );
+  return HalfCopyOut(col, d);
+}
+
 // --- Post-processing uniforms & textures ---
 struct PostU {
   p0: vec4<f32>, // (exposure, bloom_strength, bloom_threshold, tone_map: 0 none, 1 reinhard, 2 aces, 3 agx)

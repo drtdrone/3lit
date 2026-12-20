@@ -32,8 +32,14 @@ pub(crate) struct PostPass {
     /// MSAA depth resolve pipeline & layout
     depth_resolve_pipe: wgpu::RenderPipeline,
     depth_resolve_bgl: wgpu::BindGroupLayout,
+    /// Single-pass half-resolution scene copy downsample (color + reverse-Z max depth)
+    half_copy_bgl: wgpu::BindGroupLayout,
+    half_copy_pipe: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    half_copy_shader: wgpu::ShaderModule,
+    depth_format: wgpu::TextureFormat,
     /// Bloom, composite, and standalone FXAA pipelines
     out_format: wgpu::TextureFormat,
+    bloom_format: wgpu::TextureFormat,
     bgl: wgpu::BindGroupLayout,
     extract_pipe: wgpu::RenderPipeline,
     blur_pipe: wgpu::RenderPipeline,
@@ -133,8 +139,13 @@ impl PostPass {
                 cache: None,
             })
         };
-        let extract_pipe = mk("bloom-extract", "fs_bloom_extract", wgpu::TextureFormat::Rgba16Float);
-        let blur_pipe = mk("bloom-blur", "fs_bloom_blur", wgpu::TextureFormat::Rgba16Float);
+        let bloom_format = if device.features().contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
+            wgpu::TextureFormat::Rg11b10Ufloat
+        } else {
+            wgpu::TextureFormat::Rgba16Float
+        };
+        let extract_pipe = mk("bloom-extract", "fs_bloom_extract", bloom_format);
+        let blur_pipe = mk("bloom-blur", "fs_bloom_blur", bloom_format);
         let comp_pipe = mk("post-composite", "fs_composite", out_format);
         let fxaa_pipe = mk("post-fxaa", "fs_fxaa", out_format);
 
@@ -161,10 +172,32 @@ impl PostPass {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
             wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         );
+        let half_copy_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("half-copy"),
+            entries: &[
+                tex_e(0),
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: fv, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: fv,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
         Self {
             depth_resolve_pipe,
             depth_resolve_bgl,
+            half_copy_bgl,
+            half_copy_pipe: None,
+            half_copy_shader: shader,
+            depth_format,
             out_format,
+            bloom_format,
             bgl,
             extract_pipe,
             blur_pipe,
@@ -205,6 +238,75 @@ impl PostPass {
             occlusion_query_set: None,
         });
         rp.set_pipeline(&self.depth_resolve_pipe);
+        rp.set_bind_group(0, bg, &[]);
+        rp.draw(0..3, 0..1);
+    }
+
+    pub fn make_half_copy_bg(&self, device: &wgpu::Device, src_col: &wgpu::TextureView, smp: &wgpu::Sampler, src_dep: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("half-copy"),
+            layout: &self.half_copy_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src_col) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(smp) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(src_dep) },
+            ],
+        })
+    }
+
+    pub fn ensure_half_copy(&mut self, device: &wgpu::Device, col_format: wgpu::TextureFormat) {
+        if self.half_copy_pipe.as_ref().is_some_and(|(f, _)| *f == col_format) { return; }
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("half-copy"),
+            bind_group_layouts: &[Some(&self.half_copy_bgl)],
+            immediate_size: 0,
+        });
+        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("half-copy"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &self.half_copy_shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.half_copy_shader,
+                entry_point: Some("fs_half_copy"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: col_format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: self.depth_format,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.half_copy_pipe = Some((col_format, pipe));
+    }
+
+    /// Downsample color and depth simultaneously into half-resolution targets (`dst_col`, `dst_dep`).
+    pub fn half_copy(&self, enc: &mut wgpu::CommandEncoder, bg: &wgpu::BindGroup, dst_col: &wgpu::TextureView, dst_dep: &wgpu::TextureView) {
+        let Some((_, pipe)) = self.half_copy_pipe.as_ref() else { return };
+        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            multiview_mask: None,
+            label: Some("scene-half-copy"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                depth_slice: None,
+                view: dst_col,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: dst_dep,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        rp.set_pipeline(pipe);
         rp.set_bind_group(0, bg, &[]);
         rp.draw(0..3, 0..1);
     }
@@ -254,7 +356,7 @@ impl PostPass {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
+                format: self.bloom_format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             }).create_view(&Default::default())

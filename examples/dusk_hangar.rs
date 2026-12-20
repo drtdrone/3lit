@@ -659,6 +659,7 @@ impl Demo for DuskHangar {
         opt.tune.scene_copy = true;
         opt.tune.front_to_back = true;
         opt.tune.half_res_mist = true;
+        opt.tune.half_res_scene_copy = true;
         if self.cfg.msaa { opt.tune.msaa = Some(true); }
         if self.cfg.post {
             opt.tune.post = Post {

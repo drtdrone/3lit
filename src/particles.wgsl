@@ -97,7 +97,8 @@ fn fs_particle(i: POut) -> @location(0) vec4<f32> {
   var soft = 1.0;
   let dim = textureDimensions(p_sdepth);
   if (pu.look2.x > 0.0 && dim.x > 1u) {
-    let d = textureLoad(p_sdepth, vec2<i32>(i.clip.xy), 0);
+    let spx = clamp(vec2<i32>(i.clip.xy * fr.water2.zw * vec2<f32>(dim)), vec2<i32>(0), vec2<i32>(dim) - vec2<i32>(1));
+    let d = textureLoad(p_sdepth, spx, 0);
     if (d > 0.0) { soft = clamp((i.dz.y / d - i.dz.x) / pu.look2.x, 0.0, 1.0); }
   }
   if (pu.look2.y > 0.0) { return refracted(i, r2, soft); }
@@ -163,7 +164,8 @@ fn refracted(i: POut, r2: f32, soft: f32) -> vec4<f32> {
   if (i.lens.y > 0.5) { nl = vec3<f32>(i.uv.x, 0.0, sqrt(max(1.0 - i.uv.x * i.uv.x, 0.0))); }
   // A drop is an inverting lens: the background seen through its edge comes from the other side
   let off = -nl.xy * i.lens.x * pu.look2.y * vec2<f32>(1.0, -1.0);
-  let px = clamp(vec2<i32>(i.clip.xy + off), vec2<i32>(0), vec2<i32>(dim) - 1);
+  let uv_bg = clamp((i.clip.xy + off) * fr.water2.zw, vec2<f32>(0.0), vec2<f32>(1.0));
+  let px = clamp(vec2<i32>(uv_bg * vec2<f32>(dim)), vec2<i32>(0), vec2<i32>(dim) - 1);
   let bg = textureLoad(p_scene, px, 0).rgb;
   let n = normalize(i.right * nl.x + i.up * nl.y + i.to_cam * nl.z);
   let V = normalize(i.to_cam);

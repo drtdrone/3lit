@@ -1097,9 +1097,9 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
   var bg_col = vec3<f32>(0.0);
   var has_bg = false;
   if (has_copy) {
-    let px = clamp(vec2<i32>(i.clip.xy), vec2<i32>(0), vec2<i32>(sdim) - vec2<i32>(1));
+    let uv_sc = clamp(i.clip.xy * fr.water2.zw, vec2<f32>(0.0), vec2<f32>(1.0));
+    let px = clamp(vec2<i32>(uv_sc * vec2<f32>(sdim)), vec2<i32>(0), vec2<i32>(sdim) - vec2<i32>(1));
     let d_bg = textureLoad(t_sdepth, px, 0);
-    let uv_sc = i.clip.xy / vec2<f32>(sdim);
     if (d_bg > 1e-6) {
       let ndc_bg = vec2<f32>(uv_sc.x * 2.0 - 1.0, 1.0 - uv_sc.y * 2.0);
       let bg_q = fr.inv_vp * vec4<f32>(ndc_bg, d_bg, 1.0);

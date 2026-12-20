@@ -59,6 +59,8 @@ pub struct Tune {
     pub front_to_back: bool,
     /// Render large soft/mist particle systems (`Look::half_res = true`) at half resolution with depth-based bilateral upsampling
     pub half_res_mist: bool,
+    /// Downsample `set_scene_copy(true)` color & depth buffers to half resolution (cuts copy bandwidth 4x at 1440p/Retina; default false for exact ShaderExt coordinates)
+    pub half_res_scene_copy: bool,
     /// Use GPU compute frustum culling + indirect drawing when supported by the adapter (off by default; safe fallback on WebGPU/WASM)
     pub gpu_cull: bool,
 }
@@ -109,7 +111,7 @@ impl Default for Tune {
     fn default() -> Self {
         Tune { cull: true, cut_pre: true, px_cull: true, lod: true, lod_px: 0.5, lod_normal_weight: 0.3, material_pipelines: true, blend: true, shadows: true,
             msaa: None, shadow_size: None, macro_layers: None, uncapped: true, late_acquire: false, scene_copy: false, cloud_taa: true, bundles: false, light_clusters: true, pbr: true, ibl: true, skinning: true, particle_sort: true, particle_depth_collision: true, post: Post::default(),
-            front_to_back: true, half_res_mist: true, gpu_cull: false }
+            front_to_back: true, half_res_mist: true, half_res_scene_copy: false, gpu_cull: false }
     }
 }
 

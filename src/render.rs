@@ -303,7 +303,7 @@ struct Targets { ms: Option<wgpu::TextureView>,
     grab: Option<GrabTex>,
     /// group(2) scene copy (when off, a 1-pixel empty texture)
     scene_bg: wgpu::BindGroup }
-struct GrabTex { color: wgpu::Texture, depth: wgpu::Texture, color_copy: wgpu::Texture, depth_copy: wgpu::Texture, depth_copy_v: wgpu::TextureView, msaa_depth_bg: Option<wgpu::BindGroup> }
+struct GrabTex { color: wgpu::Texture, depth: wgpu::Texture, color_copy: wgpu::Texture, color_copy_v: wgpu::TextureView, depth_copy: wgpu::Texture, depth_copy_v: wgpu::TextureView, msaa_depth_bg: Option<wgpu::BindGroup>, half_copy_bg: Option<wgpu::BindGroup> }
 
 /// What is needed to build scene pipelines (per-material pipelines are added at scene upload)
 #[derive(Clone)]
@@ -350,7 +350,7 @@ fn make_pipe(device: &wgpu::Device, kit: &PipeKit, k: usize, consts: &[(&str, f6
 
 #[allow(clippy::too_many_arguments)]
 /// grab = scene copy (works with or without MSAA): draw the scene to an offscreen single-sample (or MSAA-resolved) image so color and depth can be copied for refraction/soft particles
-fn make_targets(device: &wgpu::Device, out_format: wgpu::TextureFormat, format: wgpu::TextureFormat, out_size: (u32, u32), rs: (u32, u32), msaa: u32, bgl: &wgpu::BindGroupLayout, smp: &wgpu::Sampler, late: bool, grab_bgl: &wgpu::BindGroupLayout, grab: bool, post_on: bool, post: &crate::passes::post::PostPass) -> Targets {
+fn make_targets(device: &wgpu::Device, out_format: wgpu::TextureFormat, format: wgpu::TextureFormat, out_size: (u32, u32), rs: (u32, u32), msaa: u32, bgl: &wgpu::BindGroupLayout, smp: &wgpu::Sampler, late: bool, grab_bgl: &wgpu::BindGroupLayout, grab: bool, half_copy: bool, post_on: bool, post: &mut crate::passes::post::PostPass) -> Targets {
     let size = wgpu::Extent3d { width: rs.0, height: rs.1, depth_or_array_layers: 1 };
     // Colour targets also get a non-sRGB view format (display-space blending pass, Material::display)
     let vf = [format.remove_srgb_suffix()];
@@ -375,15 +375,28 @@ fn make_targets(device: &wgpu::Device, out_format: wgpu::TextureFormat, format: 
             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&v) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(smp) }] });
         (v, bg)
     });
-    let csize = if grab { size } else { wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 } };
+    let do_half = grab && half_copy && msaa == 1;
+    let csize = if do_half {
+        wgpu::Extent3d { width: (rs.0 + 1) / 2, height: (rs.1 + 1) / 2, depth_or_array_layers: 1 }
+    } else if grab { size } else {
+        wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }
+    };
     let cd = wgpu::TextureUsages::COPY_DST;
-    let (color_copy, depth_copy) = (tex(format, "scene-copy", 1, tb | cd, csize), tex(DEPTH, "scene-depth-copy", 1, if grab && msaa > 1 { tb | cd | ra } else { tb | cd }, csize));
+    let col_copy_usage = if do_half { tb | ra } else { tb | cd };
+    let dep_copy_usage = if do_half || (grab && msaa > 1) { tb | cd | ra } else { tb | cd };
+    let (color_copy, depth_copy) = (tex(format, "scene-copy", 1, col_copy_usage, csize), tex(DEPTH, "scene-depth-copy", 1, dep_copy_usage, csize));
+    let color_copy_v = color_copy.create_view(&Default::default());
     let depth_copy_v = depth_copy.create_view(&Default::default());
     let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("scene-copy"), layout: grab_bgl, entries: &[
-        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&color_copy.create_view(&Default::default())) },
+        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&color_copy_v) },
         wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&depth_copy_v) }] });
     let msaa_depth_bg = (grab && msaa > 1).then(|| post.make_depth_resolve_bg(device, &depth));
-    let grab = grab.then(|| GrabTex { color: off_tex.expect("scene copy texture"), depth: depth_tex, color_copy, depth_copy, depth_copy_v, msaa_depth_bg });
+    let half_copy_bg = do_half.then(|| {
+        post.ensure_half_copy(device, format);
+        let src_col = &off.as_ref().expect("scene copy texture").0;
+        post.make_half_copy_bg(device, src_col, smp, &depth)
+    });
+    let grab = grab.then(|| GrabTex { color: off_tex.expect("scene copy texture"), depth: depth_tex, color_copy, color_copy_v, depth_copy, depth_copy_v, msaa_depth_bg, half_copy_bg });
     Targets { ms, ms_u, off_u, depth, off, grab, scene_bg }
 }
 /// Non-sRGB view of an sRGB colour target: blending on it happens on the stored (display) values
@@ -744,9 +757,9 @@ impl Renderer {
         let white = mk_1x1("white", wgpu::TextureFormat::Rgba8UnormSrgb, &[255, 255, 255, 255]);
         let white_lin = mk_1x1("white-lin", wgpu::TextureFormat::Rgba8Unorm, &[255, 255, 255, 255]);
         let flat_nrm = mk_1x1("flat-nrm", wgpu::TextureFormat::Rgba8Unorm, &[128, 128, 255, 255]);
-        let post = crate::passes::post::PostPass::new(&device, &queue, format, DEPTH);
+        let mut post = crate::passes::post::PostPass::new(&device, &queue, format, DEPTH);
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
-        let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.post.active(), &post);
+        let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.half_res_scene_copy, opt.tune.post.active(), &mut post);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, shadow_opaque_pipe, shadow_clear_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
             clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, refl: Default::default(), wetness: None, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
     }
@@ -1453,7 +1466,7 @@ impl Renderer {
     fn retarget(&mut self) {
         let (w, h) = self.target.size();
         self.rsize = crate::quality::render_size(w, h, self.dpr, &self.quality, self.scale);
-        self.tg = make_targets(&self.device, self.target.format(), self.scene_fmt, (w, h), self.rsize, if self.quality.msaa { MSAA } else { 1 }, &self.blit_bgl, &self.s_lin, self.target.late(), &self.grab_bgl, self.grab, self.tune.post.active(), &self.post);
+        self.tg = make_targets(&self.device, self.target.format(), self.scene_fmt, (w, h), self.rsize, if self.quality.msaa { MSAA } else { 1 }, &self.blit_bgl, &self.s_lin, self.target.late(), &self.grab_bgl, self.grab, self.tune.half_res_scene_copy, self.tune.post.active(), &mut self.post);
         if let Some(hr) = &mut self.half_res { hr.invalidate_bg(); }
         self.post.invalidate_bgs();
         self.particles.invalidate_sim_bg();
@@ -1683,7 +1696,7 @@ impl Renderer {
                 let slope = (0.025 + 0.015 * ws).min(0.18);
                 let (wx, wy) = if ws > 0.05 { (self.water[1] / ws, self.water[2] / ws) } else { (1.0, 0.0) };
                 sc.frame_u.water = [self.water[0] % 3600.0, wx, wy, slope];
-                sc.frame_u.water2 = [(0.003 + 0.00512 * ws - 0.1464 * slope * slope).max(0.0), self.water[0] % 1600.0, 0.0, 0.0];
+                sc.frame_u.water2 = [(0.003 + 0.00512 * ws - 0.1464 * slope * slope).max(0.0), self.water[0] % 1600.0, 1.0 / self.rsize.0.max(1) as f32, 1.0 / self.rsize.1.max(1) as f32];
                 self.queue.write_buffer(&sc.frame_buf, 0, bytemuck::bytes_of(&sc.frame_u));
                 // Frustum culling: main view uses the view frustum (four sides + near plane), shadow uses a sun-aligned box
                 let shadow_vp = sc.shadow.as_ref().map(|_| Mat4::from_cols_array_2d(&sc.frame_u.shadow_vp));
@@ -1782,10 +1795,10 @@ impl Renderer {
                         });
                         let use_half = self.tune.half_res_mist && self.particles.has_half_res();
                         let res = crate::passes::scene::Res { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, disp_pipes: &self.disp_pipes, disp_target: disp_u.as_ref().map(|(c, r)| (c, r.as_ref())), sky: &self.sky_pipe, grass: self.grass.as_ref(), clouds: self.clouds.as_ref(), cut_pre: self.cut_pre, front_to_back: self.tune.front_to_back, scene_bg: &self.tg.scene_bg, particles: (!self.particles.is_empty()).then_some(&self.particles), half_res_mist: use_half };
-                        let grab = self.tg.grab.as_ref().map(|g| crate::passes::scene::Grab { color: &g.color, depth: &g.depth, color_copy: &g.color_copy, depth_copy: &g.depth_copy, msaa_resolve: g.msaa_depth_bg.as_ref().map(|bg| (&self.post, bg, &g.depth_copy_v)) });
+                        let grab = self.tg.grab.as_ref().map(|g| crate::passes::scene::Grab { color: &g.color, depth: &g.depth, color_copy: &g.color_copy, depth_copy: &g.depth_copy, msaa_resolve: g.msaa_depth_bg.as_ref().map(|bg| (&self.post, bg, &g.depth_copy_v)), half_copy: g.half_copy_bg.as_ref().map(|bg| (&self.post, bg, &g.color_copy_v, &g.depth_copy_v)) });
                         crate::passes::scene::record(&mut enc, sc, &res, (cv, rv, st), &self.tg.depth, clear, if rep + 1 == reps { tw(Pass::Scene) } else { None }, grab);
                         if use_half {
-                            let full_dep = self.tg.grab.as_ref().map(|g| &g.depth_copy_v).unwrap_or(&self.tg.depth);
+                            let full_dep = self.tg.grab.as_ref().filter(|g| g.half_copy_bg.is_none()).map(|g| &g.depth_copy_v).unwrap_or(&self.tg.depth);
                             let hr = self.half_res.get_or_insert_with(|| crate::passes::half_res::HalfResPass::new(&self.device, &self.queue, self.scene_fmt));
                             let (hcv, hdv) = hr.ensure(&self.device, &self.queue, self.rsize.0, self.rsize.1);
                             {
