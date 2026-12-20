@@ -580,25 +580,25 @@ fn magic_hour_env() -> Env {
 
 fn midnight_env() -> Env {
     Env {
-        // High cool moonlight casting subtle crisp silhouettes while pier lamps & buoys dominate
+        // Subtle cool moonlight so warm pier lamps, hangar bay & buoys dominate
         sun_dir: Vec3::new(0.42, 0.58, 0.70).normalize().into(),
-        sun: [0.16, 0.22, 0.40],
-        hemi_sky: [0.008, 0.016, 0.045],
-        hemi_ground: [0.002, 0.004, 0.008],
+        sun: [0.08, 0.12, 0.24],
+        hemi_sky: [0.004, 0.009, 0.026],
+        hemi_ground: [0.001, 0.002, 0.005],
         shadow: true,
         shadow_half: 22.0,
         shadow_half2: 85.0,
         shadow_half3: 250.0,
         shadow_size: 2048,
-        zenith: [0.001, 0.003, 0.012],
-        horizon: [0.008, 0.016, 0.042],
-        sun_disc: [2.2, 2.6, 3.8],
+        zenith: [0.0008, 0.002, 0.009],
+        horizon: [0.005, 0.011, 0.030],
+        sun_disc: [1.4, 1.8, 2.8],
         sun_visible: 1.0,
-        cloud: [0.03, 0.05, 0.10],
-        cover: 0.24,
+        cloud: [0.02, 0.04, 0.08],
+        cover: 0.22,
         fog_mode: 2,
-        fog: [0.003, 0.006, 0.016],
-        fog_a: 0.00145,
+        fog: [0.002, 0.004, 0.011],
+        fog_a: 0.00135,
         ..Env::default()
     }
 }
@@ -630,25 +630,25 @@ fn dawn_env() -> Env {
 
 fn midday_env() -> Env {
     Env {
-        // Bright clear high-noon sun revealing Beer-Lambert water depth and underwater caustics
+        // Bright clear high-noon sun with lighter neutral haze (less blue tint)
         sun_dir: Vec3::new(0.24, -0.36, 0.90).normalize().into(),
         sun: [4.20, 4.00, 3.65],
-        hemi_sky: [0.24, 0.34, 0.52],
-        hemi_ground: [0.08, 0.075, 0.060],
+        hemi_sky: [0.30, 0.34, 0.40],
+        hemi_ground: [0.09, 0.082, 0.068],
         shadow: true,
         shadow_half: 22.0,
         shadow_half2: 85.0,
         shadow_half3: 250.0,
         shadow_size: 2048,
-        zenith: [0.055, 0.16, 0.44],
-        horizon: [0.42, 0.56, 0.74],
+        zenith: [0.08, 0.19, 0.42],
+        horizon: [0.50, 0.58, 0.66],
         sun_disc: [18.0, 17.0, 15.0],
         sun_visible: 1.0,
-        cloud: [1.10, 1.12, 1.16],
-        cover: 0.32,
+        cloud: [1.10, 1.11, 1.12],
+        cover: 0.30,
         fog_mode: 2,
-        fog: [0.16, 0.24, 0.36],
-        fog_a: 0.00085,
+        fog: [0.22, 0.24, 0.26],
+        fog_a: 0.00038,
         ..Env::default()
     }
 }
@@ -1403,12 +1403,15 @@ impl Demo for DuskHangar {
             self.buoy_mats.push(Mat4::from_scale_rotation_translation(Vec3::ONE, tilt, Vec3::new(x, y, bob_z)));
 
             let beacon_p = Vec3::new(x, y, bob_z + 0.90);
-            let col = if row == 0 { [0.16, 0.78, 1.0] } else { [1.0, 0.30, 0.12] };
-            self.lights.push(Light { pos: beacon_p.into(), color: col, intensity: 8.5, range: 11.5, spot: None, shadow: false });
+            if lamps_on {
+                let col = if row == 0 { [0.16, 0.78, 1.0] } else { [1.0, 0.30, 0.12] };
+                self.lights.push(Light { pos: beacon_p.into(), color: col, intensity: 8.5, range: 11.5, spot: None, shadow: false });
+            }
             self.mark_mats.push(Mat4::from_scale_rotation_translation(Vec3::splat(0.095), Quat::IDENTITY, beacon_p));
         }
 
         // 4) 4 shadowed sweeping searchlights mounted on `portable_searchlight` 3D fixtures
+        if lamps_on {
         for s in 0..N_SPOTS {
             let pos = match s {
                 0 => Vec3::new(-9.0, 17.45, 6.18),
@@ -1432,6 +1435,7 @@ impl Demo for DuskHangar {
                 shadow: true,
             });
             self.mark_mats.push(Mat4::from_scale_rotation_translation(Vec3::splat(0.085), Quat::IDENTITY, pos + dir_n * 0.14));
+        }
         }
 
         r.set_lights(&self.lights);
