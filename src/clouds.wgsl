@@ -99,6 +99,13 @@ fn fs_march(i: VO) -> MO {
   let dir = view_dir(i.ndc);
   let ro = c.cam.xyz;
   let maxd = c.cfg.z; let base = c.layer.x; let top = c.layer.y;
+  // Immediate horizon early-out: rays below horizontal from below the cloud base never hit clouds.
+  if (ro.z < base && dir.z <= 0.001) {
+    var o: MO;
+    o.col = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    o.dep = vec4<f32>(0.0, 0.0, 1e9, 0.0);
+    return o;
+  }
   var t0 = 0.0; var t1 = 0.0;
   if (ro.z > base && ro.z < top) {
     if (dir.z > 1e-5) { t1 = (top - ro.z) / dir.z; } else if (dir.z < -1e-5) { t1 = (base - ro.z) / dir.z; } else { t1 = maxd; }

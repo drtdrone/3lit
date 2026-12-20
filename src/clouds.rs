@@ -11,7 +11,7 @@ pub struct CloudU {
 
 struct Tier { div: u32, steps: f32, lsteps: f32 }
 fn tier(q: &str) -> Option<Tier> {
-    match q { "medium" => Some(Tier { div: 4, steps: 32.0, lsteps: 2.0 }), "high" => Some(Tier { div: 2, steps: 48.0, lsteps: 4.0 }), "native" => Some(Tier { div: 2, steps: 64.0, lsteps: 6.0 }), _ => None }
+    match q { "medium" => Some(Tier { div: 4, steps: 32.0, lsteps: 2.0 }), "high" => Some(Tier { div: 2, steps: 36.0, lsteps: 3.0 }), "native" => Some(Tier { div: 2, steps: 64.0, lsteps: 6.0 }), _ => None }
 }
 const BASE: f32 = 1000.0;
 const THICK: f32 = 550.0;

@@ -5,13 +5,13 @@
 use crate::render::{SceneGpu, P_CUT};
 
 /// sun = (cascade size, cascade count 1..=3, update bitmask) when sun shadows are on; spot tiles follow in the row below (sc.spots of them).
-/// `sun_pipes` = (opaque depth-only, alpha-cut/dithered, tile depth-clear); `spot` = (opaque depth-only, alpha-cut/dithered, bind group).
+/// `sun_pipes` = (opaque depth-only, alpha-cut/dithered, tile depth-clear); `spot` = (opaque depth-only, alpha-cut/dithered, bind group, update bitmask).
 pub(crate) fn record(
     enc: &mut wgpu::CommandEncoder,
     sc: &SceneGpu,
     sun: Option<(u32, u32, u8)>,
     sun_pipes: (&wgpu::RenderPipeline, &wgpu::RenderPipeline, &wgpu::RenderPipeline),
-    spot: (&wgpu::RenderPipeline, &wgpu::RenderPipeline, &wgpu::BindGroup),
+    spot: (&wgpu::RenderPipeline, &wgpu::RenderPipeline, &wgpu::BindGroup, u32),
     clear_all: bool,
     ts: Option<wgpu::RenderPassTimestampWrites>,
 ) {
@@ -46,6 +46,7 @@ pub(crate) fn record(
     // Spot tiles: row below the sun cascades (at y = sun cascade size; 1 when sun shadows are off)
     let (t, y0) = (sc.spot_t, sc.spot_y);
     for k in 0..sc.spots {
+        if (spot.3 & (1u32 << k)) == 0 { continue; }
         rp.set_viewport((t * k) as f32, y0 as f32, t as f32, t as f32, 0.0, 1.0);
         rp.set_scissor_rect(t * k, y0, t, t);
         if !clear_all {

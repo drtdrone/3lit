@@ -49,6 +49,8 @@ pub struct Grass {
     /// Baked center (cell index). Differs from Some while waiting for the next bake
     bare_at: Option<(i32, i32)>,
     bare_want: (i32, i32),
+    /// True when the shader extension defines no `ext_bare` mask (bake always returns 0 -> skip entirely)
+    bare_disabled: bool,
 }
 
 
@@ -136,7 +138,12 @@ impl Grass {
             vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_bare"), compilation_options: Default::default(), buffers: &[] },
             fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_bare"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
             primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview_mask: None, cache: None });
-        Some(Self { pipe, bg, buf, vb, ib, nidx: idx.len() as u32, u, tm, n, full, ground, hm, draws: Vec::with_capacity(MAX_TILES), bare_pipe, bare_bg, bare_buf, bare_view, bare_at: None, bare_want: (0, 0) })
+        Some(Self { pipe, bg, buf, vb, ib, nidx: idx.len() as u32, u, tm, n, full, ground, hm, draws: Vec::with_capacity(MAX_TILES), bare_pipe, bare_bg, bare_buf, bare_view, bare_at: None, bare_want: (0, 0), bare_disabled: false })
+    }
+
+    /// Disable the `grass-bare` mask bake pass when no `ShaderExt` is active (`DEFAULT_HOOKS::ext_bare` always returns 0).
+    pub fn set_bare_disabled(&mut self, disabled: bool) {
+        self.bare_disabled = disabled;
     }
 
     /// Ground height (Y-up axes x, z -> y). With a heightmap, bilinear as in the shader
@@ -190,10 +197,10 @@ impl Grass {
     }
 
     /// Before the scene pass: rebake the bare ground map if it does not match the current cell. frame_bg = frame value group (including extension resources, image). After a bake, its values go into the shader values
-    /// The bare ground map must be rebaked this frame (center cell changed)
-    pub fn needs_bake(&self) -> bool { self.bare_at != Some(self.bare_want) }
+    /// The bare ground map must be rebaked this frame (center cell changed and grass is actually visible)
+    pub fn needs_bake(&self) -> bool { !self.bare_disabled && !self.draws.is_empty() && self.bare_at != Some(self.bare_want) }
     pub fn bake(&mut self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, frame_bg: &wgpu::BindGroup, ts: Option<wgpu::RenderPassTimestampWrites>) {
-        if self.bare_at == Some(self.bare_want) { return; }
+        if !self.needs_bake() { return; }
         let c = self.bare_want;
         let o = [c.0 as f32 * BARE_STEP - BARE_M / 2.0, c.1 as f32 * BARE_STEP - BARE_M / 2.0, BARE_M, BARE_PX as f32];
         queue.write_buffer(&self.bare_buf, 0, bytemuck::cast_slice(&o));

@@ -843,7 +843,18 @@ impl Renderer {
     pub fn set_grass(&mut self, field: Option<&crate::scene::GrassField>) {
         let outdoor = self.scene.as_ref().is_some_and(|s| s.outdoor);
         let msaa = if self.quality.msaa { MSAA } else { 1 };
-        self.grass = match (outdoor, field) { (true, Some(f)) => crate::grass::Grass::new(&self.device, &self.queue, f, self.quality.name, &self.frame_bgl, self.scene_fmt, msaa, DEPTH, &self.shader_src), _ => None };
+        self.grass = match (outdoor, field) {
+            (true, Some(f)) => {
+                let mut g = crate::grass::Grass::new(&self.device, &self.queue, f, self.quality.name, &self.frame_bgl, self.scene_fmt, msaa, DEPTH, &self.shader_src);
+                if let Some(gr) = g.as_mut() {
+                    if self.shader_src.contains("fn ext_bare(p: vec2<f32>, fw: f32) -> f32 { return 0.0; }") {
+                        gr.set_bare_disabled(true);
+                    }
+                }
+                g
+            }
+            _ => None,
+        };
         if self.diag.verbose { println!("grass: {}", if self.grass.is_some() { "on" } else { "off" }); }
     }
     /// Enable volumetric clouds (after scene upload). Disabled if there is no noise (None, coverage 0), quality tier low, or indoor
@@ -1693,7 +1704,13 @@ impl Renderer {
                     let inv = 2.0 / (*sz as f32).max(1.0);
                     [*h1 * inv, *h2 * inv, *h3 * inv]
                 });
-                let drawn = crate::cull::visibility::select(&mut sc.parts, &mut sc.scratch, &crate::cull::visibility::Params { eye: v.eye, planes, shadow: [shadow_vp.is_some(), shadow_vp2.is_some(), shadow_vp3.is_some()], shadow_texel, shadow_lod: self.quality.shadow_lod, shape_lod: self.quality.shape_lod, spots: sc.spots as usize, cull: self.cull, kpx, lod_px: self.lod_px, px_cull: cpx });
+                // Time-sliced spot shadows: update all on first frame, then alternate even/odd spot tiles (2 spots per frame)
+                let spot_mask: u32 = if clear_all_shadows || sc.spots <= 2 {
+                    (1u32 << sc.spots.min(31)) - 1
+                } else {
+                    (0..sc.spots).fold(0u32, |m, k| if ((k as u64) & 1) == ((self.frame_n as u64) & 1) { m | (1u32 << k) } else { m })
+                };
+                let drawn = crate::cull::visibility::select(&mut sc.parts, &mut sc.scratch, &crate::cull::visibility::Params { eye: v.eye, planes, shadow: [shadow_vp.is_some(), shadow_vp2.is_some(), shadow_vp3.is_some()], shadow_texel, shadow_lod: self.quality.shadow_lod, shape_lod: self.quality.shape_lod, spots: sc.spots as usize, spot_mask, cull: self.cull, kpx, lod_px: self.lod_px, px_cull: cpx });
                 self.drawn = drawn;
                 if self.diag.part_stats && { static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 120 == 0 } { // Diagnostics: parts with many visible instances
                     let mut v: Vec<(u32, u64, &str)> = sc.parts.iter().filter(|p| p.show).map(|p| { let n: u32 = (0..p.lod_err.len()).map(|l| p.vis[l][0].1).sum(); let t: u64 = (0..p.lod_err.len()).map(|l| p.lod_tris[l] * p.vis[l][0].1 as u64).sum(); (n, t, p.name.as_str()) }).collect();
@@ -1718,7 +1735,7 @@ impl Renderer {
                         let sh_mask = 1u8 | if upd_c1 { 2u8 } else { 0u8 } | if upd_c2 { 4u8 } else { 0u8 };
                         let sun = sc.shadow.as_ref().map(|(_, size, _, _, h2, h3)| (*size, if *h3 > 0.0 { 3 } else if *h2 > 0.0 { 2 } else { 1 }, sh_mask));
                         if sun.is_some() || sc.spots > 0 {
-                            crate::passes::shadow::record(&mut enc, sc, sun, (&self.shadow_opaque_pipe, &self.shadow_pipe, &self.shadow_clear_pipe), (&self.spot_opaque_pipe, &self.spot_pipe, &self.spot_bg), clear_all_shadows, tw(Pass::Shadow));
+                            crate::passes::shadow::record(&mut enc, sc, sun, (&self.shadow_opaque_pipe, &self.shadow_pipe, &self.shadow_clear_pipe), (&self.spot_opaque_pipe, &self.spot_pipe, &self.spot_bg, spot_mask), clear_all_shadows, tw(Pass::Shadow));
                             sc.shadow_init = true;
                         } }
                     Pass::GrassBake => {

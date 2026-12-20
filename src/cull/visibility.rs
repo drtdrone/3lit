@@ -19,6 +19,8 @@ pub(crate) struct Params {
     pub shape_lod: bool,
     /// Spot shadow views in use (views 4..4 + spots)
     pub spots: usize,
+    /// Bitmask of spot shadow tiles updated this frame (allows time-slicing)
+    pub spot_mask: u32,
     /// Culling on (when off, single-LOD parts use the original buffer as is)
     pub cull: bool,
     /// Screen height in pixels / (2 tan(fov/2)): world length / distance -> pixels
@@ -162,7 +164,7 @@ pub(crate) fn select(parts: &mut [PartGpu], scratch: &mut Vec<[f32; 20]>, q: &Pa
         let n = data.len() as u32;
         for k in 0..crate::render::VIEWS {
             // If there is no such LOD level, leave the entry empty (not drawn)
-            if (k == 2 && !q.shadow[1]) || (k == 3 && !q.shadow[2]) || (k >= 4 && k - 4 >= q.spots) || (k >= 1 && !*cast) { for l in 0..nlev { vis[l][k] = (0, 0, false); } continue; }
+            if (k == 2 && !q.shadow[1]) || (k == 3 && !q.shadow[2]) || (k >= 4 && (k - 4 >= q.spots || (q.spot_mask & (1u32 << (k - 4))) == 0)) || (k >= 1 && !*cast) { for l in 0..nlev { vis[l][k] = (0, 0, false); } continue; }
             if (!q.cull && nlev == 1 && !*moving) || (k == 1 && !q.shadow[0]) { vis[0][k] = (0, n, true); for l in 1..nlev { vis[l][k] = (0, 0, false); } continue; }
             let sh_texel = if (1..=3).contains(&k) { q.shadow_texel[k - 1] } else { 0.0 };
             let up = if k == 0 { 0 } else { q.shadow_lod[(k - 1).min(3)] as usize };
@@ -323,7 +325,7 @@ mod tests {
         let sun = Mat4::look_at_rh(eye + Vec3::new(300.0, 200.0, 800.0), eye, Vec3::Z);
         for (c, h) in [(1, 60.0f32), (2, 250.0), (3, 1200.0)] { planes[c] = frustum(&(Mat4::orthographic_rh(-h, h, -h, h, 0.0, 3000.0) * sun), true); }
         planes[4] = frustum(&(Mat4::perspective_rh(1.0, 1.0, 0.5, 200.0) * Mat4::look_at_rh(eye + Vec3::new(0.0, 0.0, 30.0), eye + Vec3::new(50.0, 0.0, 0.0), Vec3::Z)), true);
-        Params { eye, planes, shadow: [true; 3], shadow_texel: [0.05, 0.3, 1.2], shadow_lod: [0, 1, 1, 1], shape_lod, spots: 1, cull: true, kpx: 720.0 / (2.0 * 0.6f32.tan()), lod_px: 1.0, px_cull: 1.0 }
+        Params { eye, planes, shadow: [true; 3], shadow_texel: [0.05, 0.3, 1.2], shadow_lod: [0, 1, 1, 1], shape_lod, spots: 1, spot_mask: u32::MAX, cull: true, kpx: 720.0 / (2.0 * 0.6f32.tan()), lod_px: 1.0, px_cull: 1.0 }
     }
 
     /// Per view and level: sorted instance ids
