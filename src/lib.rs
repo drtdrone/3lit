@@ -17,6 +17,7 @@ pub mod render;
 pub mod overlay;
 pub mod particles;
 pub mod lightpoints;
+pub mod lightpools;
 pub mod scene;
 pub mod skin;
 pub mod world;

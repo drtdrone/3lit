@@ -1,4 +1,4 @@
-//! Scene pass: sky -> opaque (pipelines in material-kind order) -> alpha-cut materials (depth pre-pass -> equal depth only) -> grass and cloud composite -> blended and additive materials (far to near) -> GPU particles.
+//! Scene pass: sky -> opaque (pipelines in material-kind order) -> alpha-cut materials (depth pre-pass -> equal depth only) -> grass and cloud composite -> light pools -> blended and additive materials (far to near) -> GPU particles.
 //! With scene copy (grab) on, the pass is split after the grass and cloud composite, color and depth are copied, then drawing continues:
 //! blended materials (water refraction and thickness, heat haze) read the copy in group(2). With it off, a single pass is kept (depth is not stored out of tile memory).
 use crate::render::{Draw, SceneGpu, P_BLEND, P_CUT};
@@ -24,6 +24,8 @@ pub(crate) struct Res<'a> {
     pub particles: Option<&'a crate::particles::Particles>,
     /// Light points, drawn after particles
     pub points: Option<&'a crate::lightpoints::LightPoints>,
+    /// Light pools and the glow channel gains (batches on a channel at 0 are skipped), drawn after grass and clouds
+    pub pools: Option<(&'a crate::lightpools::LightPools, &'a [[f32; 4]; 4])>,
     /// When true, half-res mist particles are skipped here and rendered in the half-res bilateral upsample pass
     pub half_res_mist: bool,
 }
@@ -126,6 +128,7 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
     if let Some(g) = r.grass { g.draw(&mut rp); cur = usize::MAX; }
     if let Some(cl) = r.clouds { cl.composite(&mut rp); cur = usize::MAX; }
     rp.set_bind_group(0, &sc.frame_bg, &[]);
+    if let Some((p, glow)) = r.pools { p.draw(&mut rp, glow); cur = usize::MAX; }
     rp.set_bind_group(2, r.scene_bg, &[]);
     if let Some(g) = &grab {
         drop(rp);

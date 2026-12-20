@@ -279,6 +279,7 @@ pub struct Renderer {
     /// GPU particle systems (src/particles.rs), independent of the scene
     particles: crate::particles::Particles,
     points: crate::lightpoints::LightPoints,
+    pools: crate::lightpools::LightPools,
     /// Previous frame's main camera view-projection (for particle scene depth-buffer collision)
     prev_vp: Option<Mat4>,
     /// Water shader values: (time s, wind x, wind y \[m/s, ENU\]) — set by the caller every frame
@@ -781,7 +782,7 @@ impl Renderer {
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.half_res_scene_copy, opt.tune.post.active(), &mut post, &refl_dummy_v);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, shadow_opaque_pipe, shadow_clear_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -1519,6 +1520,15 @@ impl Renderer {
     /// Returns false for an unknown batch or a range past its end
     pub fn update_light_point_intensity(&mut self, id: crate::lightpoints::LightPointsId, offset: u32, v: &[f32]) -> bool { self.points.set_intensity(&self.queue, id, offset, v) }
     pub fn remove_light_points(&mut self, id: crate::lightpoints::LightPointsId) { self.points.remove(id); }
+    /// Adds a batch of light pools (see `lightpools`) on glow channel `ch` (0 = none). While `set_glow_gain(ch, 0.0)` the batch is not drawn.
+    /// Batches stay across `set_scene`; remove them with `remove_light_pools`
+    pub fn add_light_pools(&mut self, pools: &[crate::lightpools::LightPool], ch: u8) -> crate::lightpools::LightPoolsId {
+        self.pools.add(&self.device, &self.frame_bgl, &self.shader_src, self.kit.format, self.kit.msaa, DEPTH, pools, ch)
+    }
+    /// Intensity of pools `offset..offset + v.len()` of a batch from the next frame (1 = as added).
+    /// False for an unknown batch or a range past its end (nothing changes)
+    pub fn update_light_pool_intensity(&mut self, id: crate::lightpools::LightPoolsId, offset: u32, v: &[f32]) -> bool { self.pools.set_intensity(&self.queue, id, offset, v) }
+    pub fn remove_light_pools(&mut self, id: crate::lightpools::LightPoolsId) { self.pools.remove(id); }
     /// Spawns particles (taken in at the next frame)
     pub fn emit_particles(&mut self, id: crate::particles::ParticlesId, spawns: &[crate::particles::Spawn]) { self.particles.emit(id, spawns); }
     /// Collision planes of a system (walls, facades; up to particles::MAX_PLANES with the floor)
@@ -1879,7 +1889,7 @@ impl Renderer {
                             match &self.tg.ms_u { Some(m) => (m.clone(), Some(single_u)), None => (single_u, None) }
                         });
                         let use_half = self.tune.half_res_mist && self.particles.has_half_res();
-                        let res = crate::passes::scene::Res { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, disp_pipes: &self.disp_pipes, disp_target: disp_u.as_ref().map(|(c, r)| (c, r.as_ref())), sky: &self.sky_pipe, grass: self.grass.as_ref(), clouds: self.clouds.as_ref(), cut_pre: self.cut_pre, front_to_back: self.tune.front_to_back, scene_bg: &self.tg.scene_bg, particles: (!self.particles.is_empty()).then_some(&self.particles), points: (!self.points.is_empty()).then_some(&self.points), half_res_mist: use_half };
+                        let res = crate::passes::scene::Res { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, disp_pipes: &self.disp_pipes, disp_target: disp_u.as_ref().map(|(c, r)| (c, r.as_ref())), sky: &self.sky_pipe, grass: self.grass.as_ref(), clouds: self.clouds.as_ref(), cut_pre: self.cut_pre, front_to_back: self.tune.front_to_back, scene_bg: &self.tg.scene_bg, particles: (!self.particles.is_empty()).then_some(&self.particles), points: (!self.points.is_empty()).then_some(&self.points), pools: (!self.pools.is_dark(&self.glow)).then_some((&self.pools, &self.glow)), half_res_mist: use_half };
                         let grab = self.tg.grab.as_ref().map(|g| crate::passes::scene::Grab { color: &g.color, depth: &g.depth, color_copy: &g.color_copy, depth_copy: &g.depth_copy, msaa_resolve: g.msaa_depth_bg.as_ref().map(|bg| (&self.post, bg, &g.depth_copy_v)), half_copy: g.half_copy_bg.as_ref().map(|bg| (&self.post, bg, &g.color_copy_v, &g.depth_copy_v)) });
                         crate::passes::scene::record(&mut enc, sc, &res, (cv, rv, st), &self.tg.depth, clear, if rep + 1 == reps { tw(Pass::Scene) } else { None }, grab);
                         if use_half {
