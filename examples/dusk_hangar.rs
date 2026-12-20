@@ -630,25 +630,25 @@ fn dawn_env() -> Env {
 
 fn midday_env() -> Env {
     Env {
-        // Bright clear high-noon sun with lighter neutral haze (less blue tint)
-        sun_dir: Vec3::new(0.24, -0.36, 0.90).normalize().into(),
-        sun: [4.20, 4.00, 3.65],
-        hemi_sky: [0.30, 0.34, 0.40],
-        hemi_ground: [0.09, 0.082, 0.068],
+        // Clear deep-blue midday sky with a blazing sun high over the right treeline
+        sun_dir: Vec3::new(0.42, 0.68, 0.60).normalize().into(),
+        sun: [5.40, 4.95, 4.10],
+        hemi_sky: [0.22, 0.34, 0.56],
+        hemi_ground: [0.10, 0.09, 0.072],
         shadow: true,
         shadow_half: 22.0,
         shadow_half2: 85.0,
         shadow_half3: 250.0,
         shadow_size: 2048,
-        zenith: [0.08, 0.19, 0.42],
-        horizon: [0.50, 0.58, 0.66],
-        sun_disc: [18.0, 17.0, 15.0],
+        zenith: [0.012, 0.065, 0.42],
+        horizon: [0.08, 0.28, 0.72],
+        sun_disc: [14.0, 12.0, 8.2],
         sun_visible: 1.0,
-        cloud: [1.10, 1.11, 1.12],
-        cover: 0.30,
+        cloud: [1.10, 1.12, 1.15],
+        cover: 0.08,
         fog_mode: 2,
-        fog: [0.22, 0.24, 0.26],
-        fog_a: 0.00038,
+        fog: [0.16, 0.26, 0.42],
+        fog_a: 0.00024,
         ..Env::default()
     }
 }
@@ -1352,7 +1352,6 @@ impl Demo for DuskHangar {
 
     fn update(&mut self, r: &mut Renderer, _t_wall: f32) -> View {
         let t = self.frame_k as f32 * DT;
-        r.water = [t, 2.6, 1.1];
         // Switch Dusk -> Midnight -> Dawn -> Midday once per 18 s camera turn (4x loop = 72 s); no mid-turn stepping.
         // Keep --bench-segments fixed at Dusk.
         if !self.cfg.bench_segments {
