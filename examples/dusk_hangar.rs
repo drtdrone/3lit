@@ -24,7 +24,7 @@ use trilit::axes::Y_UP_TO_ENU;
 use trilit::overlay::{Draw, Frame, TexId, TexWrite, Vertex as OvVertex};
 use trilit::particles::{Forces, Look, ParticlesId, Spawn};
 use trilit::render::{Options, Post, Renderer, ToneMap, View, NPASS, PASSES};
-use trilit::scene::{CloudNoise, Env, GrassField, GrassMask, Image, Light, Material, Part, Prim, Probe, Scene, Spot, Vertex};
+use trilit::scene::{CloudNoise, Env, GrassField, GrassMask, Image, ImpBake, ImpVar, Light, Material, Part, Prim, Probe, Scene, Spot, Vertex};
 use trilit::skin::{pack_skin_ext, Channel, ChannelPath, Clip, Interp, JointNode, Skin};
 use trilit::world::PartId;
 
@@ -1000,6 +1000,76 @@ impl Demo for DuskHangar {
             ],
             true,
         );
+        // Bake a GPU octahedral impostor atlas for distant `oak_tall` trees (> ~90 m away) so far hillside trees
+        // drop from 37,800 triangles each to a single 2-triangle billboard card with smooth cross-fading.
+        if let Some(oak_part) = sc.parts.iter_mut().find(|p| p.name == "oak_1") {
+            if oak_part.prims.len() >= 2 {
+                if let (Some(bark_img), Some(leaf_img)) = (oak_part.prims[0].mat.image, oak_part.prims[1].mat.image) {
+                    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+                    for pr in &oak_part.prims {
+                        for v in &pr.verts {
+                            let q = Vec3::from(v.pos);
+                            lo = lo.min(q);
+                            hi = hi.max(q);
+                        }
+                    }
+                    let cy = 0.5 * (lo.z + hi.z);
+                    let half = (hi.x.abs().max(lo.x.abs()).max(hi.y.abs()).max(lo.y.abs()).max((hi.z - lo.z) * 0.5)).max(1.0) * 1.04;
+                    let atlas = sc.images.len();
+                    sc.images.push(Image { w: 0, h: 0, rgba: vec![] });
+                    let wood = (oak_part.prims[0].verts.clone(), oak_part.prims[0].idx.clone());
+                    let leaf = (oak_part.prims[1].verts.clone(), oak_part.prims[1].idx.clone());
+                    sc.imp_bakes.push(ImpBake {
+                        name: "oak_tall".into(),
+                        vars: vec![ImpVar { wood, leaf, half, cy }],
+                        bark: bark_img,
+                        leaf: leaf_img,
+                        out: atlas,
+                    });
+                    // Cross-fade when tree frame spans ~110 px on screen (keeps foreground trees 3D, switches far hillside to impostors)
+                    let imp_px = 110.0;
+                    let fade = 0.20;
+                    let e_sw = 2.0 * half / imp_px;
+                    let swap = [e_sw, fade];
+                    oak_part.prims[0].mat.mode = 2;
+                    oak_part.prims[0].mat.cut = 0.001;
+                    oak_part.prims[0].mat.swap = swap;
+                    oak_part.prims[1].mat.mode = 1;
+                    oak_part.prims[1].mat.swap = swap;
+                    oak_part.lods = vec![(0.5 * e_sw, vec![vec![], vec![]])];
+                    let qv = |x: f32, y: f32, k: f32| Vertex {
+                        pos: [k * half, k * half, cy + k * half],
+                        nrm: [0.0, 0.0, 1.0],
+                        uv: [x, y],
+                        col: [1.0; 4],
+                        ext: [0.0; 4],
+                    };
+                    let quad = vec![qv(-0.5, -0.5, -1.0), qv(0.5, -0.5, 1.0), qv(0.5, 0.5, 1.0), qv(-0.5, 0.5, -1.0)];
+                    let bb_mat = Material {
+                        base: [1.0; 4],
+                        image: Some(atlas),
+                        cut: 0.45,
+                        double: true,
+                        mode: 4,
+                        swap,
+                        imp: [half, cy, 0.0, 0.0],
+                        no_cast: true,
+                        ..Default::default()
+                    };
+                    let bb_insts = oak_part.instances.clone();
+                    let bb_cols = oak_part.icol.clone();
+                    sc.parts.push(Part {
+                        name: "oak_1-billboard".into(),
+                        prims: vec![Prim { verts: quad, idx: vec![], mat: bb_mat }],
+                        instances: bb_insts,
+                        icol: bb_cols,
+                        lods: vec![(0.5 * e_sw * (1.0 - fade) * 0.6, vec![vec![0, 1, 2, 0, 2, 3]])],
+                        lod_auto: false,
+                        lod_shape: 0,
+                    });
+                }
+            }
+        }
 
         // 11. Three Complete Windsock Masts + GPU-Skinned Swaying Aviation Windsocks
         let (mv_apron, mi_apron) = windsock_mast_mesh(5.40);
