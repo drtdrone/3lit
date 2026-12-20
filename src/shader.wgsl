@@ -994,15 +994,37 @@ fn lake_g(p: vec2<f32>) -> vec2<f32> {
     vec2<f32>(21.774730, 5.1),
   );
   let s = fr.water.w;
+  let t = fr.water.x;
+  // Two-scale domain warp + wind-gust envelopes break up straight parallel wave stripes into short-crested groups
+  let wuv1 = p * 0.11 + vec2<f32>(t * 0.035, -t * 0.025);
+  let wuv2 = p * 0.27 + vec2<f32>(-t * 0.06, t * 0.045) + vec2<f32>(5.2, 13.7);
+  let wx = (vnoise(wuv1) - 0.5) * 2.4 + (vnoise(wuv2) - 0.5) * 0.9;
+  let wy = (vnoise(wuv1 + vec2<f32>(17.3, 9.2)) - 0.5) * 2.4 + (vnoise(wuv2 + vec2<f32>(3.1, 21.4)) - 0.5) * 0.9;
+  let gust = vnoise(p * 0.065 - d0 * (t * 0.22));
+  let pw = p + vec2<f32>(wx, wy);
   var g = vec2<f32>(0.0);
   for (var k = 0; k < 4; k++) {
     let l = ls[k];
     let d = vec2<f32>(d0.x * l.y - d0.y * l.z, d0.x * l.z + d0.y * l.y);
-    let ph = l.x * dot(d, p);
+    let pk = pw + vec2<f32>(wy, -wx) * (0.35 * f32(k));
+    let ph = l.x * dot(d, pk);
     let aa = clamp(1.0 - fwidth(ph) / 1.2, 0.0, 1.0);
-    g += aa * l.w * s * cos(ph - op[k].x * fr.water.x + op[k].y) * d;
+    let env_uv = p * (0.16 + 0.10 * f32(k)) - d * (t * (0.18 + 0.06 * f32(k))) + vec2<f32>(f32(k) * 11.7, f32(k) * 5.3);
+    let env = mix(0.30, 1.45, vnoise(env_uv)) * mix(0.70, 1.30, gust);
+    g += aa * l.w * s * env * cos(ph - op[k].x * t + op[k].y) * d;
     w_lost += l.w * l.w * 0.5 * s * s * (1.0 - aa * aa);
   }
+  // Subtle non-periodic scrolling noise gradient so even grazing angles show organic broken ripples
+  let nuv = p * 0.55 - d0 * (t * 0.28);
+  let nuv2 = p * 1.15 + vec2<f32>(d0.y, -d0.x) * (t * 0.22) + vec2<f32>(7.4, 2.9);
+  let aa_n = clamp(1.0 - fwidth(nuv.x) / 0.45, 0.0, 1.0);
+  let aa_n2 = clamp(1.0 - fwidth(nuv2.x) / 0.45, 0.0, 1.0);
+  let eps = 0.08;
+  let ng1 = vec2<f32>(vnoise(nuv + vec2<f32>(eps, 0.0)) - vnoise(nuv - vec2<f32>(eps, 0.0)),
+                      vnoise(nuv + vec2<f32>(0.0, eps)) - vnoise(nuv - vec2<f32>(0.0, eps))) * (0.5 / eps);
+  let ng2 = vec2<f32>(vnoise(nuv2 + vec2<f32>(eps, 0.0)) - vnoise(nuv2 - vec2<f32>(eps, 0.0)),
+                      vnoise(nuv2 + vec2<f32>(0.0, eps)) - vnoise(nuv2 - vec2<f32>(0.0, eps))) * (0.5 / eps);
+  g += (ng1 * (0.28 * aa_n) + ng2 * (0.16 * aa_n2)) * s * mix(0.65, 1.35, gust);
   return g;
 }
 fn rip(p: vec2<f32>) -> vec2<f32> {
