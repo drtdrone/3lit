@@ -522,8 +522,9 @@ fn night_moon(c: vec3<f32>, d: vec3<f32>, px: f32) -> vec3<f32> {
   let mc = dot(d, md);
   let cos_a = sqrt(1.0 - ms * ms);
   let air = fr.night[10].w > 0.5;
-  // outside the disc and its glow (the glow reaches about 3°)
-  if (mc < min(cos_a - 2.0 * px, select(cos_a - 2.0 * px, 0.9986, air))) { return c; }
+  // outside the disc and its glow (smoothly fades to zero by ~10°)
+  let glow_cut = 0.985;
+  if (mc < min(cos_a - 2.0 * px, select(cos_a - 2.0 * px, glow_cut, air))) { return c; }
   var k = fr.night[7].w;
   if (air) { k *= smoothstep(-0.01, 0.0, d.z); }
   let sd = fr.night[9].xyz;
@@ -565,7 +566,9 @@ fn night_moon(c: vec3<f32>, d: vec3<f32>, px: f32) -> vec3<f32> {
   }
   if (!air) { return col; }
   let g = max(mc, 0.0);
-  return col + fr.night[8].rgb * k * smoothstep(-0.01, 0.0, md.z) * fr.night[9].w * (pow(g, 6000.0) * 0.12 + pow(g, 400.0) * 0.035);
+  let g_fade = smoothstep(glow_cut, 0.9986, mc);
+  let glow = (pow(g, 6000.0) * 0.12 + pow(g, 400.0) * 0.035) * g_fade;
+  return col + fr.night[8].rgb * k * smoothstep(-0.01, 0.0, md.z) * fr.night[9].w * glow;
 }
 
 /// What a glossy surface at p reflects along R (unit): `sky` (the caller's sky radiance for R) or, for rays going down when
