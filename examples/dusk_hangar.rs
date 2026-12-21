@@ -17,7 +17,8 @@
 //!
 //! Feature toggles for A/B comparison:
 //!   --quality <auto|low|medium|high|native>
-//!   --no-clusters   --no-ibl   --no-post   --no-bloom   --no-fxaa   --no-skin   --no-sort   --msaa
+//!   --no-clusters   --no-ibl   --no-post   --no-bloom   --no-fxaa   --no-skin   --no-sort   --msaa   --no-msaa
+//!   (MSAA follows the quality tier unless --msaa or --no-msaa is given; Metal leaves it off by default)
 #[allow(dead_code)]
 mod common;
 use common::*;
@@ -51,7 +52,8 @@ struct Cfg {
     fxaa: bool,
     skin: bool,
     sort: bool,
-    msaa: bool,
+    /// None = quality tier default
+    msaa: Option<bool>,
     quality: String,
     bench_segments: bool,
     size: (u32, u32),
@@ -72,7 +74,7 @@ fn parse_cfg() -> Cfg {
         fxaa: true,
         skin: true,
         sort: true,
-        msaa: false,
+        msaa: None,
         quality: "high".into(),
         bench_segments: false,
         size: (1280, 720),
@@ -93,7 +95,8 @@ fn parse_cfg() -> Cfg {
             "--no-fxaa" => c.fxaa = false,
             "--no-skin" => c.skin = false,
             "--no-sort" => c.sort = false,
-            "--msaa" => c.msaa = true,
+            "--msaa" => c.msaa = Some(true),
+            "--no-msaa" => c.msaa = Some(false),
             "--quality" => {
                 if let Some(q) = it.next() {
                     c.quality = q;
@@ -780,7 +783,7 @@ impl Demo for DuskHangar {
         opt.tune.front_to_back = true;
         opt.tune.half_res_mist = true;
         opt.tune.half_res_scene_copy = true;
-        if self.cfg.msaa { opt.tune.msaa = Some(true); }
+        if self.cfg.msaa.is_some() { opt.tune.msaa = self.cfg.msaa; }
         if self.cfg.post {
             opt.tune.post = Post {
                 tone_map: ToneMap::Agx,
@@ -1684,7 +1687,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         println!("dusk_hangar benchmark ({}x{}, clusters={}, ibl={}, post={}, bloom={}, fxaa={}, skin={}, sort={}, msaa={}) | {}",
-            cfg.size.0, cfg.size.1, cfg.clusters, cfg.ibl, cfg.post, cfg.bloom, cfg.fxaa, cfg.skin, cfg.sort, cfg.msaa, r.info);
+            cfg.size.0, cfg.size.1, cfg.clusters, cfg.ibl, cfg.post, cfg.bloom, cfg.fxaa, cfg.skin, cfg.sort, cfg.msaa.map_or("tier", |m| if m { "on" } else { "off" }), r.info);
         summarize("  Segment A (overview 0-6s) ", &mut cpu[0], &mut gpu[0], &psum[0], &pn[0]);
         summarize("  Segment B (pier skim 6-13s)", &mut cpu[1], &mut gpu[1], &psum[1], &pn[1]);
         summarize("  Segment C (hangar 13-18s) ", &mut cpu[2], &mut gpu[2], &psum[2], &pn[2]);
