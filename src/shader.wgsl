@@ -1232,9 +1232,42 @@ fn vnoise(p: vec2<f32>) -> f32 {
   return mix(mix(rh(i), rh(i + vec2<f32>(1.0, 0.0)), f.x), mix(rh(i + vec2<f32>(0.0, 1.0)), rh(i + vec2<f32>(1.0, 1.0)), f.x), f.y);
 }
 // Screen-space reflection of the opaque scene copy (group 2) for a ray from p along unit R (upwards): rgb = scene colour at the
-// hit or the sky at the end of the ray, a = how much to trust it (0 = unknown). Steps are even in screen space, so a far shore costs the same as a near one;
+// hit or at the end of the ray (ssr_end), a = how much to trust it (0 = unknown). Steps are even in screen space, so a far shore costs the same as a near one;
 // the step that goes behind the scene is refined by bisection, and rejected when the ray passed behind something nearer instead
 // of meeting it (a vehicle between the camera and the shore)
+// Reflection smear per screen height of ray length, and its largest half height (screen heights)
+const SSR_SMEAR: f32 = 0.1;
+const SSR_SMEAR_MAX: f32 = 0.035;
+// Scene copy around uv, averaged over an ellipse of half height `rad` (screen heights): ripples smear a mirror image mostly
+// up and down, and the average keeps leaf gaps and tree lines from flipping between leaf and sky every frame. Taps on objects
+// much nearer than the reflected point (depth > dmax) are left out
+fn ssr_smear(uv: vec2<f32>, rad: f32, dmax: f32, dim: vec2<f32>) -> vec3<f32> {
+  var c = textureSampleLevel(t_scene, s_lin, uv, 0.0).rgb;
+  var n = 1.0;
+  let ax = vec2<f32>(0.35 * dim.y / dim.x, 1.0) * rad;
+  for (var k = 0; k < 8; k++) {
+    let f = f32(k) + 0.5;
+    let u = uv + vec2<f32>(cos(f * 2.3999632), sin(f * 2.3999632)) * sqrt(f * 0.125) * ax;
+    if (any(u < vec2<f32>(0.0)) || any(u > vec2<f32>(1.0))) { continue; }
+    if (textureLoad(t_sdepth, min(vec2<i32>(u * dim), vec2<i32>(dim) - 1), 0) > dmax) { continue; }
+    c += textureSampleLevel(t_scene, s_lin, u, 0.0).rgb;
+    n += 1.0;
+  }
+  return c / n;
+}
+// Colour for a ray that met nothing on screen, from the picture at its end (a = start, b = way to the end, depth buffer space):
+// open sky there is what the water mirrors; past the screen edge the edge colour carries on (forest stays forest) for
+// as long as the ray points nearly the way the edge pixel looks. a = 0 when unknown
+fn ssr_end(a: vec3<f32>, b: vec3<f32>, R: vec3<f32>, za: f32, dim: vec2<f32>) -> vec4<f32> {
+  let q = a + b;
+  let uv = clamp(q.xy * vec2<f32>(0.5, -0.5) + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
+  let dirh = fr.inv_vp * vec4<f32>(q.xy, 1.0, 1.0);
+  let k = smoothstep(0.96, 0.995, dot(normalize(dirh.xyz / dirh.w), R));
+  // something much nearer than the ray covers its end
+  let dmax = za + 2.0 * (q.z - za) + 1e-5;
+  if (k <= 0.0 || textureLoad(t_sdepth, min(vec2<i32>(uv * dim), vec2<i32>(dim) - 1), 0) > dmax) { return vec4<f32>(0.0); }
+  return vec4<f32>(ssr_smear(uv, min(0.5 * length(b.xy) * SSR_SMEAR, SSR_SMEAR_MAX), dmax, dim), k);
+}
 fn water_ssr(p: vec3<f32>, R: vec3<f32>, steps: u32) -> vec4<f32> {
   let none = vec4<f32>(0.0);
   let c0 = fr.view_proj * vec4<f32>(p, 1.0);
@@ -1278,23 +1311,17 @@ fn water_ssr(p: vec3<f32>, R: vec3<f32>, steps: u32) -> vec4<f32> {
       let wl = zb / max(a.z + b.z * lo - za, 1e-9);
       let ws = zb / max(dh - za, 1e-9);
       if (wr - ws < 0.3 + select(0.1, 0.01, front) * wr + 1.5 * abs(wr - wl)) {
-        // fade at the screen edges and for rays coming back at the camera (it sees the far side of what they hit)
-        let g = smoothstep(vec2<f32>(0.0), vec2<f32>(0.03, 0.12), 1.0 - abs(qh.xy));
+        // fade for rays coming back at the camera (it sees the far side of what they hit)
         let back = 1.0 - smoothstep(0.3, 0.8, -dot(R, fr.cam_fwd.xyz));
-        return vec4<f32>(textureSampleLevel(t_scene, s_lin, qh.xy * vec2<f32>(0.5, -0.5) + 0.5, 0.0).rgb, g.x * g.y * back);
+        let rad = min(0.5 * length(qh.xy - a.xy) * SSR_SMEAR, SSR_SMEAR_MAX);
+        let c = ssr_smear(qh.xy * vec2<f32>(0.5, -0.5) + 0.5, rad, za + 2.0 * (dh - za), dim);
+        return vec4<f32>(c, back);
       }
     }
     front = !behind;
     s0 = s1;
   }
-  // Nothing in the way and the ray's far end is open sky on screen: that sky (sun glow, clouds) is what the water mirrors
-  let q = a + b;
-  let uv = q.xy * vec2<f32>(0.5, -0.5) + 0.5;
-  if (d.w > 0.0 && textureLoad(t_sdepth, clamp(vec2<i32>(uv * dim), vec2<i32>(0), hi_px), 0) <= 0.0) {
-    let g = smoothstep(vec2<f32>(0.0), vec2<f32>(0.03, 0.12), 1.0 - abs(q.xy));
-    return vec4<f32>(textureSampleLevel(t_scene, s_lin, uv, 0.0).rgb, g.x * g.y);
-  }
-  return none;
+  return ssr_end(a, b, R, za, dim);
 }
 fn water(i: VOut, ff: bool) -> vec4<f32> {
   let kind = mat.extra.z;
@@ -1378,8 +1405,8 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
   if (use_ssr) {
     let k = smoothstep(0.022, 0.05, fres); // looking down, the reflection is too weak to see: skip the trace
     if (k > 0.0) {
-      // A third of the ripple slope: one ray per pixel cannot blur over the ripples, and the full slope tears the image apart
-      let r = reflect(-V, normalize(vec3<f32>(nW.xy * 0.3, nW.z)));
+      // A fifth of the ripple slope: one ray per pixel cannot blur over the ripples, and the full slope tears the image apart
+      let r = reflect(-V, normalize(vec3<f32>(nW.xy * 0.2, nW.z)));
       let h = water_ssr(i.wpos, normalize(vec3<f32>(r.xy, max(r.z, 0.02))), ssr);
       refl_col = mix(refl_col, h.rgb, h.a * k);
     }
