@@ -26,7 +26,7 @@ use trilit::axes::Y_UP_TO_ENU;
 use trilit::overlay::{Draw, Frame, TexId, TexWrite, Vertex as OvVertex};
 use trilit::particles::{Forces, Look, ParticlesId, Spawn};
 use trilit::render::{Options, Post, Renderer, ToneMap, View, NPASS, PASSES};
-use trilit::scene::{CloudNoise, Env, GrassField, GrassMask, Image, ImpBake, ImpVar, Light, Material, Part, Prim, Probe, Scene, Spot, Vertex};
+use trilit::scene::{CloudNoise, Env, GrassField, GrassMask, Image, ImpBake, ImpVar, Light, Material, NightSky, Part, Prim, Probe, Scene, Spot, Vertex, MOON_DISTANCE, MOON_RADIUS};
 use trilit::skin::{pack_skin_ext, Channel, ChannelPath, Clip, Interp, JointNode, Skin};
 use trilit::world::PartId;
 
@@ -579,9 +579,10 @@ fn magic_hour_env() -> Env {
 }
 
 fn midnight_env() -> Env {
+    let moon_dir = Vec3::new(0.24, 0.90, 0.34).normalize();
     Env {
-        // Subtle cool moonlight so warm pier lamps, hangar bay & buoys dominate
-        sun_dir: Vec3::new(0.42, 0.58, 0.70).normalize().into(),
+        // Subtle cool moonlight aligned with the real moon so warm pier lamps, hangar bay & buoys dominate
+        sun_dir: moon_dir.into(),
         sun: [0.08, 0.12, 0.24],
         hemi_sky: [0.004, 0.009, 0.026],
         hemi_ground: [0.001, 0.002, 0.005],
@@ -592,13 +593,25 @@ fn midnight_env() -> Env {
         shadow_size: 2048,
         zenith: [0.0008, 0.002, 0.009],
         horizon: [0.005, 0.011, 0.030],
-        sun_disc: [1.4, 1.8, 2.8],
-        sun_visible: 1.0,
+        sun_disc: [0.0, 0.0, 0.0],
+        sun_visible: 0.0,
         cloud: [0.02, 0.04, 0.08],
-        cover: 0.22,
+        cover: 0.18,
         fog_mode: 2,
         fog: [0.002, 0.004, 0.011],
-        fog_a: 0.00135,
+        fog_a: 0.00125,
+        night: Some(NightSky {
+            stars: 1.0,
+            mag_limit: 5.8,
+            milky_way: 0.32,
+            moon_pos: (moon_dir * MOON_DISTANCE).into(),
+            moon_radius: MOON_RADIUS * 2.2,
+            moon_k: 1.45,
+            moon_color: [0.92, 0.90, 0.82],
+            moon_illum: 0.88,
+            moon_in_air: true,
+            ..NightSky::default()
+        }),
         ..Env::default()
     }
 }
@@ -954,6 +967,7 @@ impl Demo for DuskHangar {
                 if let Some(prim) = sc.parts[pi].prims.get_mut(idx) {
                     prim.mat.base = [1.0, 0.86, 0.62, 1.0];
                     prim.mat.emissive = [2.4, 1.55, 0.65];
+                    prim.mat.glow_ch = 1;
                     prim.mat.image = None;
                     prim.mat.mr_map = None;
                     prim.mat.blend = false;
@@ -976,6 +990,7 @@ impl Demo for DuskHangar {
             if let Some(prim) = sc.parts[pi].prims.get_mut(1) {
                 prim.mat.base = [1.0, 0.90, 0.72, 1.0];
                 prim.mat.emissive = [2.1, 1.50, 0.78];
+                prim.mat.glow_ch = 1;
                 prim.mat.image = None;
                 prim.mat.mr_map = None;
                 prim.mat.blend = false;
