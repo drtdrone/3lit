@@ -27,10 +27,14 @@ pub struct LightPoint {
     pub axis_min: f32,
     /// Smallest dimming of a point drawn larger than its true size (0..1): far points fade with their true size down to this
     pub far_min: f32,
+    /// Flash star growth (0 = plain glow). Above 0 the per-point intensity, read as a flash level 0..1, also grows the glow by
+    /// `1 + star · level` (capped at 300 px) and adds thin diffraction rays along the screen axes (long) and diagonals (short),
+    /// the look of a strobe caught by a camera. Approach-light flashers use 11. The core keeps its size so the flash reads as rays, not a blob
+    pub star: f32,
 }
 
 impl Default for LightPoint {
-    fn default() -> Self { Self { pos: [0.0; 3], color: [1.0; 3], size_m: 0.5, min_px: 3.0, dir: [0.0; 3], cone: [0.2, 0.02], axis_min: 1.0, far_min: 0.35 } }
+    fn default() -> Self { Self { pos: [0.0; 3], color: [1.0; 3], size_m: 0.5, min_px: 3.0, dir: [0.0; 3], cone: [0.2, 0.02], axis_min: 1.0, far_min: 0.35, star: 0.0 } }
 }
 
 /// Batch handle (`Renderer::add_light_points`)
@@ -60,7 +64,7 @@ impl LightPoints {
             p: [q.pos[0], q.pos[1], q.pos[2], q.size_m.max(0.0)],
             c: [q.color[0], q.color[1], q.color[2], q.min_px.max(0.0)],
             d: [q.dir[0], q.dir[1], q.dir[2], q.axis_min.clamp(0.0, 1.0)],
-            k: [q.cone[0], q.cone[1].min(q.cone[0] - 1e-4), q.far_min.clamp(0.0, 1.0), 0.0],
+            k: [q.cone[0], q.cone[1].min(q.cone[0] - 1e-4), q.far_min.clamp(0.0, 1.0), q.star.max(0.0)],
         }).collect();
         let one = [Gpu::zeroed()];
         let pts = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("light-points"), contents: bytemuck::cast_slice(if g.is_empty() { &one } else { &g }), usage: wgpu::BufferUsages::STORAGE });

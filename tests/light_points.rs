@@ -3,6 +3,7 @@
 //! - a point behind an opaque wall adds nothing
 //! - a directional point is dark behind its cone and follows `axis_min + (1 − axis_min)·f²` inside it
 //! - per-point intensity and the batch's glow channel scale it from the next frame
+//! - a flash star (`star > 0`) grows with its intensity and throws rays along the image axes, also with the camera rolled
 //!   cargo test --release --test light_points
 use glam::{Mat4, Vec3};
 use trilit::lightpoints::{LightPoint, LightPointsId};
@@ -130,4 +131,44 @@ fn intensity_and_channel_scale_the_batch() {
     r.set_glow_gain(6, 2.0);
     let two = shot(&mut r, "ch_two");
     assert!(two.0 > one.0 * 1.5, "channel gain 2 not brighter: {} vs {}", two.0, one.0);
+}
+
+/// Red channel of the frame (0..255), seen from the origin along +y with the camera rolled by `roll` radians
+fn red_img(r: &mut Renderer, roll: f32, name: &str) -> image::RgbaImage {
+    let up = glam::Quat::from_rotation_y(roll) * Vec3::Z;
+    let proj = Mat4::perspective_infinite_reverse_rh(FOV, W as f32 / H as f32, 0.1);
+    let v = View { view_proj: proj * Mat4::look_at_rh(Vec3::ZERO, Vec3::Y, up), eye: Vec3::ZERO, fwd: Vec3::Y, focus: Vec3::Y * 10.0, fov_y: FOV };
+    let out = std::env::temp_dir().join(format!("trilit_lightpoints_{name}.png"));
+    r.frame(Some(&v), None, Some(&out)).expect("frame");
+    image::open(&out).expect("read shot").to_rgba8()
+}
+
+#[test]
+fn flash_star_grows_and_throws_screen_rays() {
+    let mut r = renderer();
+    // Point dead ahead, in front of the wall: drawn at min_px 4, so a full flash (star 11) is 48 px across its half width
+    let star = LightPoint { pos: [0.0, 40.0, 0.0], color: [1.0, 0.0, 0.0], size_m: 0.05, min_px: 4.0, far_min: 1.0, star: 11.0, ..Default::default() };
+    let id = r.add_light_points(&[star], 0);
+    let (cx, cy) = (W / 2, H / 2);
+    let at = |img: &image::RgbaImage, dx: f32, dy: f32| img.get_pixel((cx as f32 + dx).round() as u32, (cy as f32 - dy).round() as u32)[0];
+    for (roll, tag) in [(0.0f32, "flash"), (0.5, "flash_roll")] {
+        let img = red_img(&mut r, roll, tag);
+        // Along the image axes at 30 px: a ray. Same radius at 22.5° between the rays: only the faint halo
+        let on = [at(&img, 30.0, 0.0), at(&img, -30.0, 0.0), at(&img, 0.0, 30.0), at(&img, 0.0, -30.0)];
+        let (s, c) = (30.0 * 0.3827, 30.0 * 0.9239);
+        let off = [at(&img, c, s), at(&img, -c, -s), at(&img, s, c), at(&img, -s, -c)];
+        eprintln!("{tag}: rays {on:?}, between {off:?}");
+        let (lo, hi) = (*on.iter().min().unwrap(), *off.iter().max().unwrap());
+        assert!(lo as f32 > hi as f32 * 2.0 && lo > 30, "{tag}: rays along the image axes ({on:?}) must stand out from between them ({off:?})");
+    }
+    // Half flash: the star is 26 px across, so 30 px out is dark while 15 px out is still a ray
+    assert!(r.update_light_point_intensity(id, 0, &[0.5]));
+    let img = red_img(&mut r, 0.0, "flash_half");
+    let (near, far) = (at(&img, 15.0, 0.0), at(&img, 30.0, 0.0));
+    eprintln!("half flash: 15 px {near}, 30 px {far}");
+    assert!(near > 20 && far < 3, "half flash extent: 15 px {near}, 30 px {far}");
+    // No flash: nothing drawn
+    assert!(r.update_light_point_intensity(id, 0, &[0.0]));
+    let img = red_img(&mut r, 0.0, "flash_off");
+    assert!(img.pixels().all(|p| p[0] <= 2), "flash level 0 still drawn");
 }
