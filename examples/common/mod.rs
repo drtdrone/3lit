@@ -51,6 +51,7 @@ pub fn args() -> Args {
             other if !other.starts_with("--") && a.file.is_none() => a.file = Some(PathBuf::from(other)),
             "--bench" => a.bench = it.next().and_then(|v| v.parse().ok()),
             "--scale" | "--sun" => { it.next(); } // read by the examples that use them
+            "--no-feed" => {} // live_screens
             other => eprintln!("unknown argument: {other}"),
         }
     }

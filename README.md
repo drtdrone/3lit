@@ -28,6 +28,7 @@ and for dense indoor scenes, at high frame rates.
 - Optional HDR post-processing pipeline (`options::Post`): 13-tap CoD:AW Karis-weighted quarter-res bloom, tone mapping (Reinhard, ACES, AgX), and FXAA
 - Compressed textures (KTX2 / BC7 / BC5 / ASTC) alongside standard RGBA8 images
 - 2D overlay layer for any UI library (positions, colours and textures per frame)
+- Live screens: images that change while running, shown on surfaces (instrument panels, LCDs) or in the overlay, filled from the CPU, with overlay triangles, or by a second camera (a video feed)
 - Headless rendering to PNG, GPU pass timings, automatic resolution scaling
 
 ## Quick start
@@ -95,6 +96,7 @@ All scenes are built in code; no asset files are needed.
 | `bench_scene` | Stress benchmark combining all subsystems (3-cascade shadows, 128 clustered lights, IBL orbs, 48 PBR towers, 1,024 bollards, 16 skinned masts, sorted/colliding particles, water, HDR bloom/ACES/FXAA). Supports `--headless-bench <N>` and A/B flags (`--no-clusters`, `--no-ibl`, `--no-post`, `--no-bloom`, `--no-fxaa`, `--no-skin`, `--no-sort`, `--msaa`, `--lights <N>`) |
 | `dusk_hangar` | Deterministic 18 s 3-segment showcase & benchmark («Dusk Lakeside Hangar & Pier») using real CC0 Poly Haven glTF models & 1k PBR textures ([ASSETS.md](assets/dusk_hangar/ASSETS.md)): high-altitude overview (A), low 3 m FPV water & lamp skim (B), and hangar close-up with seaplane, refracting spray, sorted smoke & skinned windsocks (C). Supports `--bench-segments`, `--save-segments <prefix>`, `--shot <file> --frame <N>`, and live FPS HUD |
 | `overlay_ui` | 2D overlay with a live frame-time graph |
+| `live_screens` | A drone's camera feed (640 × 360, 30 Hz, 150 ms delay through a ring of screens, with an OSD) shown on a controller screen in the overlay, and an attitude indicator drawn into an instrument panel in the scene. `--no-feed` for an A/B frame time |
 
 Every example also takes `--bench <seconds>`: it runs in a window without display sync and prints
 the frame time and the GPU time of each pass.
@@ -127,6 +129,7 @@ the frame time and the GPU time of each pass.
 | `lightpools` | `LightPool` (centre, normal, radius, colour, intensity), `LightPoolsId`: additive squares lying under lamps with a Gaussian falloff, pulled over the surface they lie on, skipped while their glow channel is at 0 |
 | `particles` | `Spawn`, `Look` (size, colour, stretch, lit, additive, soft, refract), `Forces` (acceleration, wind, linear drag, quadratic drag, floor, optional `Breakup`), `Breakup` (distance flown, drag share before it, sideways kick), `Plane` (point, normal, bounce, friction, optional rectangle, splash), `Splash` (target system, mean count, speed share, spread, reflected or along the surface, speed off the surface, start radius, life, size; `Splash::new`), `MAX_PLANES`, `MAX_SPLASH`, `ParticlesId` |
 | `overlay` | `Frame`, `Vertex`, `Draw`, `TexId`, `TexWrite` |
+| `screens` | `ScreenId` (live screens; see [Live screens](#live-screens)) |
 | `ext` | `ShaderExt`, `ExtBinding`, `ExtData`: shader extensions (contract in `src/ext.rs`) |
 | `world` | `PartId`, `PartDesc`, `GroupId`, `GroupDesc`, `GroupState`, `HIDDEN` |
 | `axes` | ENU and Y-up conversion: `Y_UP_TO_ENU`, `ENU_TO_Y_UP`, `y_up_to_enu`, `y_up_world`, `y_up_transform` |
@@ -202,6 +205,34 @@ gives the rainbow near 42° when the sun is behind the camera). Both read the sc
 `set_scene_copy(true)` once. For dense alpha-blended smoke or mist, call `set_particle_sort(id, true)`
 for GPU bitonic back-to-front sorting, and `set_particle_depth_collision(id, restitution)` (`> 0` bounce,
 `< 0` kill, requires `set_scene_copy(true)`) to collide particles against arbitrary opaque scene geometry.
+
+## Live screens
+
+A screen is an image of a fixed size that changes while running: an instrument panel, the LCD of a
+vehicle, or the screen of a radio controller showing the drone's camera.
+
+```rust
+let panel = r.add_screen([256, 256]);
+// A material shows it: emissive map of a lit surface (glass reflections still fall on it), colour image of an unlit one
+let mat = Material { base: [0.02, 0.02, 0.02, 1.0], emissive: [1.0; 3], roughness: 0.25, screen: Some(panel), ..Default::default() };
+// Fill it every frame, before `frame`, in any mix of:
+r.write_screen(panel, [0, 0], [256, 256], &rgba);         // pixels from a 2D canvas library
+r.draw_screen(panel, ui_frame, Some([0.0; 3]));           // overlay triangles (same contract as the main overlay)
+r.render_screen(feed, &fpv_view);                         // the scene from a second camera
+// Show it in the main overlay, copy it, or read it back
+r.screen_in_overlay(feed, TexId(2));
+r.copy_screen(ring[k], feed);                             // a delayed frame from a ring of screens
+let rgba = r.read_screen(feed);                           // waits for the GPU
+```
+
+`render_screen` shares the main view's sun shadow maps and picked lights, and selects LOD levels and
+culls for its own camera. It leaves out what belongs to the main camera (grass, volumetric clouds,
+particles, refraction copies) and applies the main view's exposure and tone mapping without bloom or
+FXAA. The scene is drawn into the screen's own image and then copied, so a panel showing the screen can
+be seen by the camera that fills it. Each fill call submits its own GPU work.
+
+Measured cost of a 640 × 360 feed every second frame in `dusk_hangar --bench-segments --wall --feed`
+(2026-12-21, Apple M6, Metal, 1280 × 720, MSAA off): +0.66 to +0.73 ms per frame, about 1.4 ms per feed frame.
 
 ## Post-processing
 

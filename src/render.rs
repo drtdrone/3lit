@@ -308,6 +308,8 @@ pub struct Renderer {
     half_res: Option<crate::passes::half_res::HalfResPass>,
     /// Scene draw target format (Rgba16Float when HDR post-processing is enabled at startup, else surface format)
     scene_fmt: wgpu::TextureFormat,
+    /// Live screens (screens.rs)
+    screens: crate::screens::Screens,
     /// Resolution scale (0.5~1), device scale (Retina 2), scene draw size
     scale: f32,
     dpr: f32,
@@ -792,7 +794,7 @@ impl Renderer {
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.half_res_scene_copy, opt.tune.post.active(), &mut post, &refl_dummy_v);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, shadow_opaque_pipe, shadow_clear_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, moon_tex, moon_view, moon_scale, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, sh_clock: None, sh_dt: 0.0, sh_age: [0; 2], inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, moon_tex, moon_view, moon_scale, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, sh_clock: None, sh_dt: 0.0, sh_age: [0; 2], inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, screens: Default::default(), scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -1166,7 +1168,11 @@ impl Renderer {
             let mut lods = vec![mk_ib(i0)];
             for ix in &prim_lods[pk] { lods.push(mk_ib(ix)); }
             let m = &p.mat;
+            // Live screen: colour image of an unlit material, emissive map of a lit one
+            let scr = m.screen.and_then(|id| self.screens.get(id)).map(|s| &s.view);
+            let (scr_col, scr_emi) = if m.unlit { (scr, None) } else { (None, scr) };
             let (mode, size, gain, turn, vary) = match (&m.image, &m.photo) {
+                _ if scr_col.is_some() => (1.0, 1.0, 1.0, 0.0, 0.0),
                 (Some(_), _) => (1.0, 1.0, 1.0, 0.0, 0.0),
                 (None, Some(p)) => (2.0, p.size, p.gain, p.turn as u8 as f32, p.vary as u8 as f32),
                 _ => (0.0, 1.0, 1.0, 0.0, 0.0),
@@ -1176,9 +1182,10 @@ impl Renderer {
                     | ((m.mr_map.is_some() as u32) << 1)
                     | ((m.ao_map.is_some() as u32) << 2)
                     | ((m.emissive_map.is_some() as u32) << 3)
-                    | ((m.has_tangent as u32) << 4)) as f32
+                    | ((m.has_tangent as u32) << 4)
+                    | ((scr_emi.is_some() as u32) << 3)) as f32
             } else {
-                0.0
+                ((scr_emi.is_some() as u32) << 3) as f32
             };
             let pbr = [
                 if self.tune.pbr { m.roughness } else { 0.0 },
@@ -1190,11 +1197,11 @@ impl Renderer {
             let mu = MatU { base: m.base, emissive: [m.emissive[0], m.emissive[1], m.emissive[2], m.metal], flags: [mode, size, gain, m.cut], photo: [turn, vary, m.unlit as u8 as f32, m.ground as u8 as f32], extra: [layer_pull(m.layer), m.mode as f32, m.swap[0], m.swap[1]], imp: if m.mode == 0 { [m.imp[0], m.imp[1], (m.no_receive as u8 | (m.billboard as u8) << 1) as f32, m.imp[3]] } else { m.imp }, ext: m.ext, dith: [0.0, 1.0, 0.0, 0.0], pbr, pbr_uv, skin: [0; 4], pane: [m.panes.size[0], m.panes.size[1], m.panes.tilt, m.panes.bow], wire: [m.wire.pitch[0], m.wire.pitch[1], m.wire.width, m.glow_ch.min(GLOW_CHANNELS as u8 - 1) as f32] };
             let mb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&mu), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST });
             let mat = {
-                let tvw = m.image.or(m.photo.as_ref().map(|p| p.image)).and_then(|i| img_views.get(i)).map(|v| &v.srgb).unwrap_or(&self.white);
+                let tvw = scr_col.or(m.image.or(m.photo.as_ref().map(|p| p.image)).and_then(|i| img_views.get(i)).map(|v| &v.srgb)).unwrap_or(&self.white);
                 let nrm_v = m.normal_map.and_then(|i| img_views.get(i)).map(|v| &v.lin).unwrap_or(&self.flat_nrm);
                 let mr_v = m.mr_map.and_then(|i| img_views.get(i)).map(|v| &v.lin).unwrap_or(&self.white_lin);
                 let ao_v = m.ao_map.and_then(|i| img_views.get(i)).map(|v| &v.lin).unwrap_or(&self.white_lin);
-                let emi_v = m.emissive_map.and_then(|i| img_views.get(i)).map(|v| &v.srgb).unwrap_or(&self.white);
+                let emi_v = scr_emi.or(m.emissive_map.and_then(|i| img_views.get(i)).map(|v| &v.srgb)).unwrap_or(&self.white);
                 self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.mat_bgl, entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: mb.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(tvw) },
@@ -1514,6 +1521,122 @@ impl Renderer {
         self.post.invalidate_bgs();
         self.particles.invalidate_sim_bg();
         if let Some(sc) = &mut self.scene { sc.bundles = None; } // scene copy bind group (group 2) changes
+    }
+    /// Add a live screen of `size` pixels (see the `screens` module). It starts black. Screens outlive scenes
+    pub fn add_screen(&mut self, size: [u32; 2]) -> crate::screens::ScreenId { let f = self.target.format(); self.screens.add(&self.device, f, size) }
+    /// Remove a screen. Materials already showing it keep its last image until their part is removed
+    pub fn remove_screen(&mut self, id: crate::screens::ScreenId) { self.screens.remove(id); }
+    /// Size of a screen in pixels (None for a removed screen)
+    pub fn screen_size(&self, id: crate::screens::ScreenId) -> Option<[u32; 2]> { self.screens.get(id).map(|s| s.size) }
+    /// Write pixels into a screen: `rgba` = RGBA8 sRGB rows with no padding (`size[0]` × `size[1]` × 4 bytes) placed at `pos`.
+    /// Returns false (and writes nothing) for a removed screen, a rectangle outside it, or too little data
+    pub fn write_screen(&mut self, id: crate::screens::ScreenId, pos: [u32; 2], size: [u32; 2], rgba: &[u8]) -> bool {
+        let Some(s) = self.screens.get(id) else { return false };
+        let n = size[0] as usize * size[1] as usize * 4;
+        if size[0] == 0 || size[1] == 0 || pos[0] + size[0] > s.size[0] || pos[1] + size[1] > s.size[1] || rgba.len() < n { return false; }
+        let bgra = matches!(s.tex.format(), wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Bgra8Unorm);
+        let data = if bgra {
+            let sw = &mut self.screens.swz;
+            sw.clear(); sw.extend_from_slice(&rgba[..n]);
+            for c in sw.chunks_exact_mut(4) { c.swap(0, 2); }
+            &self.screens.swz[..]
+        } else { &rgba[..n] };
+        let s = self.screens.get(id).expect("screen");
+        self.queue.write_texture(wgpu::TexelCopyTextureInfo { texture: &s.tex, mip_level: 0, origin: wgpu::Origin3d { x: pos[0], y: pos[1], z: 0 }, aspect: wgpu::TextureAspect::All }, data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size[0] * 4), rows_per_image: Some(size[1]) }, wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 });
+        true
+    }
+    /// Draw overlay triangles into a screen (same contract as the main overlay; logical coordinates × `ui.scale` = screen pixels).
+    /// `clear` = background colour (linear) to clear to first, None = draw over the current image (an OSD over a camera feed).
+    /// Texture ids are shared with the main overlay. Submits at once
+    pub fn draw_screen(&mut self, id: crate::screens::ScreenId, ui: Ui, clear: Option<[f32; 3]>) -> bool {
+        let Some(s) = self.screens.get(id) else { return false };
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        self.ov.pass(&self.device, &self.queue, &mut enc, &s.view, (s.size[0], s.size[1]), &ui, clear);
+        self.queue.submit(Some(enc.finish()));
+        true
+    }
+    /// Copy one screen into another of the same size (a delayed video frame from a ring of screens). Submits at once
+    pub fn copy_screen(&mut self, src: crate::screens::ScreenId, dst: crate::screens::ScreenId) -> bool {
+        let (Some(a), Some(b)) = (self.screens.get(src), self.screens.get(dst)) else { return false };
+        if a.size != b.size || src == dst { return false; }
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_texture(a.tex.as_image_copy(), b.tex.as_image_copy(), a.tex.size());
+        self.queue.submit(Some(enc.finish()));
+        true
+    }
+    /// Let the main overlay (and `draw_screen` of other screens) draw a screen as texture `tex` (a video feed in a rectangle of the HUD).
+    /// Its colours read like the overlay's own textures (display values). Writing pixels to `tex` through the overlay is not allowed
+    pub fn screen_in_overlay(&mut self, id: crate::screens::ScreenId, tex: crate::overlay::TexId) -> bool {
+        let Some(s) = self.screens.get(id) else { return false };
+        self.ov.put_view(&self.device, tex, &s.tex, &s.view_u);
+        true
+    }
+    /// Read a screen back as RGBA8 sRGB rows (waits for the GPU: for captures and tests, not for every frame)
+    pub fn read_screen(&mut self, id: crate::screens::ScreenId) -> Option<Vec<u8>> {
+        let s = self.screens.get(id)?;
+        let (w, h) = (s.size[0], s.size[1]);
+        let bpr = (w * 4).div_ceil(256) * 256;
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("screen-read"), size: (bpr * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(s.tex.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) } }, s.tex.size());
+        self.queue.submit(Some(enc.finish()));
+        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let data = buf.slice(..).get_mapped_range().ok()?;
+        let bgra = matches!(s.tex.format(), wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Bgra8Unorm);
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h { for c in data[(y * bpr) as usize..(y * bpr + w * 4) as usize].chunks(4) { if bgra { px.extend_from_slice(&[c[2], c[1], c[0], c[3]]); } else { px.extend_from_slice(c); } } }
+        Some(px)
+    }
+    /// Draw the scene seen from `v` into a screen (a camera feed: the FPV camera on a controller screen). The view's aspect should match the screen.
+    /// Shares this frame's scene state with the main view: sun shadow maps and the picked lights are the main view's (from its last frame),
+    /// LOD levels and culling follow this camera. Leaves out what is bound to the main camera: grass, volumetric clouds, particles, water and
+    /// refraction copies, and reflection probes being captured. Exposure and tone mapping match the main view; bloom and FXAA are not applied.
+    /// Submits at once; call before `frame`. Returns false without a scene or for a removed screen
+    pub fn render_screen(&mut self, id: crate::screens::ScreenId, v: &View) -> bool {
+        let msaa = self.kit.msaa;
+        let fmt = self.scene_fmt;
+        let post = self.tune.post;
+        let direct = fmt == self.target.format() && !post.active();
+        let Some(sc) = self.scene.as_mut() else { return false };
+        if self.screens.comp_u.is_none() { self.screens.comp_u = Some(crate::passes::post::PostPass::comp_buffer(&self.device)); }
+        let comp_u = self.screens.comp_u.clone().expect("composite buffer");
+        let Some(s) = self.screens.get_mut(id) else { return false };
+        let (device, pp, smp) = (&self.device, &self.post, &self.s_lin);
+        crate::screens::ensure_cam(device, s, msaa, fmt, direct, DEPTH, &|src| pp.comp_bind(device, src, smp, &comp_u));
+        let (w, h) = (s.size[0], s.size[1]);
+        // Frame values of this camera; sun, shadows and lights stay as the main view left them
+        let mut f = sc.frame_u;
+        f.view_proj = v.view_proj.to_cols_array_2d();
+        f.inv_vp = (v.view_proj.as_dmat4() * glam::DMat4::from_translation(v.eye.as_dvec3())).inverse().as_mat4().to_cols_array_2d();
+        f.cam = [v.eye.x, v.eye.y, v.eye.z, 1.0];
+        f.cam_fwd = [v.fwd.x, v.fwd.y, v.fwd.z, 0.0];
+        let kpx = h as f32 / (2.0 * (v.fov_y * 0.5).tan());
+        f.shadow_px[3] = kpx;
+        f.water2[2] = 1.0 / w as f32; f.water2[3] = 1.0 / h as f32;
+        self.queue.write_buffer(&sc.frame_buf, 0, bytemuck::bytes_of(&f));
+        let mut planes = [[glam::Vec4::ZERO; 6]; VIEWS];
+        planes[0] = crate::cull::visibility::frustum(&v.view_proj, false);
+        let cpx = if self.px_cull { self.quality.px_cull } else { 0.0 };
+        crate::cull::visibility::select(&mut sc.parts, &mut sc.scratch, &crate::cull::visibility::Params { eye: v.eye, planes, shadow: [false; 3], shadow_texel: [0.0; 3], shadow_lod: self.quality.shadow_lod, shape_lod: self.quality.shape_lod, spots: 0, spot_mask: 0, cull: self.cull, kpx, lod_px: self.lod_px, px_cull: cpx });
+        if !sc.scratch.is_empty() { self.queue.write_buffer(&sc.vis_buf, 0, bytemuck::cast_slice(&sc.scratch)); }
+        if let Some(mut b) = sc.bundles.take() { b.fill(&self.queue, sc); sc.bundles = Some(b); }
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        if f.nlight[3] > 0.5 { self.light_culler.cull(&mut enc, &sc.cull_bg, None); }
+        let cam = s.cam.as_ref().expect("screen targets");
+        // Colour: (multisample →) the screen itself, or the scene image that the composite pass converts
+        let (single, single_u) = (&cam.off.1, &cam.off.2);
+        let (cv, rv, st) = match &cam.ms { Some((m, _)) => (m, Some(single), wgpu::StoreOp::Discard), None => (single, None, wgpu::StoreOp::Store) };
+        let disp_u = match &cam.ms { Some((_, mu)) => (mu, Some(single_u)), None => (single_u, None) };
+        let res = crate::passes::scene::Res { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, disp_pipes: &self.disp_pipes, disp_target: (!sc.disp_order.is_empty()).then_some(disp_u), sky: &self.sky_pipe, grass: None, clouds: None, cut_pre: self.cut_pre, front_to_back: self.tune.front_to_back, scene_bg: &self.dummy_scene_bg, particles: None, points: (!self.points.is_empty()).then_some(&self.points), pools: (!self.pools.is_dark(&self.glow)).then_some((&self.pools, &self.glow)), half_res_mist: false };
+        crate::passes::scene::record(&mut enc, sc, &res, (cv, rv, st), &cam.depth, self.clear, None, None);
+        match &cam.off.3 {
+            Some(bg) => self.post.composite_into(&self.queue, &mut enc, bg, &comp_u, &s.view, post),
+            None => enc.copy_texture_to_texture(cam.off.0.as_image_copy(), s.tex.as_image_copy(), s.tex.size()),
+        }
+        self.queue.submit(Some(enc.finish()));
+        true
     }
     /// Change sun, sky and fog values (time of day, weather). Does not re-upload the scene; shadow on/off, size and cascades keep their set_scene values
     /// Set the dynamic point and spot lights (replaces the previous set; an empty slice turns them off).

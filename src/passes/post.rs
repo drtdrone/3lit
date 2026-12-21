@@ -380,6 +380,31 @@ impl PostPass {
         self.bloom = Some(BloomTex { size: (bw, bh), a, b, bg_h, bg_v });
     }
 
+    /// Uniform buffer and bind group for `composite_into` (live screens: source image with no bloom)
+    pub(crate) fn comp_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor { label: Some("screen-comp"), size: std::mem::size_of::<PostU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
+    }
+    pub(crate) fn comp_bind(&self, device: &wgpu::Device, src: &wgpu::TextureView, smp: &wgpu::Sampler, u: &wgpu::Buffer) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("screen-comp"), layout: &self.bgl, entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(smp) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.black) },
+            wgpu::BindGroupEntry { binding: 3, resource: u.as_entire_binding() },
+        ] })
+    }
+    /// Exposure and tone mapping of `post` (no bloom, no FXAA) from the image bound in `bg` into `dst` (output format):
+    /// live screens drawn by a second camera look like the main view without needing its size-bound bloom and FXAA images
+    pub(crate) fn composite_into(&self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, bg: &wgpu::BindGroup, u: &wgpu::Buffer, dst: &wgpu::TextureView, post: Post) {
+        let tm = match post.tone_map { ToneMap::None => 0.0, ToneMap::Reinhard => 1.0, ToneMap::Aces => 2.0, ToneMap::Agx => 3.0 };
+        queue.write_buffer(u, 0, bytemuck::bytes_of(&PostU { p0: [post.exposure, 0.0, post.bloom_threshold, tm], p1: [0.0; 4], p2: [0.0; 4] }));
+        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor { multiview_mask: None, label: Some("screen-comp"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None, view: dst, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+            depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None });
+        rp.set_pipeline(&self.comp_pipe);
+        rp.set_bind_group(0, bg, &[]);
+        rp.draw(0..3, 0..1);
+    }
+
     /// Run optional HDR bloom + exposure + tone mapping + standalone FXAA from `src` into `dst`.
     /// Bind groups are cached across frames (zero allocations per frame).
     #[allow(clippy::too_many_arguments)]

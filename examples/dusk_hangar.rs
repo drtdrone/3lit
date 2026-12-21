@@ -19,6 +19,8 @@
 //!   --quality <auto|low|medium|high|native>
 //!   --no-clusters   --no-ibl   --no-post   --no-bloom   --no-fxaa   --no-skin   --no-sort   --msaa   --no-msaa
 //!   (MSAA follows the quality tier unless --msaa or --no-msaa is given; Metal leaves it off by default)
+//!   --wall          with --bench-segments: per-frame wall time with a GPU wait (the "CPU rec" column), so work outside the frame counts
+//!   --feed          with --bench-segments: also draw a 640 x 360 camera feed into a live screen every second frame (30 Hz)
 #[allow(dead_code)]
 mod common;
 use common::*;
@@ -54,6 +56,8 @@ struct Cfg {
     sort: bool,
     /// None = quality tier default
     msaa: Option<bool>,
+    wall: bool,
+    feed: bool,
     quality: String,
     bench_segments: bool,
     size: (u32, u32),
@@ -75,6 +79,8 @@ fn parse_cfg() -> Cfg {
         skin: true,
         sort: true,
         msaa: None,
+        wall: false,
+        feed: false,
         quality: "high".into(),
         bench_segments: false,
         size: (1280, 720),
@@ -97,6 +103,8 @@ fn parse_cfg() -> Cfg {
             "--no-sort" => c.sort = false,
             "--msaa" => c.msaa = Some(true),
             "--no-msaa" => c.msaa = Some(false),
+            "--wall" => c.wall = true,
+            "--feed" => c.feed = true,
             "--quality" => {
                 if let Some(q) = it.next() {
                     c.quality = q;
@@ -1656,10 +1664,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if cfg.bench_segments {
         let mut opt = demo.options();
         opt.vsync = false;
+        opt.diag.gpu_sync = cfg.wall;
         let mut r = Renderer::new_headless(cfg.size, &opt)?;
         let sc = demo.scene();
         r.set_scene(&sc);
         demo.setup(&mut r);
+        let feed = cfg.feed.then(|| r.add_screen([640, 360]));
 
         let mut cpu = [Vec::new(), Vec::new(), Vec::new()];
         let mut gpu = [Vec::new(), Vec::new(), Vec::new()];
@@ -1676,6 +1686,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ => None,
             });
             let t0 = std::time::Instant::now();
+            if let (Some(id), 0) = (feed, k % 2) {
+                // Feed camera: a second drone 1.5 s ahead on the same path
+                let (eye, at, _, _) = camera_at(k + 90);
+                let fov_y = 70f32.to_radians();
+                let vp = Mat4::perspective_infinite_reverse_rh(fov_y, 16.0 / 9.0, 0.05) * Mat4::look_at_rh(eye, at, Vec3::Z);
+                r.render_screen(id, &View { view_proj: vp, eye, fwd: (at - eye).normalize(), focus: at, fov_y });
+            }
             r.frame(Some(&vw), None, save_path.as_deref())?;
             let rec = t0.elapsed().as_secs_f32() * 1e3;
             if k % 360 >= 20 {
@@ -1686,8 +1703,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        println!("dusk_hangar benchmark ({}x{}, clusters={}, ibl={}, post={}, bloom={}, fxaa={}, skin={}, sort={}, msaa={}) | {}",
-            cfg.size.0, cfg.size.1, cfg.clusters, cfg.ibl, cfg.post, cfg.bloom, cfg.fxaa, cfg.skin, cfg.sort, cfg.msaa.map_or("tier", |m| if m { "on" } else { "off" }), r.info);
+        println!("dusk_hangar benchmark ({}x{}, clusters={}, ibl={}, post={}, bloom={}, fxaa={}, skin={}, sort={}, msaa={}, wall={}, feed={}) | {}",
+            cfg.size.0, cfg.size.1, cfg.clusters, cfg.ibl, cfg.post, cfg.bloom, cfg.fxaa, cfg.skin, cfg.sort, cfg.msaa.map_or("tier", |m| if m { "on" } else { "off" }), cfg.wall, cfg.feed, r.info);
         summarize("  Segment A (overview 0-6s) ", &mut cpu[0], &mut gpu[0], &psum[0], &pn[0]);
         summarize("  Segment B (pier skim 6-13s)", &mut cpu[1], &mut gpu[1], &psum[1], &pn[1]);
         summarize("  Segment C (hangar 13-18s) ", &mut cpu[2], &mut gpu[2], &psum[2], &pn[2]);

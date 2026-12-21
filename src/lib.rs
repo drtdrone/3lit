@@ -19,6 +19,7 @@ pub mod particles;
 pub mod lightpoints;
 pub mod lightpools;
 pub mod moonmap;
+pub mod screens;
 pub mod scene;
 pub mod skin;
 pub mod world;

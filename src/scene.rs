@@ -61,7 +61,12 @@ pub struct Material { pub base: [f32; 4], pub emissive: [f32; 3], pub metal: f32
     pub wire: WireMesh,
     /// Glow channel (1..15, 0 = none): `Renderer::set_glow_gain` scales `emissive` (and `emissive_map`) of every material on the
     /// channel, and the whole colour of `unlit` materials, at run time. For lamp heads, lit windows, LEDs that follow the time of day
-    pub glow_ch: u8 }
+    pub glow_ch: u8,
+    /// Standard materials (mode 0): live screen (`Renderer::add_screen`) shown on the surface: as the emissive map (colour = `emissive` × screen,
+    /// replacing `emissive_map`), or for `unlit` materials as the colour image (colour = `base` × screen). Light and reflections still fall on
+    /// a lit screen, so a dark glossy `base` with `emissive` 1 looks like a backlit display behind glass. The screen must exist when the part is
+    /// uploaded; a removed screen keeps showing its last image
+    pub screen: Option<crate::screens::ScreenId> }
 
 /// Welded wire mesh (`Material::wire`): only the wires are drawn, the gaps are transparent. The grid is laid out in world space on
 /// each face (vertical wires every `pitch[0]` \[m\] along the face, horizontal wires every `pitch[1]` \[m\] up it), so stretched panels

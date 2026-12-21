@@ -174,6 +174,14 @@ impl Painter {
         rp.set_scissor_rect(0, 0, size.0, size.1);
     }
 
+    /// Show an existing texture under `id` (a live screen, through a non-sRGB view so it reads display values like the overlay's own textures)
+    pub(crate) fn put_view(&mut self, device: &wgpu::Device, id: TexId, tex: &wgpu::Texture, view: &wgpu::TextureView) {
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("overlay screen"), layout: &self.tex_bgl, entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.smp[1]) } ] });
+        self.texs.insert(id, Tex { tex: tex.clone(), bg, size: [tex.width(), tex.height()], linear: true });
+    }
+
     /// Delete textures after drawing
     pub(crate) fn free(&mut self, f: &Frame) { for id in f.free { self.texs.remove(id); } }
 
