@@ -184,13 +184,45 @@ pub struct NightSky {
     pub sky_rot: [[f32; 3]; 3],
     /// Star field: cells across a unit direction, share of cells holding a star, brightest and faintest generated magnitude
     pub star_grid: f32, pub star_density: f32, pub mag_min: f32, pub mag_max: f32,
+    /// Moon, an exact sphere at its real place: centre in world coordinates \[m\] (zero = no moon; about 384 000 km away seen
+    /// from the scene origin, so the camera's own position gives parallax and a camera can fly up to it), radius \[m\], strength
+    /// (0 = none), colour (linear). It is drawn in the sky pass behind all geometry
+    pub moon_pos: [f32; 3], pub moon_radius: f32, pub moon_k: f32, pub moon_color: [f32; 3],
+    /// Direction toward the sun that lights the moon (world). Zero = from `moon_illum` (lit fraction seen from the scene origin,
+    /// 0 new, 1 full) with the lit side facing down, toward a sun below the horizon. `Env::sun_dir` is not used, because a scene
+    /// often turns its sun light toward the moon to stand in for moonlight. Give it for cameras far from the origin
+    pub moon_sun_dir: [f32; 3], pub moon_illum: f32,
+    /// Direction of the moon's north pole (world). Zero = world up. With `Renderer::set_moon_map` the map's 0° longitude
+    /// faces the scene origin and its north faces this way
+    pub moon_north: [f32; 3],
+    /// Seen through the air from the ground: hidden below the horizon and with a soft glow around it. Off for cameras in space
+    pub moon_in_air: bool,
 }
 
+impl Env {
+    /// Share of the sun above the horizon (1 = whole disc up, 0 = set, from −0.83° to +0.27° elevation of `sun_dir`).
+    /// The renderer scales the sun light, disc and shadows by it, so a sun below the horizon leaves only the hemisphere light
+    pub fn sun_above(&self) -> f32 {
+        let d = self.sun_dir;
+        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if l <= 0.0 { return 0.0; }
+        let t = ((d[2] / l + 0.0145) / 0.0192).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+}
+
+/// Mean radius of the moon \[m\]
+pub const MOON_RADIUS: f32 = 1_737_400.0;
+/// Mean distance from the earth to the moon \[m\]
+pub const MOON_DISTANCE: f32 = 384_400_000.0;
+
 impl Default for NightSky {
-    /// A dark sky: full stars to magnitude 6, a faint Milky Way (0.1), no glow; equatorial axes equal to ENU (north pole at the zenith)
+    /// A dark sky: full stars to magnitude 6, a faint Milky Way (0.1), no glow, no moon; equatorial axes equal to ENU (north pole at
+    /// the zenith)
     fn default() -> Self {
         Self { night_w: 0.0, glow: [0.0; 3], city_glow: [0.0; 3], stars: 1.0, mag_limit: 6.0, milky_way: 0.1,
-               sky_rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], star_grid: 72.0, star_density: 0.11, mag_min: -1.0, mag_max: 6.5 }
+               sky_rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], star_grid: 72.0, star_density: 0.11, mag_min: -1.0, mag_max: 6.5,
+               moon_pos: [0.0; 3], moon_radius: MOON_RADIUS, moon_k: 0.0, moon_color: [0.9, 0.86, 0.76], moon_sun_dir: [0.0; 3], moon_illum: 1.0, moon_north: [0.0; 3], moon_in_air: true }
     }
 }
 

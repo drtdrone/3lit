@@ -44,7 +44,7 @@ struct Frame {
   refl2: vec4<f32>,  // (single origin, mode: 0 sky only, 1 ground, 2 ground seen from the single origin)
   probe: vec4<f32>,  // (probes usable, highest roughness mip, 0, 0)
   glow: array<vec4<f32>, 4>, // glow channel gains (channel c at [c / 4][c % 4]; channel 0 = 1)
-  night: array<vec4<f32>, 7>, // Env::night: (night_w, stars, mag_limit, milky_way), (glow, star_grid), (city_glow, star_density), (mag_min, mag_max, 0, 0), sky_rot rows
+  night: array<vec4<f32>, 12>, // Env::night: (night_w, stars, mag_limit, milky_way), (glow, star_grid), (city_glow, star_density), (mag_min, mag_max, 0, 0), sky_rot rows, (moon_pos, moon_k), (moon_color, radius m), (sun dir for the moon, lit fraction), (moon x axis, in air), (moon z axis, 0)
 };
 // pos.w = range [m]; dir = unit spot direction, w = cos(outer) (-2 for a point light); col = colour x intensity, w = cos(inner)
 struct LightU { pos: vec4<f32>, dir: vec4<f32>, col: vec4<f32>, sh: vec4<f32> }; // sh = (shadow tile or -1, texel world size at 1 m, 0, 0)
@@ -93,6 +93,8 @@ struct Mat {
 struct Probe { pos: vec4<f32>, lo: vec4<f32>, hi: vec4<f32> };
 @group(0) @binding(28) var t_probe: texture_cube_array<f32>;
 @group(0) @binding(29) var<storage, read> probes: array<Probe>;
+// Moon surface map (Renderer::set_moon_map): layer 0 colour (sRGB bytes), layer 1 slopes east, north (±0.5 over 0..1)
+@group(0) @binding(30) var t_moon: texture_2d_array<f32>;
 /// Scene copy after opaque + clouds (set_scene_copy(true)): color & reverse-Z depth for water absorption/contact foam and shader extensions.
 @group(2) @binding(0) var t_scene: texture_2d<f32>;
 @group(2) @binding(1) var t_sdepth: texture_depth_2d;
@@ -505,6 +507,65 @@ fn night_stars(d: vec3<f32>, px: f32) -> vec3<f32> {
     col += vec3<f32>(0.78, 0.84, 1.0) * milky * k * ext * exp(-gb * gb / 0.03) * smoothstep(0.25, 0.85, n);
   }
   return col;
+}
+
+// Moon over the background c along d: an exact sphere (centre fr.night[7], radius fr.night[8].w) seen from the camera. Lit
+// by the sun direction fr.night[9] on its true normals, so the phase and a close view both come out right; darker maria from
+// noise fixed to the moon's axes; faint earthshine on the dark side. Seen through the air (fr.night[10].w) it is hidden below
+// the horizon and has a soft glow scaled by the lit fraction. Pixels wider than the disc share its light (min(1, 0.09 / aa²)).
+// Worked in units of the distance D so f32 holds at 384 000 km: sin of the angular radius ms = R / D
+fn night_moon(c: vec3<f32>, d: vec3<f32>, px: f32) -> vec3<f32> {
+  let rel = fr.night[7].xyz - fr.cam.xyz;
+  let dist = length(rel);
+  let md = rel / dist;
+  let ms = min(fr.night[8].w / dist, 0.9999);
+  let mc = dot(d, md);
+  let cos_a = sqrt(1.0 - ms * ms);
+  let air = fr.night[10].w > 0.5;
+  // outside the disc and its glow (the glow reaches about 3°)
+  if (mc < min(cos_a - 2.0 * px, select(cos_a - 2.0 * px, 0.9986, air))) { return c; }
+  var k = fr.night[7].w;
+  if (air) { k *= smoothstep(-0.01, 0.0, d.z); }
+  let sd = fr.night[9].xyz;
+  var col = c;
+  let o = d - md * mc;
+  let rr = length(o) / ms;
+  let aa = max(px / ms, 0.02);
+  if (rr < 1.0 + aa && mc > 0.0) {
+    // ray–sphere hit in units of D: camera at −md, hit at −md + t d with t = mc − √(ms² − |o|²); normal = hit / ms
+    let t = mc - sqrt(max(ms * ms - dot(o, o), 0.0));
+    let nn = (d * t - md) / ms;
+    let lit = smoothstep(-0.04, 0.06, dot(nn, sd));
+    let ax = fr.night[10].xyz; let az = fr.night[11].xyz; let ay = cross(az, ax);
+    let q = vec3<f32>(dot(nn, ax), dot(nn, ay), dot(nn, az));
+    var mcol: vec3<f32>;
+    if (fr.night[11].w > 0.0) {
+      // Map: longitude from the near-side centre (x) toward east (y), latitude from z. Mip level from the pixel's size on the
+      // surface (a texel spans 2π ms / width radians seen face-on, less toward the limb); sampled by level so the longitude seam has
+      // no derivative jump
+      let uv = vec2<f32>(0.5 + atan2(q.y, q.x) / 6.2831853, 0.5 - asin(clamp(q.z, -1.0, 1.0)) / 3.1415927);
+      let tw = f32(textureDimensions(t_moon).x);
+      let lod = max(log2(px * tw / (6.2831853 * ms * max(dot(nn, -d), 0.1))), 0.0); // foreshortened toward the limb
+      let s = textureSampleLevel(t_moon, s_lin, uv, 0, lod).rgb;
+      let alb = select(pow((s + 0.055) / 1.055, vec3<f32>(2.4)), s / 12.92, s <= vec3<f32>(0.04045)) * fr.night[11].w;
+      // Relief: tilt the normal by the stored slopes along the local east and north. Lommel–Seeliger reflectance
+      // 2 μ0 / (μ0 + μ) (μ0 = n·sun, μ = n·view), the law of the dusty lunar surface: the full moon stays evenly bright to its
+      // limb and the craters show toward the terminator
+      let sl = (textureSampleLevel(t_moon, s_lin, uv, 1, lod).rg * 2.0 - 1.0) / 2.0;
+      let e = normalize(cross(az, nn) + vec3<f32>(1e-6, 0.0, 0.0)); let nth = cross(nn, e);
+      let n2 = normalize(nn - (e * sl.x + nth * sl.y) * smoothstep(0.0, 0.3, dot(nn, -d))); // relief fades at the limb
+      let mu0 = max(dot(n2, sd), 0.0);
+      let shade = 2.0 * mu0 / (mu0 + max(dot(n2, -d), 1e-3));
+      mcol = fr.night[8].rgb * alb * (0.035 + 0.965 * lit * shade);
+    } else {
+      let mar = n_vnoise(q * 2.2 + 0.37) * 0.65 + n_vnoise(q * 5.3 + 1.7) * 0.35;
+      mcol = fr.night[8].rgb * (0.035 + 0.965 * lit) * (0.72 + 0.28 * smoothstep(0.35, 0.65, mar));
+    }
+    col = mix(col, max(col, mcol), k * min(1.0, 0.09 / (aa * aa)) * (1.0 - smoothstep(1.0 - aa, 1.0 + aa, rr)));
+  }
+  if (!air) { return col; }
+  let g = max(mc, 0.0);
+  return col + fr.night[8].rgb * k * smoothstep(-0.01, 0.0, md.z) * fr.night[9].w * (pow(g, 6000.0) * 0.12 + pow(g, 400.0) * 0.035);
 }
 
 /// What a glossy surface at p reflects along R (unit): `sky` (the caller's sky radiance for R) or, for rays going down when
@@ -1017,6 +1078,7 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
   // Pixel angle (derivatives in uniform control flow, before the night branch)
   let px = max(length(fwidth(d)), 1e-5);
   if (fr.night[0].y > 0.001) { c += night_stars(d, px); }
+  if (fr.night[7].w > 0.0) { c = night_moon(c, d, px); }
   // exponential fog (light haze) turns the background into the horizon color (the sky layer has no fog)
   return vec4<f32>(c, 1.0);
 }

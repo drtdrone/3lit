@@ -35,8 +35,9 @@ pub(crate) struct FrameU {
     pub(crate) probe: [f32; 4],
     /// Glow channel gains (`Renderer::set_glow_gain`): channel c at glow[c / 4][c % 4]; channel 0 is always 1
     glow: [[f32; 4]; 4],
-    /// Night sky (`Env::night`): (night_w, stars, mag_limit, milky_way), (glow, star_grid), (city_glow, star_density), (mag_min, mag_max, 0, 0), sky_rot rows
-    night: [[f32; 4]; 7],
+    /// Night sky (`Env::night`): (night_w, stars, mag_limit, milky_way), (glow, star_grid), (city_glow, star_density), (mag_min, mag_max, 0, 0), sky_rot rows,
+    /// (moon_pos, moon_k), (moon_color, radius m), (direction toward the sun lighting the moon, lit fraction), (moon x axis, in air), (moon z axis, map scale or 0)
+    night: [[f32; 4]; 12],
 }
 /// Shadowed spot lights per frame (tiles in the second row of the shadow atlas)
 pub const SPOT_SHADOWS: usize = 4;
@@ -246,6 +247,8 @@ pub struct Renderer {
     water_refl: Option<f32>,
     water_refl_tex: Option<crate::passes::water_refl::WaterRefl>,
     refl_dummy_v: wgpu::TextureView,
+    /// Moon surface map (`set_moon_map`): texture, view (binding 30) and 1 / mean brightness (0 = none)
+    moon_tex: wgpu::Texture, moon_view: wgpu::TextureView, moon_scale: f32,
     dummy_scene_bg: wgpu::BindGroup,
     /// Spot shadow pass: pipeline, per-tile camera buffer (256-byte slots, dynamic offset) and its bind group; spot_req = some light asks for shadows
     spot_pipe: wgpu::RenderPipeline, spot_opaque_pipe: wgpu::RenderPipeline, spot_buf: wgpu::Buffer, spot_bg: wgpu::BindGroup, spot_req: bool,
@@ -651,6 +654,8 @@ impl Renderer {
             wgpu::BindGroupLayoutEntry { binding: 27, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
             wgpu::BindGroupLayoutEntry { binding: 28, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::CubeArray, multisampled: false }, count: None },
             wgpu::BindGroupLayoutEntry { binding: 29, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+            // Moon surface map: colour and slope layers
+            tex_entry(30, wgpu::TextureViewDimension::D2Array),
             ].into_iter().chain(ext_bind.iter().enumerate().map(|(k, b)| { let n = crate::ext::EXT_BINDING0 + k as u32; match b {
                 crate::ext::ExtBinding::Uniform { .. } => ubo_entry(n, fv), crate::ext::ExtBinding::Texture { filterable: true } => tex_entry(n, wgpu::TextureViewDimension::D2),
                 crate::ext::ExtBinding::Texture { filterable: false } => raw_entry(n) } })).collect::<Vec<_>>() });
@@ -775,6 +780,7 @@ impl Renderer {
         let white_lin = mk_1x1("white-lin", wgpu::TextureFormat::Rgba8Unorm, &[255, 255, 255, 255]);
         let flat_nrm = mk_1x1("flat-nrm", wgpu::TextureFormat::Rgba8Unorm, &[128, 128, 255, 255]);
         let refl_dummy_v = mk_1x1("refl-dummy", wgpu::TextureFormat::Rgba8Unorm, &[0, 0, 0, 0]);
+        let (moon_tex, moon_view, moon_scale) = crate::moonmap::upload(&device, &queue, None);
         let dummy_dep_v = device.create_texture(&wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some("dep-dummy"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: DEPTH, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }).create_view(&Default::default());
         let dummy_scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("scene-dummy"), layout: &grab_bgl, entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&refl_dummy_v) },
@@ -784,7 +790,7 @@ impl Renderer {
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.half_res_scene_copy, opt.tune.post.active(), &mut post, &refl_dummy_v);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, shadow_opaque_pipe, shadow_clear_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, moon_tex, moon_view, moon_scale, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -954,7 +960,7 @@ impl Renderer {
             let (h3, t3) = (e.shadow_half3, 2.0 * e.shadow_half3 / sh_size as f32);
             fu.shadow_px2 = [t2, if h2 > 0.0 { -1.0 / (3.0 * h2) } else { 0.0 }, sh_n as f32, 0.0];
             fu.shadow_px3 = [t3, if h3 > 0.0 { -1.0 / (3.0 * h3) } else { 0.0 }, if self.wetness.is_some() { 1.0 } else { 0.0 }, self.wetness.unwrap_or(0.0)];
-            if e.shadow && self.tune.shadows { shadow = Some((sh_tex.create_view(&Default::default()), sh_size, e.shadow_half, e.shadow_far, if sh_n >= 2 { h2 } else { 0.0 }, if sh_n >= 3 { h3 } else { 0.0 })); }
+            if e.shadow && self.tune.shadows && e.sun_above() > 0.0 { shadow = Some((sh_tex.create_view(&Default::default()), sh_size, e.shadow_half, e.shadow_far, if sh_n >= 2 { h2 } else { 0.0 }, if sh_n >= 3 { h3 } else { 0.0 })); }
         }
         let macro_v = self.mipped(MACRO_N, MACRO_N, &macro_rgba());
         // Extension resources (frame binding EXT_BINDING0 + k): zero-filled if there are no scene values
@@ -1230,6 +1236,7 @@ impl Renderer {
             wgpu::BindGroupEntry { binding: 27, resource: self.fix.vp_buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 28, resource: tv(&self.probes.view) },
             wgpu::BindGroupEntry { binding: 29, resource: self.probes.buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 30, resource: tv(&self.moon_view) },
         ]);
         e.extend(res.ext.iter().enumerate().map(|(k, r)| wgpu::BindGroupEntry { binding: crate::ext::EXT_BINDING0 + k as u32, resource: match r { ExtRes::Buf(b) => b.as_entire_binding(), ExtRes::Tex(t) => tv(t) } }));
         self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("frame"), layout: &self.frame_bgl, entries: &e })
@@ -1605,6 +1612,14 @@ impl Renderer {
     /// What glossy surfaces reflect besides the sky (kept across scenes). The shader function `refl_ground` gives the same reflection to
     /// shader extensions (for example a facade material)
     pub fn set_reflections(&mut self, r: crate::scene::Reflections) { self.refl = r; }
+    /// Surface map of the moon drawn by `NightSky` (None = the plain moon with noise maria). Builds mipmaps and slopes on the CPU,
+    /// so call it once, not per frame
+    pub fn set_moon_map(&mut self, m: Option<&crate::moonmap::MoonMap>) {
+        let (t, v, s) = crate::moonmap::upload(&self.device, &self.queue, m);
+        (self.moon_tex, self.moon_view, self.moon_scale) = (t, v, s);
+        self.rebuild_frame_bgs();
+        if let Some(sc) = &mut self.scene { sc.bundles = None; }
+    }
     /// Box-projected reflection probes (see `scene::Probe`), replacing the previous set; kept across scenes and captured
     /// again for each scene. `size` = face size in pixels (64..=512; 256 is a good default). Each probe takes 6 faces to
     /// capture (one face per frame by default, see `set_probe_budget`; every part that does not move drawn once per face) and is used once its capture is done.
@@ -1741,6 +1756,7 @@ impl Renderer {
                 // The inverse matrix for sky directions excludes the camera position (f64): an inverse containing the absolute position loses precision in f32, making sky and clouds jitter with the camera
                 sc.frame_u.inv_vp = (v.view_proj.as_dmat4() * glam::DMat4::from_translation(v.eye.as_dvec3())).inverse().as_mat4().to_cols_array_2d();
                 sc.frame_u.cam = [v.eye.x, v.eye.y, v.eye.z, 1.0];
+                sc.frame_u.night[11][3] = self.moon_scale;
                 sc.frame_u.cam_fwd = [v.fwd.x, v.fwd.y, v.fwd.z, 0.0];
                 let (rg, ro) = (self.refl.ground, self.refl.single_origin);
                 sc.frame_u.refl = rg.map(|g| [g.albedo[0], g.albedo[1], g.albedo[2], g.z]).unwrap_or([0.0; 4]);
@@ -2083,15 +2099,36 @@ fn pick_lights(fu: &mut FrameU, lights: &[crate::scene::Light], n_dyn: usize, n_
 
 fn light_u(fu: &mut FrameU, e: &Env, shadow: bool) {
     let v4 = |a: [f32; 3], w: f32| [a[0], a[1], a[2], w];
-    fu.sun_dir = v4(e.sun_dir, 1.0); fu.sun_col = v4(e.sun, if shadow { 1.0 } else { 0.0 });
+    let up = e.sun_above();
+    fu.sun_dir = v4(e.sun_dir, 1.0); fu.sun_col = v4(e.sun.map(|c| c * up), if shadow && up > 0.0 { 1.0 } else { 0.0 });
     fu.hemi_sky = v4(e.hemi_sky, 0.0); fu.hemi_gnd = v4(e.hemi_ground, 0.0);
     fu.fog = [e.fog_mode as f32, e.fog_a, e.fog_b, 0.0]; fu.fog_col = v4(e.fog, 0.0);
-    fu.zenith = v4(e.zenith, 0.0); fu.horizon = v4(e.horizon, 0.0); fu.sun_disc = v4(e.sun_disc, e.sun_visible); fu.cloud = v4(e.cloud, e.veil);
+    fu.zenith = v4(e.zenith, 0.0); fu.horizon = v4(e.horizon, 0.0); fu.sun_disc = v4(e.sun_disc, e.sun_visible * up); fu.cloud = v4(e.cloud, e.veil);
     fu.night = match &e.night {
-        Some(n) => [[n.night_w.clamp(0.0, 1.0), n.stars.max(0.0), n.mag_limit, n.milky_way.max(0.0)], v4(n.glow, n.star_grid.max(1.0)), v4(n.city_glow, n.star_density.clamp(0.0, 1.0)),
-                    [n.mag_min, n.mag_max, 0.0, 0.0], v4(n.sky_rot[0], 0.0), v4(n.sky_rot[1], 0.0), v4(n.sky_rot[2], 0.0)],
-        None => [[0.0; 4]; 7],
+        Some(n) => {
+            let c = Vec3::from(n.moon_pos);
+            let mk = if c == Vec3::ZERO || n.moon_radius <= 0.0 { 0.0 } else { n.moon_k.max(0.0) };
+            // Moon-fixed axes: x toward the scene origin (the near side faces the earth), z the moon's north made square to x
+            let ax = (-c).normalize_or(Vec3::X);
+            let up = Vec3::from(n.moon_north).try_normalize().unwrap_or(Vec3::Z);
+            let az = (up - ax * ax.dot(up)).try_normalize().unwrap_or(Vec3::Y);
+            [[n.night_w.clamp(0.0, 1.0), n.stars.max(0.0), n.mag_limit, n.milky_way.max(0.0)], v4(n.glow, n.star_grid.max(1.0)), v4(n.city_glow, n.star_density.clamp(0.0, 1.0)),
+             [n.mag_min, n.mag_max, 0.0, 0.0], v4(n.sky_rot[0], 0.0), v4(n.sky_rot[1], 0.0), v4(n.sky_rot[2], 0.0),
+             v4(n.moon_pos, mk), v4(n.moon_color, n.moon_radius.max(0.0)), v4(moon_sun(c, n), n.moon_illum.clamp(0.0, 1.0)),
+             v4(ax.to_array(), if n.moon_in_air { 1.0 } else { 0.0 }), v4(az.to_array(), 0.0)]
+        }
+        None => [[0.0; 4]; 12],
     };
+}
+
+/// Direction toward the sun that lights the moon at c: `moon_sun_dir` when given, else from `moon_illum` seen from the origin
+/// (elongation ψ with illum = (1 − cos ψ) / 2), turned from the moon's direction toward straight down
+fn moon_sun(c: Vec3, n: &crate::scene::NightSky) -> [f32; 3] {
+    if let Some(s) = Vec3::from(n.moon_sun_dir).try_normalize() { return s.to_array(); }
+    let Some(m) = c.try_normalize() else { return [0.0; 3] };
+    let b = (Vec3::NEG_Z - m * -m.z).try_normalize().unwrap_or(Vec3::X);
+    let k = 1.0 - 2.0 * n.moon_illum.clamp(0.0, 1.0);
+    (m * k + b * (1.0 - k * k).max(0.0).sqrt()).to_array()
 }
 
 #[cfg(test)]

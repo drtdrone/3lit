@@ -171,7 +171,7 @@ impl IblPass {
                 sun_dir: [e.sun_dir[0], e.sun_dir[1], e.sun_dir[2], 1.0],
                 zenith: [e.zenith[0], e.zenith[1], e.zenith[2], 0.0],
                 horizon: [e.horizon[0], e.horizon[1], e.horizon[2], 0.0],
-                sun_disc: [e.sun_disc[0], e.sun_disc[1], e.sun_disc[2], e.sun_visible],
+                sun_disc: [e.sun_disc[0], e.sun_disc[1], e.sun_disc[2], e.sun_visible * e.sun_above()],
                 cloud: [e.cloud[0], e.cloud[1], e.cloud[2], e.veil],
                 hemi_gnd: [e.hemi_ground[0], e.hemi_ground[1], e.hemi_ground[2], 0.0],
                 params: [rough, size as f32, 0.0, 0.0],

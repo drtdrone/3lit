@@ -3,10 +3,13 @@
 //! - stars show above the horizon only, and fewer with a brighter limiting magnitude
 //! - stars turn with `sky_rot`: turning the camera and the sky together gives the same picture
 //! - city glow lights the low sky more than the high sky; the twilight glow sits toward the sun's bearing
+//! - the moon: a full disc is lit across, a half moon on the side of `moon_sun_dir`, a new moon is dark; below the horizon it is not drawn;
+//!   at real size and distance it has the real angular size, and a camera flown up to it sees a large sphere
+//! - a sun below the horizon gives no disc and no sun light (the same picture as a sun of colour 0)
 //!   cargo test --release --test night_sky
 use glam::{Mat4, Vec3};
 use trilit::render::{Options, Renderer, View};
-use trilit::scene::{Env, Material, NightSky, Part, Scene, Vertex};
+use trilit::scene::{Env, Material, NightSky, Part, Scene, Vertex, MOON_DISTANCE, MOON_RADIUS};
 
 const W: u32 = 320;
 const H: u32 = 240;
@@ -92,4 +95,112 @@ fn city_and_twilight_glow() {
     let (toward, away) = (tw(1.5708, "tw_toward"), tw(-1.5708, "tw_away"));
     let (t, a) = (toward.get_pixel(W / 2, H / 2 - 4)[0], away.get_pixel(W / 2, H / 2 - 4)[0]);
     assert!(t > 40 && a < 4, "twilight glow should sit toward the sun's bearing: toward {t}, away {a}");
+}
+
+/// A moon in direction dir at a tenth of the real distance (a disc about 11 px wide here) with its lit side toward −y
+fn moon(illum: f32, dir: Vec3) -> NightSky {
+    NightSky { stars: 0.0, milky_way: 0.0, moon_pos: (dir.normalize() * MOON_DISTANCE * 0.1).into(), moon_k: 1.0, moon_illum: illum, moon_color: [1.0; 3],
+               moon_sun_dir: sun_for(illum, dir.normalize()).into(), ..NightSky::default() }
+}
+/// Sun direction giving lit fraction illum, turned from the moon toward −y
+fn sun_for(illum: f32, m: Vec3) -> Vec3 {
+    let b = (Vec3::NEG_Y - m * -m.y).normalize();
+    let k = 1.0 - 2.0 * illum;
+    m * k + b * (1.0 - k * k).sqrt()
+}
+fn red(img: &image::RgbaImage, x: u32, y: u32) -> u8 { img.get_pixel(x, y)[0] }
+/// The dark side keeps earthshine (3.5 % of the lit side, about 50 of 255 after the sRGB curve); a lit side is above 120
+const DARK: u8 = 70;
+
+#[test]
+fn moon_phases() {
+    // Looking +x and up 0.3 rad at the moon: screen right is −y, the sun's side
+    let v = view(0.0, 0.3);
+    let (cx, cy) = (W / 2, H / 2);
+    let full = shot(dark_env(Some(moon(1.0, v.fwd))), &v, "moon_full");
+    let (l, c, r) = (red(&full, cx - 7, cy), red(&full, cx, cy), red(&full, cx + 7, cy));
+    assert!(l > 120 && c > 120 && r > 120, "full moon not lit across: {l} {c} {r}");
+    let half = shot(dark_env(Some(NightSky { moon_in_air: false, ..moon(0.5, v.fwd) })), &v, "moon_half");
+    let (l, r) = (red(&half, cx - 7, cy), red(&half, cx + 7, cy));
+    assert!(r > 120 && l < DARK, "half moon should be lit on the sun's side (right): left {l}, right {r}");
+    let new = shot(dark_env(Some(moon(0.0, v.fwd))), &v, "moon_new");
+    let (l, c, r) = (red(&new, cx - 7, cy), red(&new, cx, cy), red(&new, cx + 7, cy));
+    assert!(l.max(c).max(r) < DARK, "new moon should be dark: {l} {c} {r}");
+    // The glow around the disc follows the lit fraction
+    let (gf, gn) = (red(&full, cx + 20, cy), red(&new, cx + 20, cy));
+    assert!(gf > gn + 8, "glow should be brighter at full moon: full {gf}, new {gn}");
+    // The phase from moon_illum alone (no sun direction): lit side down
+    let derived = shot(dark_env(Some(NightSky { moon_sun_dir: [0.0; 3], moon_in_air: false, ..moon(0.5, v.fwd) })), &v, "moon_half_down");
+    let (top, bottom) = (red(&derived, cx, cy - 7), red(&derived, cx, cy + 7));
+    assert!(bottom > 120 && top < DARK, "half moon from moon_illum should be lit below: top {top}, bottom {bottom}");
+}
+
+#[test]
+fn moon_below_horizon_hidden() {
+    let v = view(0.0, 0.0);
+    let a = shot(dark_env(Some(NightSky { moon_k: 0.0, ..moon(1.0, Vec3::X) })), &v, "moon_off");
+    let up = shot(dark_env(Some(moon(1.0, Vec3::new(1.0, 0.0, 0.08)))), &v, "moon_up");
+    let below = shot(dark_env(Some(moon(1.0, Vec3::new(1.0, 0.0, -0.08)))), &v, "moon_below");
+    assert!(lit(&up, 0, H) > 50, "a moon above the horizon should show");
+    assert_eq!(a, below, "a moon below the horizon was drawn");
+}
+
+#[test]
+fn moon_is_a_sphere_in_place() {
+    // Real size and distance: from the origin it is about 0.52° wide (the real angular size)
+    let v = view(0.0, 0.3);
+    let real = NightSky { moon_pos: (v.fwd * MOON_DISTANCE).into(), ..moon(1.0, v.fwd) };
+    let img = shot(dark_env(Some(NightSky { moon_in_air: false, ..real })), &v, "moon_real");
+    let px = lit(&img, 0, H);
+    let focal = (H as f32 / 2.0) / (FOV / 2.0).tan();
+    let r = MOON_RADIUS / MOON_DISTANCE * focal;
+    let area = std::f32::consts::PI * r * r;
+    assert!((px as f32) > area * 0.5 && (px as f32) < area * 3.0 + 9.0, "real moon covers {px} px, expected about {area:.1}");
+    // Flown up to 4 radii (the camera stays at the origin and the moon is placed relative to it, as with a floating origin): a large sphere
+    let close = shot(dark_env(Some(NightSky { moon_in_air: false, moon_pos: (v.fwd * MOON_RADIUS * 4.0).into(), moon_sun_dir: (-v.fwd).into(), ..real })), &v, "moon_close");
+    let close_px = lit(&close, 0, H);
+    let rc = focal * (MOON_RADIUS / (MOON_RADIUS * 4.0)).asin().tan();
+    let ac = std::f32::consts::PI * rc * rc;
+    assert!((close_px as f32 - ac).abs() < ac * 0.1, "at 4 radii the moon covers {close_px} px, expected {ac:.0} (radius {rc:.1} px)");
+    // Seen at 4 radii from the side the sun lights, half lit when the sun is square to the view
+    let side = shot(dark_env(Some(NightSky { moon_in_air: false, moon_pos: (v.fwd * MOON_RADIUS * 4.0).into(), moon_sun_dir: [0.0, -1.0, 0.0], ..real })), &v, "moon_close_side");
+    let (l, r) = (red(&side, W / 2 - 30, H / 2), red(&side, W / 2 + 30, H / 2));
+    assert!(r > 120 && l < DARK, "close moon lit from the side: left {l}, right {r}");
+    // Parallax: a camera moved sideways sees a near sphere shift the other way on screen
+    let small = |eye: Vec3, name: &str| {
+        let proj = Mat4::perspective_infinite_reverse_rh(FOV, W as f32 / H as f32, 0.1);
+        let vv = View { view_proj: proj * Mat4::look_to_rh(eye, Vec3::X, Vec3::Z), eye, fwd: Vec3::X, focus: eye + Vec3::X * 10.0, fov_y: FOV };
+        shot(dark_env(Some(NightSky { moon_in_air: false, moon_pos: [1000.0, 0.0, 0.0], moon_radius: 50.0, moon_sun_dir: [-1.0, 0.0, 0.0], ..real })), &vv, name)
+    };
+    let cx = |img: &image::RgbaImage| { let (mut s, mut n) = (0.0f64, 0.0f64); for (x, _, p) in img.enumerate_pixels() { if p[0] > 60 { s += x as f64; n += 1.0; } } s / n.max(1.0) };
+    let (c0, c1) = (cx(&small(Vec3::ZERO, "moon_par0")), cx(&small(Vec3::new(0.0, -100.0, 0.0), "moon_par1")));
+    assert!(c1 < c0 - 10.0, "moving the camera toward −y (right on screen) should move the sphere left: {c0:.1} -> {c1:.1}");
+}
+
+/// A grey wall facing the sun's bearing (−x face at x = 20) and a floor, lit by the sun and a little hemisphere light
+fn sun_shot(sun_z: f32, sun: [f32; 3], visible: f32, name: &str) -> image::RgbaImage {
+    let mut r = Renderer::new_headless((W, H), &Options::default()).expect("renderer");
+    let v = |p: [f32; 3], n: [f32; 3]| Vertex { pos: p, nrm: n, uv: [0.0; 2], col: [1.0; 4], ext: [0.0; 4] };
+    let wall = Part::new("wall", vec![v([20.0, -30.0, -5.0], [-1.0, 0.0, 0.0]), v([20.0, 30.0, -5.0], [-1.0, 0.0, 0.0]), v([20.0, 30.0, 10.0], [-1.0, 0.0, 0.0]), v([20.0, -30.0, 10.0], [-1.0, 0.0, 0.0])],
+                         vec![0, 2, 1, 0, 3, 2], Material { base: [0.6, 0.6, 0.6, 1.0], ..Default::default() }, vec![Mat4::IDENTITY]);
+    let floor = Part::new("floor", vec![v([-50.0, -50.0, -2.0], [0.0, 0.0, 1.0]), v([50.0, -50.0, -2.0], [0.0, 0.0, 1.0]), v([50.0, 50.0, -2.0], [0.0, 0.0, 1.0]), v([-50.0, 50.0, -2.0], [0.0, 0.0, 1.0])],
+                          vec![0, 1, 2, 0, 2, 3], Material { base: [0.5, 0.5, 0.5, 1.0], ..Default::default() }, vec![Mat4::IDENTITY]);
+    let env = Env { sun_dir: Vec3::new(-1.0, 0.0, sun_z).normalize().into(), sun, hemi_sky: [0.1; 3], hemi_ground: [0.05; 3], shadow: true,
+                    zenith: [0.02; 3], horizon: [0.03; 3], sun_disc: [5.0; 3], sun_visible: visible, ..Env::default() };
+    r.set_scene(&Scene { env: Some(env), parts: vec![wall, floor], ..Default::default() });
+    let out = std::env::temp_dir().join(format!("trilit_night_{name}.png"));
+    // Looking at the wall (+x); the sun is behind the camera
+    r.frame(Some(&view(0.0, 0.05)), None, Some(&out)).expect("frame");
+    image::open(&out).expect("read shot").to_rgba8()
+}
+
+#[test]
+fn sun_below_horizon_gives_no_sun() {
+    let set = sun_shot(-0.1, [3.0; 3], 1.0, "sun_set");
+    let off = sun_shot(-0.1, [0.0; 3], 0.0, "sun_off");
+    assert_eq!(set, off, "a sun below the horizon still lit the scene or drew its disc");
+    let low = sun_shot(0.1, [3.0; 3], 1.0, "sun_low");
+    let wall = |i: &image::RgbaImage| i.get_pixel(W / 2, H / 2)[0];
+    assert!(wall(&low) > wall(&off) + 20, "a sun above the horizon should light the wall: {} vs {}", wall(&low), wall(&off));
+    assert!(wall(&off) > 0, "hemisphere light should remain");
 }
