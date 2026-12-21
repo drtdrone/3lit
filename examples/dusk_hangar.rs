@@ -21,6 +21,7 @@
 //!   (MSAA follows the quality tier unless --msaa or --no-msaa is given; Metal leaves it off by default)
 //!   --wall          with --bench-segments: per-frame wall time with a GPU wait (the "CPU rec" column), so work outside the frame counts
 //!   --feed          with --bench-segments: also draw a 640 x 360 camera feed into a live screen every second frame (30 Hz)
+//!   --ssr <steps>   lake reflection by screen-space ray steps instead of the planar mirror pass (0 = sky colour only)
 #[allow(dead_code)]
 mod common;
 use common::*;
@@ -58,6 +59,8 @@ struct Cfg {
     msaa: Option<bool>,
     wall: bool,
     feed: bool,
+    /// Lake reflection: planar mirror pass, or screen-space with this many steps (0 = sky colour only)
+    ssr: Option<u32>,
     quality: String,
     bench_segments: bool,
     size: (u32, u32),
@@ -81,6 +84,7 @@ fn parse_cfg() -> Cfg {
         msaa: None,
         wall: false,
         feed: false,
+        ssr: None,
         quality: "high".into(),
         bench_segments: false,
         size: (1280, 720),
@@ -105,6 +109,7 @@ fn parse_cfg() -> Cfg {
             "--no-msaa" => c.msaa = Some(false),
             "--wall" => c.wall = true,
             "--feed" => c.feed = true,
+            "--ssr" => c.ssr = it.next().and_then(|v| v.parse().ok()),
             "--quality" => {
                 if let Some(q) = it.next() {
                     c.quality = q;
@@ -1287,7 +1292,7 @@ impl Demo for DuskHangar {
         r.set_clouds(Some(&evening_clouds()));
         // Shoreline, pier piling & coastal boulder wetness darkening + gloss (0..0.25 m above z = 0)
         r.set_wetness_level(Some(0.0));
-        r.set_water_reflection(Some(0.0));
+        match self.cfg.ssr { Some(n) => r.set_water_ssr(n), None => r.set_water_reflection(Some(0.0)) }
         // Box-projected reflection probes: (1) inside the hangar bay for realistic wall/window/pendant reflections on the floatplane & floor,
         // (2) over the lakeside pier & moored floatplane cove for pier-lamp & forested-shore reflections.
         r.set_probes(

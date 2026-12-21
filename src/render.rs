@@ -370,6 +370,9 @@ fn make_pipe(device: &wgpu::Device, kit: &PipeKit, k: usize, consts: &[(&str, f6
             })
         }
 
+/// Most steps of a screen-space water reflection ray
+const WATER_SSR_MAX: u32 = 64;
+
 #[allow(clippy::too_many_arguments)]
 /// grab = scene copy (works with or without MSAA): draw the scene to an offscreen single-sample (or MSAA-resolved) image so color and depth can be copied for refraction/soft particles
 fn make_targets(device: &wgpu::Device, out_format: wgpu::TextureFormat, format: wgpu::TextureFormat, out_size: (u32, u32), rs: (u32, u32), msaa: u32, bgl: &wgpu::BindGroupLayout, smp: &wgpu::Sampler, late: bool, grab_bgl: &wgpu::BindGroupLayout, grab: bool, half_copy: bool, post_on: bool, post: &mut crate::passes::post::PostPass, refl_v: &wgpu::TextureView) -> Targets {
@@ -1826,6 +1829,11 @@ impl Renderer {
             self.retarget();
         }
     }
+    /// Screen-space reflections on water (`mode: 5`): each water pixel follows its reflected ray through the scene copy for up to
+    /// `steps` steps (0 = off, 16 = low, 32 = good, 64 = thin objects too; at most 64). Works at any water height, where
+    /// `set_water_reflection` mirrors one level only; water within 0.25 m of that level keeps the planar reflection. Reflects opaque
+    /// objects that are on screen; elsewhere the sky colour. Needs `set_scene_copy(true)`. Takes effect on the next frame
+    pub fn set_water_ssr(&mut self, steps: u32) { self.tune.water_ssr = steps; }
     /// Update post-processing settings (tone mapping, exposure, bloom, FXAA) at runtime.
     /// The HDR scene target is chosen in `Renderer::new`: if `Options::tune.post` was inactive then, the scene stays in the
     /// display format and later post settings work on clipped 8-bit values. To change exposure at runtime with full HDR range,
@@ -1895,6 +1903,8 @@ impl Renderer {
                 let (rg, ro) = (self.refl.ground, self.refl.single_origin);
                 sc.frame_u.refl = rg.map(|g| [g.albedo[0], g.albedo[1], g.albedo[2], g.z]).unwrap_or([0.0; 4]);
                 sc.frame_u.probe = [self.probes.ready as f32, (self.probes.mips() - 1) as f32, 0.0, 0.0];
+                sc.frame_u.shadow_px2[3] = if self.tg.grab.is_some() { self.tune.water_ssr.min(WATER_SSR_MAX) as f32 } else { 0.0 };
+                sc.frame_u.atlas2[3] = self.water_refl.unwrap_or(-1e9);
                 sc.frame_u.refl2 = match (rg, ro) { (None, _) => [0.0; 4], (Some(_), None) => [0.0, 0.0, 0.0, 1.0], (Some(_), Some(o)) => [o[0], o[1], o[2], 2.0] };
                 sc.spots = pick_lights(&mut sc.frame_u, &self.lights, self.n_dyn, self.n_fix, self.fix.size, &mut self.light_pick, v.eye, sc.spot_t, self.tune.shadows && self.spot_req, self.tune.light_clusters);
                 for k in 0..sc.spots as usize { self.queue.write_buffer(&self.spot_buf, 256 * k as u64, bytemuck::cast_slice(&sc.frame_u.spot_vp[k])); }

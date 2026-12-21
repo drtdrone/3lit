@@ -32,14 +32,14 @@ struct Frame {
   water: vec4<f32>,     // (time s, wind direction x, y (ENU), wave slope = waterSlope(wind speed))
   water2: vec4<f32>,    // x = capillary ripple slope variance (capillaryVar), y = river time s
   shadow_vp2: mat4x4<f32>, // mid shadow cascade
-  shadow_px2: vec4<f32>,   // (normal bias m, depth bias, cascade count 1..3, 0)
+  shadow_px2: vec4<f32>,   // (normal bias m, depth bias, cascade count 1..3, water screen-space reflection steps (0 = off))
   shadow_vp3: mat4x4<f32>, // optional 3rd (ultra-far) shadow cascade
   shadow_px3: vec4<f32>,   // (normal bias m, depth bias, 0, 0)
   lights: array<LightU, 128>, // dynamic lights (scene::Light), first nlight.x are used
   nlight: vec4<f32>,          // (count, cluster z_near, cluster 1/ln(z_far/z_near), clustered enabled)
   spot_vp: array<mat4x4<f32>, 4>, // spot shadow cameras
   atlas: vec4<f32>,  // (sun cell w / W, sun cell h / H, spot tile w / W, spot tile h / H)
-  atlas2: vec4<f32>, // (spot row top / H, 1 / tile, 0, 0)
+  atlas2: vec4<f32>, // (spot row top / H, 1 / tile, IBL on, planar water reflection height m (-1e9 = none))
   refl: vec4<f32>,   // reflected ground (albedo, z)
   refl2: vec4<f32>,  // (single origin, mode: 0 sky only, 1 ground, 2 ground seen from the single origin)
   probe: vec4<f32>,  // (probes usable, highest roughness mip, 0, 0)
@@ -1231,6 +1231,71 @@ fn vnoise(p: vec2<f32>) -> f32 {
   let i = floor(p); var f = fract(p); f = f * f * (3.0 - 2.0 * f);
   return mix(mix(rh(i), rh(i + vec2<f32>(1.0, 0.0)), f.x), mix(rh(i + vec2<f32>(0.0, 1.0)), rh(i + vec2<f32>(1.0, 1.0)), f.x), f.y);
 }
+// Screen-space reflection of the opaque scene copy (group 2) for a ray from p along unit R (upwards): rgb = scene colour at the
+// hit or the sky at the end of the ray, a = how much to trust it (0 = unknown). Steps are even in screen space, so a far shore costs the same as a near one;
+// the step that goes behind the scene is refined by bisection, and rejected when the ray passed behind something nearer instead
+// of meeting it (a vehicle between the camera and the shore)
+fn water_ssr(p: vec3<f32>, R: vec3<f32>, steps: u32) -> vec4<f32> {
+  let none = vec4<f32>(0.0);
+  let c0 = fr.view_proj * vec4<f32>(p, 1.0);
+  let d = fr.view_proj * vec4<f32>(R, 0.0);
+  var t = 4000.0;
+  if (d.w < 0.0) { t = min(t, (c0.w - 0.1) / -d.w); }
+  if (t <= 0.0 || c0.w <= 0.1) { return none; }
+  let c1 = c0 + d * t;
+  let a = c0.xyz / c0.w;
+  var b = c1.xyz / c1.w - a;
+  // stop at the screen edge
+  let e = (sign(b.xy) - a.xy) / select(b.xy, vec2<f32>(1e-6), abs(b.xy) < vec2<f32>(1e-6));
+  b *= clamp(min(select(1.0, e.x, abs(b.x) > 1e-6), select(1.0, e.y, abs(b.y) > 1e-6)), 0.0, 1.0);
+  // view distance from depth: w = zb / (depth - za), from the projection's own rows
+  let m = transpose(fr.view_proj);
+  let za = dot(m[2].xyz, m[3].xyz);
+  let zb = m[2].w - za * m[3].w;
+  let dim = vec2<f32>(textureDimensions(t_sdepth));
+  let hi_px = vec2<i32>(dim) - vec2<i32>(1);
+  let inv = 1.0 / f32(steps);
+  var s0 = 0.0;
+  var front = true;
+  for (var k = 1u; k <= steps; k++) {
+    let s1 = f32(k) * inv;
+    let q = a + b * s1;
+    let ds = textureLoad(t_sdepth, clamp(vec2<i32>((q.xy * vec2<f32>(0.5, -0.5) + 0.5) * dim), vec2<i32>(0), hi_px), 0);
+    let behind = ds > q.z;
+    if (behind) {
+      var lo = s0;
+      var hi = s1;
+      var dh = ds;
+      // Already behind at the last step (it was hidden by something nearer): no crossing to refine, only test how far behind
+      for (var j = 0; j < 5 && front; j++) {
+        let mid = 0.5 * (lo + hi);
+        let qm = a + b * mid;
+        let dm = textureLoad(t_sdepth, clamp(vec2<i32>((qm.xy * vec2<f32>(0.5, -0.5) + 0.5) * dim), vec2<i32>(0), hi_px), 0);
+        if (dm > qm.z) { hi = mid; dh = dm; } else { lo = mid; }
+      }
+      let qh = a + b * hi;
+      let wr = zb / max(qh.z - za, 1e-9);
+      let wl = zb / max(a.z + b.z * lo - za, 1e-9);
+      let ws = zb / max(dh - za, 1e-9);
+      if (wr - ws < 0.3 + select(0.1, 0.01, front) * wr + 1.5 * abs(wr - wl)) {
+        // fade at the screen edges and for rays coming back at the camera (it sees the far side of what they hit)
+        let g = smoothstep(vec2<f32>(0.0), vec2<f32>(0.03, 0.12), 1.0 - abs(qh.xy));
+        let back = 1.0 - smoothstep(0.3, 0.8, -dot(R, fr.cam_fwd.xyz));
+        return vec4<f32>(textureSampleLevel(t_scene, s_lin, qh.xy * vec2<f32>(0.5, -0.5) + 0.5, 0.0).rgb, g.x * g.y * back);
+      }
+    }
+    front = !behind;
+    s0 = s1;
+  }
+  // Nothing in the way and the ray's far end is open sky on screen: that sky (sun glow, clouds) is what the water mirrors
+  let q = a + b;
+  let uv = q.xy * vec2<f32>(0.5, -0.5) + 0.5;
+  if (d.w > 0.0 && textureLoad(t_sdepth, clamp(vec2<i32>(uv * dim), vec2<i32>(0), hi_px), 0) <= 0.0) {
+    let g = smoothstep(vec2<f32>(0.0), vec2<f32>(0.03, 0.12), 1.0 - abs(q.xy));
+    return vec4<f32>(textureSampleLevel(t_scene, s_lin, uv, 0.0).rgb, g.x * g.y);
+  }
+  return none;
+}
 fn water(i: VOut, ff: bool) -> vec4<f32> {
   let kind = mat.extra.z;
   let p = i.wpos.xy;
@@ -1307,7 +1372,18 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
   let rW = reflect(-V, nW);
   var refl_col = mix(fr.horizon.rgb, fr.zenith.rgb, pow(clamp(rW.z, 0.0, 1.0), 0.5));
   let rdim = textureDimensions(t_refl);
-  if (rdim.x > 1u && ff) {
+  // Screen-space reflections cover water that is not at the planar reflection's height (a river, a pond on a hill, no planar pass)
+  let ssr = u32(fr.shadow_px2.w);
+  let use_ssr = ssr > 0u && has_copy && abs(i.wpos.z - fr.atlas2.w) > 0.25;
+  if (use_ssr) {
+    let k = smoothstep(0.022, 0.05, fres); // looking down, the reflection is too weak to see: skip the trace
+    if (k > 0.0) {
+      // A third of the ripple slope: one ray per pixel cannot blur over the ripples, and the full slope tears the image apart
+      let r = reflect(-V, normalize(vec3<f32>(nW.xy * 0.3, nW.z)));
+      let h = water_ssr(i.wpos, normalize(vec3<f32>(r.xy, max(r.z, 0.02))), ssr);
+      refl_col = mix(refl_col, h.rgb, h.a * k);
+    }
+  } else if (rdim.x > 1u && ff) {
     let r_fade = smoothstep(0.0, 0.25, contact_h);
     let ruv = clamp(vec2<f32>(uv_sc.x, 1.0 - uv_sc.y) + nW.xy * (0.032 * r_fade), vec2<f32>(0.002), vec2<f32>(0.998));
     refl_col = textureSampleLevel(t_refl, s_lin, ruv, 0.0).rgb;
