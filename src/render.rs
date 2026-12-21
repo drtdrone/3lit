@@ -1701,7 +1701,10 @@ impl Renderer {
             self.retarget();
         }
     }
-    /// Update post-processing settings (tone mapping, exposure, bloom, FXAA) at runtime
+    /// Update post-processing settings (tone mapping, exposure, bloom, FXAA) at runtime.
+    /// The HDR scene target is chosen in `Renderer::new`: if `Options::tune.post` was inactive then, the scene stays in the
+    /// display format and later post settings work on clipped 8-bit values. To change exposure at runtime with full HDR range,
+    /// create the renderer with post active (for example exposure 1.0002, which matches exposure 1 within one step).
     pub fn set_post(&mut self, post: Post) {
         let was = self.tune.post.active();
         self.tune.post = post;

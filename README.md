@@ -222,6 +222,11 @@ opt.tune.post = Post {
 };
 ```
 
+`exposure` multiplies the whole HDR picture (sky, particles and lights alike) before tone mapping, so night scenes
+can lower exposure instead of dimming each light. Exposure 1 with no other stage keeps the post pass off and the
+picture bit-identical. The HDR target is picked when the renderer is made: to change exposure at runtime with full
+range, create it with post active (for example `exposure: 1.0002`, within one 8-bit step of exposure 1).
+
 ## Design rules
 
 These keep tile-based GPUs (Apple) fast and cost nothing on desktop GPUs:
