@@ -269,6 +269,8 @@ pub struct Renderer {
     /// Diagnostics: accumulated CPU time per frame stage \[ms\] (surface acquire, select/sort/upload, draw commands, submit, present)
     pub prof: [f64; 5],
     frame_n: u32,
+    /// Far shadow cascade slicing: last frame start, smoothed frame interval \[s\], frames since cascades 1 and 2 were drawn
+    sh_clock: Option<std::time::Instant>, sh_dt: f32, sh_age: [u32; 2],
     /// Automatic frame latency (Options::auto_latency, runs only on windows tied to display sync)
     auto_lat: Option<crate::latency::AutoLatency>,
     /// Ground height for the far shadow cascade (provided by the app; focus height if absent)
@@ -790,7 +792,7 @@ impl Renderer {
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.half_res_scene_copy, opt.tune.post.active(), &mut post, &refl_dummy_v);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, shadow_opaque_pipe, shadow_clear_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, moon_tex, moon_view, moon_scale, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, moon_tex, moon_view, moon_scale, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, sh_clock: None, sh_dt: 0.0, sh_age: [0; 2], inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -1730,6 +1732,12 @@ impl Renderer {
             if self.frame_n % 120 == 0 { self.target.refresh_period(); }
         }
         self.frame_n = self.frame_n.wrapping_add(1);
+        let now = std::time::Instant::now();
+        if let Some(t) = self.sh_clock {
+            let dt = (now - t).as_secs_f32().min(0.25);
+            self.sh_dt = if self.sh_dt > 0.0 { self.sh_dt + (dt - self.sh_dt) * 0.1 } else { dt };
+        }
+        self.sh_clock = Some(now);
         // Late acquire: the scene is drawn to a separate image (off) and submitted first; the screen surface is acquired just before the copy.
         // Mac waits 2~5 ms for the surface to be handed over, and the GPU draws the scene during that time
         let late = self.target.late() && view.is_some() && self.scene.is_some() && self.tg.off.is_some();
@@ -1768,10 +1776,17 @@ impl Renderer {
                 sc.spots = pick_lights(&mut sc.frame_u, &self.lights, self.n_dyn, self.n_fix, self.fix.size, &mut self.light_pick, v.eye, sc.spot_t, self.tune.shadows && self.spot_req, self.tune.light_clusters);
                 for k in 0..sc.spots as usize { self.queue.write_buffer(&self.spot_buf, 256 * k as u64, bytemuck::cast_slice(&sc.frame_u.spot_vp[k])); }
                 let kpx = self.rsize.1 as f32 / (2.0 * (v.fov_y * 0.5).tan());
-                // Time-sliced far shadow cascades: cascade 0 every frame, cascade 1 every 2nd frame, cascade 2 every 4th frame (all on first frame)
+                // Time-sliced far shadow cascades: cascade 0 every frame, cascades 1 and 2 every 2nd and 4th frame, or less often when frames come
+                // faster than Tune::shadow_far_hz needs (all on the first frame and after a sun change). Never both far cascades in one frame
+                // unless cascade 2 is already a frame late, so the extra work is spread out.
                 let clear_all_shadows = !sc.shadow_init;
-                let upd_c1 = clear_all_shadows || (self.frame_n & 1) == 0;
-                let upd_c2 = clear_all_shadows || (self.frame_n & 3) == 1;
+                let period = |base: u32, hz: f32| if hz > 0.0 && self.sh_dt > 0.0 { base.max((1.0 / (hz * self.sh_dt)) as u32) } else { base };
+                let (p1, p2) = (period(2, self.tune.shadow_far_hz[0]), period(4, self.tune.shadow_far_hz[1]));
+                self.sh_age = [self.sh_age[0].saturating_add(1), self.sh_age[1].saturating_add(1)];
+                let upd_c1 = clear_all_shadows || self.sh_age[0] >= p1;
+                let upd_c2 = clear_all_shadows || (self.sh_age[1] >= p2 && !upd_c1) || self.sh_age[1] > p2;
+                if upd_c1 { self.sh_age[0] = 0; }
+                if upd_c2 { self.sh_age[1] = 0; }
                 if let Some((_, size, half, far, half2, half3)) = &sc.shadow {
                     // Shadow box follows the camera, snapped to shadow texels (prevents shimmering)
                     let l = Vec3::from_slice(&sc.frame_u.sun_dir[..3]).normalize();

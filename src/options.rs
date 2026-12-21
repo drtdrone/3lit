@@ -30,6 +30,10 @@ pub struct Tune {
     pub blend: bool,
     /// Sun shadows
     pub shadows: bool,
+    /// Smallest redraw rate \[Hz\] of far sun shadow cascades 1 and 2. They are redrawn every 2nd and 4th frame at most often; when frames
+    /// come faster, the period grows so each still redraws at least this often (0 = keep the fixed 2 and 4 frame periods). Static geometry
+    /// looks the same; casters that move beyond the near cascade update their far shadow at this rate. Sun changes redraw all cascades at once
+    pub shadow_far_hz: [f32; 2],
     /// Override quality values: MSAA, shadow map size, ground macro variation layer count
     pub msaa: Option<bool>, pub shadow_size: Option<u32>, pub macro_layers: Option<u32>,
     /// When drawing without a refresh rate limit, acquire the surface only just before the display is free (only when vsync is off); acquire the surface late (submit the scene first, then acquire)
@@ -109,7 +113,7 @@ impl Post {
 
 impl Default for Tune {
     fn default() -> Self {
-        Tune { cull: true, cut_pre: true, px_cull: true, lod: true, lod_px: 0.5, lod_normal_weight: 0.3, material_pipelines: true, blend: true, shadows: true,
+        Tune { cull: true, cut_pre: true, px_cull: true, lod: true, lod_px: 0.5, lod_normal_weight: 0.3, material_pipelines: true, blend: true, shadows: true, shadow_far_hz: [30.0, 15.0],
             msaa: None, shadow_size: None, macro_layers: None, uncapped: true, late_acquire: false, scene_copy: false, cloud_taa: true, bundles: false, light_clusters: true, pbr: true, ibl: true, skinning: true, particle_sort: true, particle_depth_collision: true, post: Post::default(),
             front_to_back: true, half_res_mist: true, half_res_scene_copy: false, gpu_cull: false }
     }
