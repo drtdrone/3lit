@@ -2,7 +2,7 @@
 // car head and tail lights). Appended after shader.wgsl and compiled as one module (shares frame values). One instance per point,
 // four corners as a triangle strip, added to the scene colour (depth-tested, no depth write).
 struct LightPoint { p: vec4<f32>, c: vec4<f32>, d: vec4<f32>, k: vec4<f32> }; // (pos, size m), (colour, min px), (axis dir, axis_min), (cos inner, cos outer, far_min, star)
-struct PointsU { ch: vec4<f32> }; // x = glow channel (Material::glow_ch numbering)
+struct PointsU { ch: vec4<f32> }; // (glow channel (Material::glow_ch numbering), 0 all points / 1 those below z / 2 the others, z [m], 0)
 @group(1) @binding(40) var<storage, read> lp: array<LightPoint>;
 @group(1) @binding(41) var<storage, read> lp_i: array<f32>;
 @group(1) @binding(42) var<uniform> lpu: PointsU;
@@ -19,6 +19,7 @@ fn vs_point(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
   o.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
   let q = lp[ii];
   let p = q.p.xyz;
+  if (lpu.ch.y > 0.5 && (p.z < lpu.ch.z) != (lpu.ch.y < 1.5)) { return o; }
   let to_cam = fr.cam.xyz - p;
   let dist = max(length(to_cam), 0.1);
   let depth = dot(p - fr.cam.xyz, fr.cam_fwd.xyz);

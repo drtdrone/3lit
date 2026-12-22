@@ -45,7 +45,11 @@ pub struct LightPointsId(pub(crate) u32);
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Gpu { p: [f32; 4], c: [f32; 4], d: [f32; 4], k: [f32; 4] }
 
-struct Batch { id: u32, n: u32, ints: wgpu::Buffer, bg: wgpu::BindGroup, _pts: wgpu::Buffer, _u: wgpu::Buffer }
+struct Batch { id: u32, n: u32, ints: wgpu::Buffer, /** One per [`Side`] */ bg: [wgpu::BindGroup; 3] }
+
+/// Which points of the batches to draw: all, or those below / above the cloud base (drawn before / after the clouds when seen from above)
+#[derive(Clone, Copy)]
+pub(crate) enum Side { All, Low, High }
 
 struct Kit { pipe: wgpu::RenderPipeline, bgl: wgpu::BindGroupLayout }
 
@@ -70,14 +74,17 @@ impl LightPoints {
         let pts = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("light-points"), contents: bytemuck::cast_slice(if g.is_empty() { &one } else { &g }), usage: wgpu::BufferUsages::STORAGE });
         let ones = vec![1.0f32; points.len().max(1)];
         let ints = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("light-points-intensity"), contents: bytemuck::cast_slice(&ones), usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST });
-        let u = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("light-points-u"), contents: bytemuck::cast_slice(&[ch.min(crate::render::GLOW_CHANNELS as u8 - 1) as f32, 0.0, 0.0, 0.0]), usage: wgpu::BufferUsages::UNIFORM });
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("light-points"), layout: &kit.bgl, entries: &[
-            wgpu::BindGroupEntry { binding: 40, resource: pts.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 41, resource: ints.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 42, resource: u.as_entire_binding() }] });
+        let bg = [0.0f32, 1.0, 2.0].map(|side| {
+            let u = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("light-points-u"), usage: wgpu::BufferUsages::UNIFORM,
+                contents: bytemuck::cast_slice(&[ch.min(crate::render::GLOW_CHANNELS as u8 - 1) as f32, side, crate::clouds::Clouds::BASE, 0.0]) });
+            device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("light-points"), layout: &kit.bgl, entries: &[
+                wgpu::BindGroupEntry { binding: 40, resource: pts.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 41, resource: ints.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 42, resource: u.as_entire_binding() }] })
+        });
         let id = self.next;
         self.next += 1;
-        self.batches.push(Batch { id, n: points.len() as u32, ints, bg, _pts: pts, _u: u });
+        self.batches.push(Batch { id, n: points.len() as u32, ints, bg });
         LightPointsId(id)
     }
 
@@ -92,11 +99,11 @@ impl LightPoints {
     pub(crate) fn remove(&mut self, id: LightPointsId) { self.batches.retain(|b| b.id != id.0); }
 
     /// Draws every batch (frame values must be bound at group 0)
-    pub(crate) fn draw(&self, rp: &mut wgpu::RenderPass) {
+    pub(crate) fn draw(&self, rp: &mut wgpu::RenderPass, side: Side) {
         let Some(kit) = &self.kit else { return };
         rp.set_pipeline(&kit.pipe);
         for b in self.batches.iter().filter(|b| b.n > 0) {
-            rp.set_bind_group(1, &b.bg, &[]);
+            rp.set_bind_group(1, &b.bg[side as usize], &[]);
             rp.draw(0..4, 0..b.n);
         }
     }

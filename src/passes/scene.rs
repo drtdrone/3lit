@@ -1,6 +1,7 @@
 //! Scene pass: sky -> opaque (pipelines in material-kind order) -> alpha-cut materials (depth pre-pass -> equal depth only) -> grass and cloud composite -> light pools (from above the clouds: composite after what is below them) -> blended and additive materials (far to near) -> GPU particles.
 //! With scene copy (grab) on, the pass is split after the grass and cloud composite, color and depth are copied, then drawing continues:
 //! blended materials (water refraction and thickness, heat haze) read the copy in group(2). With it off, a single pass is kept (depth is not stored out of tile memory).
+use crate::lightpoints::Side;
 use crate::render::{Draw, SceneGpu, P_BLEND, P_CUT};
 
 /// Pipelines and overlays used by the scene pass. pipes = shared (outdoor 0~5, indoor 6~11, alpha-cut depth pre-pass 12, equal depth 13), spec = per material kind
@@ -153,6 +154,7 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
     if let (Some(cl), true) = (r.clouds, over) {
         let low = |di: usize| sc.parts[sc.draws[di].inst].below(crate::clouds::Clouds::BASE);
         for &di in &sc.blend_order { if low(di) { draw(&mut rp, di, &mut cur); } }
+        if let Some(p) = r.points { p.draw(&mut rp, Side::Low); }
         cl.composite(&mut rp); cur = usize::MAX;
         rp.set_bind_group(0, &sc.frame_bg, &[]);
         rp.set_bind_group(2, r.scene_bg, &[]);
@@ -161,7 +163,7 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
         for &di in &sc.blend_order { draw(&mut rp, di, &mut cur); }
     }
     if let Some(p) = r.particles { p.draw_filtered(&mut rp, r.scene_bg, if r.half_res_mist { Some(false) } else { None }); }
-    if let Some(p) = r.points { rp.set_bind_group(0, &sc.frame_bg, &[]); p.draw(&mut rp); }
+    if let Some(p) = r.points { rp.set_bind_group(0, &sc.frame_bg, &[]); p.draw(&mut rp, if over { Side::High } else { Side::All }); }
     // Display pass: same images through non-sRGB views, so blending works on the stored display values (as WebGL does)
     if let (true, Some((cu, ru))) = (disp, r.disp_target) {
         drop(rp);

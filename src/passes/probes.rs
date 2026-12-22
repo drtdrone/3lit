@@ -264,7 +264,7 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, sc: &S
             super::draw_inside(&mut rp, part, &planes, *ni);
         }
         l.pools.draw(&mut rp, &f.glow);
-        l.points.draw(&mut rp);
+        l.points.draw(&mut rp, crate::lightpoints::Side::All);
         drop(rp);
         if face == 5 {
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("probe-prefilter"), timestamp_writes: None });
