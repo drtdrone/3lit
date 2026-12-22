@@ -36,8 +36,18 @@ fn vs_point(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
   }
   // Glow radius in pixels from its size in metres, never under min_px; below that it dims with its true size, down to far_min
   let px = q.p.w * fr.shadow_px.w / depth;
-  var sz = max(q.c.w, px);
-  let dim = clamp(px / max(q.c.w, 1e-3), q.k.z, 1.0);
+  var mn = q.c.w;
+  var cap = 1.0;
+  if (fr.probe.w > 0.0) {
+    // Probe capture: the smallest radius covers the angle it has on screen, but at least 1.25 px of the coarser face, dimmed to
+    // the same total light. Flashers are left out (a capture would freeze them)
+    if (q.k.w > 0.0) { return o; }
+    mn = max(q.c.w * fr.probe.w, 1e-3);
+    let r = max(mn, px);
+    cap = min(1.0, (r * r) / (1.25 * 1.25));
+  }
+  var sz = max(max(mn, px), select(0.0, 1.25, cap < 1.0));
+  let dim = clamp(px / max(mn, 1e-3), q.k.z, 1.0) * cap;
   let col = q.c.rgb * lp_i[ii] * lobe * dim * lp_gain() * lp_fog(p);
   if (max(col.r, max(col.g, col.b)) < 1e-4) { return o; }
   let corner = vec2<f32>(f32(vi & 1u) * 2.0 - 1.0, f32(vi >> 1u) * 2.0 - 1.0);

@@ -10,8 +10,9 @@
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use std::path::PathBuf;
 use trilit::ext::ShaderExt;
-use trilit::render::{Options, Renderer, View};
-use trilit::scene::{Material, Panes, Part, Probe, ReflGround, Reflections, Scene, Vertex};
+use trilit::lightpoints::LightPoint;
+use trilit::render::{Options, Renderer, View, MAX_LIGHTS};
+use trilit::scene::{Env, Light, Material, Panes, Part, Probe, ReflGround, Reflections, Scene, Vertex};
 
 const W: u32 = 640;
 const H: u32 = 360;
@@ -283,4 +284,124 @@ fn panes_break_up_reflection_stably() {
     let (d_far, _) = diff_on_off_wall(&flat_far, &panes_far, &vf);
     eprintln!("panes from 600 m: mean change {d_far:.3} on the wall");
     assert!(d_far < 0.3, "sub-pixel panes still change the wall from 600 m ({d_far:.3})");
+}
+
+/// Night: no sun, almost no sky light
+fn night() -> Env {
+    Env { sun: [0.0; 3], sun_visible: 0.0, hemi_sky: [0.004; 3], hemi_ground: [0.002; 3], zenith: [0.001; 3], horizon: [0.002; 3], sun_disc: [0.0; 3], shadow: false, ..Env::default() }
+}
+fn far_view() -> View {
+    let (eye, at) = (Vec3::new(-1500.0, 900.0, 40.0), Vec3::new(0.0, 0.0, 10.0));
+    let proj = Mat4::perspective_infinite_reverse_rh(FOV, W as f32 / H as f32, 0.1);
+    View { view_proj: proj * Mat4::look_at_rh(eye, at, Vec3::Z), eye, fwd: (at - eye).normalize(), focus: at, fov_y: FOV }
+}
+/// Strongest green on the wall
+fn green_on_wall(img: &image::RgbaImage, v: &View) -> (u8, Vec2) {
+    let poly = wall_on_screen(v);
+    img.enumerate_pixels().map(|(x, y, p)| (p[1].saturating_sub(p[0].max(p[2])), Vec2::new(x as f32 + 0.5, y as f32 + 0.5))).filter(|(_, q)| inside(*q, &poly))
+        .fold((0, Vec2::ZERO), |a, b| if b.0 > a.0 { b } else { a })
+}
+
+/// A capture shows the light around the probe, not around the camera of that moment: captured while the camera is 1.7 km away
+/// (sun shadow maps and the lamp pick are all over there), the reflection must be the one captured from close by
+#[test]
+fn probe_capture_does_not_depend_on_the_camera() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let near = view(5.0);
+    let shot = |at: &View, env: Env, lamp: bool, high: f32, name: &str| {
+        let mut sc = scene(true);
+        for (k, n) in [(0, Vec3::Z), (1, -Vec3::Z)] { // canopy over the lower part of the blue front, or moved toward the sun by `high` m
+            let (a, u, w) = (Vec3::new(BLOCK.1[0], -6.0, 14.0) + Vec3::from(env.sun_dir) * high, Vec3::X * 6.0, Vec3::Y * 12.0);
+            let (v, i) = if k == 0 { quad(a, u, w, n) } else { quad(a, w, u, n) };
+            sc.parts.push(Part::new(&format!("canopy{k}"), v, i, Material { base: [0.4, 0.4, 0.4, 1.0], ..Default::default() }, vec![Mat4::IDENTITY]));
+        }
+        sc.env = Some(env);
+        let mut r = renderer();
+        r.set_scene(&sc);
+        // more small bright lamps at the capture camera than one frame can hold, and one real lamp at the blue front
+        let mut lights: Vec<Light> = (0..MAX_LIGHTS + 8).map(|k| Light { pos: (at.eye + Vec3::Z * (3.0 + k as f32 * 0.01)).into(), color: [1.0; 3], intensity: 50.0, range: 1.0, spot: None, shadow: false }).collect();
+        if lamp { lights.push(Light { pos: [-38.0, 0.0, 8.0], color: [1.0; 3], intensity: 300.0, range: 40.0, spot: None, shadow: false }); }
+        r.set_lights(&lights);
+        r.set_probes(&[PROBE], 256);
+        r.set_probe_budget(6);
+        for _ in 0..2 { r.frame(Some(at), None, None).expect("frame"); }
+        assert_eq!(r.probes_pending(), 0);
+        r.set_lights(&[]);
+        r.frame(Some(&near), None, None).expect("frame");
+        grab(&mut r, &near, name).0
+    };
+    let bright = || Env { shadow: false, ..Env::default() };
+    for (what, env, dark, lamp, high) in [("sun", Env::default(), bright(), false, 0.0), ("tower", Env::default(), bright(), false, 500.0), ("lamp", night(), night(), true, 0.0)] {
+        let close = shot(&near, env.clone(), lamp, high, &format!("cap_{what}_near"));
+        let away = shot(&far_view(), env, lamp, high, &format!("cap_{what}_far"));
+        let without = shot(&near, dark, false, high, &format!("cap_{what}_without"));
+        let (d, _) = diff_on_off_wall(&close, &away, &near);
+        let (effect, _) = diff_on_off_wall(&close, &without, &near);
+        eprintln!("{what}: capture from far off {d:.3} from the one close by; the {what} itself makes {effect:.3}");
+        assert!(effect > 0.5, "the {what} does not show in the reflection ({effect:.3}): the test sees nothing");
+        assert!(d < 0.05, "{what}: capture depends on where the camera was ({d:.3})");
+    }
+}
+
+/// Street lamps (light points on a glow channel) show in the reflection where a mirror puts them, and the reflection follows the
+/// lamps being switched on: by itself with `set_probe_auto`, otherwise only after `recapture_probes`
+#[test]
+fn lamps_switched_on_reach_the_reflection() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let v = view(5.0);
+    let lamp = Vec3::new(-44.0, 0.0, 12.0);
+    let build = |auto: bool| {
+        let mut sc = scene(true);
+        sc.env = Some(night());
+        let mut r = renderer();
+        r.set_scene(&sc);
+        r.add_light_points(&[LightPoint { pos: lamp.into(), color: [0.0, 4.0, 0.0], size_m: 0.8, ..Default::default() }], 3);
+        r.set_glow_gain(3, 0.0);
+        r.set_probe_auto(auto);
+        // the first probe is out of reach of the wall: the second one must get its turn too
+        r.set_probes(&[Probe { pos: [200.0, 0.0, 5.0], min: [190.0, -10.0, 0.0], max: [210.0, 10.0, 20.0], margin: 1.0 }, PROBE], 256);
+        for _ in 0..13 { r.frame(Some(&v), None, None).expect("frame"); }
+        assert_eq!(r.probes_pending(), 0, "nothing changed, so nothing is captured again");
+        r
+    };
+    for auto in [true, false] {
+        let mut r = build(auto);
+        assert!(green_on_wall(&grab(&mut r, &v, "lamp_off").0, &v).0 < 8, "a lamp that is off shows in the reflection");
+        r.set_glow_gain(3, 1.0);
+        for _ in 0..13 { r.frame(Some(&v), None, None).expect("frame"); }
+        let g = green_on_wall(&grab(&mut r, &v, "lamp_on").0, &v);
+        if !auto {
+            assert!(g.0 < 8, "without set_probe_auto the capture changed by itself");
+            // asked again every frame, as an app does while time runs fast
+            for _ in 0..19 { r.recapture_probes(); r.frame(Some(&v), None, None).expect("frame"); }
+        }
+        let (g, at) = green_on_wall(&grab(&mut r, &v, "lamp_on").0, &v);
+        let want = project(&v, Vec3::new(-lamp.x, lamp.y, lamp.z));
+        eprintln!("auto {auto}: lamp in the wall {g}/255 at {at:.1?}, planar mirror {want:.1?}");
+        assert!(g > 40, "auto {auto}: the lamp does not show in the reflection ({g})");
+        assert!(at.distance(want) < 4.0, "auto {auto}: lamp at {at:.1?}, a mirror shows it at {want:.1?}");
+    }
+}
+
+/// `set_probe_auto` captures again after a visible change of light and leaves small changes and still light alone
+#[test]
+fn probe_auto_follows_the_sun() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let v = view(5.0);
+    let at = |deg: f32| { let (s, c) = (55.0 + deg).to_radians().sin_cos(); Env { sun_dir: [c, 0.0, s], ..Env::default() } };
+    let mut sc = scene(true);
+    sc.env = Some(at(0.0));
+    let mut r = renderer();
+    r.set_scene(&sc);
+    r.set_probe_auto(true);
+    r.set_probe_budget(3);
+    r.set_probes(&[PROBE], 64);
+    for _ in 0..3 { r.frame(Some(&v), None, None).expect("frame"); }
+    for (deg, again) in [(0.0, false), (0.5, false), (1.0, false), (2.0, true), (2.5, false), (4.0, true)] {
+        r.set_lighting(&at(deg));
+        r.frame(Some(&v), None, None).expect("frame");
+        assert_eq!(r.probes_pending() > 0, again, "sun moved to {deg} degrees");
+        r.frame(Some(&v), None, None).expect("frame");
+        assert_eq!(r.probes_pending(), 0);
+    }
 }

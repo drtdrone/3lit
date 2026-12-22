@@ -42,7 +42,7 @@ struct Frame {
   atlas2: vec4<f32>, // (spot row top / H, 1 / tile, IBL on, planar water reflection height m (-1e9 = none))
   refl: vec4<f32>,   // reflected ground (albedo, z)
   refl2: vec4<f32>,  // (single origin, mode: 0 sky only, 1 ground, 2 ground seen from the single origin)
-  probe: vec4<f32>,  // (probes usable, highest roughness mip, 0, 0)
+  probe: vec4<f32>,  // (probes usable, highest roughness mip, 0, capture face pixels per screen pixel; 0 outside a capture)
   glow: array<vec4<f32>, 4>, // glow channel gains (channel c at [c / 4][c % 4]; channel 0 = 1)
   night: array<vec4<f32>, 12>, // Env::night: (night_w, stars, mag_limit, milky_way), (glow, star_grid), (city_glow, star_density), (mag_min, mag_max, 0, 0), sky_rot rows, (moon_pos, moon_k), (moon_color, radius m), (sun dir for the moon, lit fraction), (moon x axis, in air), (moon z axis, 0)
 };

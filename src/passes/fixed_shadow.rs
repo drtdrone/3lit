@@ -39,16 +39,22 @@ impl FixedShadows {
 pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &SceneGpu, fx: &mut FixedShadows, pipe: &wgpu::RenderPipeline) {
     let take = fx.pending.len().min(PER_FRAME);
     for layer in fx.pending.drain(..take) {
-        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor { multiview_mask: None, label: Some("fixed-shadow"), color_attachments: &[],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &fx.layers[layer as usize], depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }), stencil_ops: None }),
-            timestamp_writes: None, occlusion_query_set: None });
-        rp.set_pipeline(pipe);
-        rp.set_bind_group(0, &fx.cam_bg, &[256 * layer]);
-        for d in sc.draws.iter().filter(|d| d.cast) { draw_all(&mut rp, &sc.parts, d); }
+        draw_map(enc, sc, &fx.layers[layer as usize], &fx.cam_bg, 256 * layer, pipe, None);
     }
 }
 
-fn draw_all(rp: &mut wgpu::RenderPass, parts: &[PartGpu], d: &crate::render::Draw) {
+/// One shadow map of everything that does not move, seen by the camera at `off` in the camera group (`planes` = its view, to skip
+/// instances outside)
+pub(crate) fn draw_map(enc: &mut wgpu::CommandEncoder, sc: &SceneGpu, view: &wgpu::TextureView, cam_bg: &wgpu::BindGroup, off: u32, pipe: &wgpu::RenderPipeline, planes: Option<&[glam::Vec4; 6]>) {
+    let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor { multiview_mask: None, label: Some("fixed-shadow"), color_attachments: &[],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }), stencil_ops: None }),
+        timestamp_writes: None, occlusion_query_set: None });
+    rp.set_pipeline(pipe);
+    rp.set_bind_group(0, cam_bg, &[off]);
+    for d in sc.draws.iter().filter(|d| d.cast) { draw_all(&mut rp, &sc.parts, d, planes); }
+}
+
+fn draw_all(rp: &mut wgpu::RenderPass, parts: &[PartGpu], d: &crate::render::Draw, planes: Option<&[glam::Vec4; 6]>) {
     let p = &parts[d.inst];
     let n = p.data.len() as u32;
     if p.moving || p.skin.is_some() || n == 0 || p.gen == 0 { return; }
@@ -58,5 +64,5 @@ fn draw_all(rp: &mut wgpu::RenderPass, parts: &[PartGpu], d: &crate::render::Dra
     rp.set_vertex_buffer(0, d.vb.slice(..));
     rp.set_vertex_buffer(1, p.buf.slice(..));
     rp.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-    rp.draw_indexed(0..*ni, 0, 0..n);
+    match planes { Some(pl) => super::draw_inside(rp, p, pl, *ni), None => rp.draw_indexed(0..*ni, 0, 0..n) }
 }

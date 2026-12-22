@@ -20,24 +20,24 @@ pub(crate) const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct FrameU {
-    pub(crate) view_proj: [[f32; 4]; 4], floor0: [f32; 4], vol0: [f32; 4], vols: [f32; 4], lamp: [f32; 4], detr: [f32; 4], dets: [f32; 4],
-    sun_dir: [f32; 4], sun_col: [f32; 4], hemi_sky: [f32; 4], hemi_gnd: [f32; 4], fog: [f32; 4], fog_col: [f32; 4], pub(crate) cam: [f32; 4], pub(crate) cam_fwd: [f32; 4],
-    zenith: [f32; 4], horizon: [f32; 4], sun_disc: [f32; 4], cloud: [f32; 4], macro_lo: [f32; 4], macro_hi: [f32; 4],
-    shadow_vp: [[f32; 4]; 4], pub(crate) inv_vp: [[f32; 4]; 4], pub(crate) shadow_px: [f32; 4], water: [f32; 4], water2: [f32; 4],
-    shadow_vp2: [[f32; 4]; 4], shadow_px2: [f32; 4],
-    shadow_vp3: [[f32; 4]; 4], shadow_px3: [f32; 4],
-    lights: [[[f32; 4]; 4]; MAX_LIGHTS], pub(crate) nlight: [f32; 4],
+    pub(crate) view_proj: [[f32; 4]; 4], pub(crate) floor0: [f32; 4], pub(crate) vol0: [f32; 4], pub(crate) vols: [f32; 4], pub(crate) lamp: [f32; 4], pub(crate) detr: [f32; 4], pub(crate) dets: [f32; 4],
+    pub(crate) sun_dir: [f32; 4], pub(crate) sun_col: [f32; 4], pub(crate) hemi_sky: [f32; 4], pub(crate) hemi_gnd: [f32; 4], pub(crate) fog: [f32; 4], pub(crate) fog_col: [f32; 4], pub(crate) cam: [f32; 4], pub(crate) cam_fwd: [f32; 4],
+    pub(crate) zenith: [f32; 4], pub(crate) horizon: [f32; 4], pub(crate) sun_disc: [f32; 4], pub(crate) cloud: [f32; 4], pub(crate) macro_lo: [f32; 4], pub(crate) macro_hi: [f32; 4],
+    pub(crate) shadow_vp: [[f32; 4]; 4], pub(crate) inv_vp: [[f32; 4]; 4], pub(crate) shadow_px: [f32; 4], pub(crate) water: [f32; 4], pub(crate) water2: [f32; 4],
+    pub(crate) shadow_vp2: [[f32; 4]; 4], pub(crate) shadow_px2: [f32; 4],
+    pub(crate) shadow_vp3: [[f32; 4]; 4], pub(crate) shadow_px3: [f32; 4],
+    pub(crate) lights: [[[f32; 4]; 4]; MAX_LIGHTS], pub(crate) nlight: [f32; 4],
     /// Spot shadow cameras, and the shadow atlas layout: (sun cell width / W, sun cell height / H, spot tile / W, spot tile / H), (spot row top / H, 1 / tile, 0, 0)
-    spot_vp: [[[f32; 4]; 4]; SPOT_SHADOWS], atlas: [f32; 4], atlas2: [f32; 4],
+    pub(crate) spot_vp: [[[f32; 4]; 4]; SPOT_SHADOWS], pub(crate) atlas: [f32; 4], pub(crate) atlas2: [f32; 4],
     /// Reflections: (ground albedo, ground z), (single origin, mode 0 sky only / 1 ground / 2 ground from the single origin)
-    refl: [f32; 4], refl2: [f32; 4],
-    /// Reflection probes: (probes usable, highest roughness mip, 0, 0)
+    pub(crate) refl: [f32; 4], pub(crate) refl2: [f32; 4],
+    /// Reflection probes: (probes usable, highest roughness mip, 0, capture face pixels per screen pixel; 0 outside a capture)
     pub(crate) probe: [f32; 4],
     /// Glow channel gains (`Renderer::set_glow_gain`): channel c at glow[c / 4][c % 4]; channel 0 is always 1
-    glow: [[f32; 4]; 4],
+    pub(crate) glow: [[f32; 4]; 4],
     /// Night sky (`Env::night`): (night_w, stars, mag_limit, milky_way), (glow, star_grid), (city_glow, star_density), (mag_min, mag_max, 0, 0), sky_rot rows,
     /// (moon_pos, moon_k), (moon_color, radius m), (direction toward the sun lighting the moon, lit fraction), (moon x axis, in air), (moon z axis, map scale or 0)
-    night: [[f32; 4]; 12],
+    pub(crate) night: [[f32; 4]; 12],
 }
 /// Shadowed spot lights per frame (tiles in the second row of the shadow atlas)
 pub const SPOT_SHADOWS: usize = 4;
@@ -238,6 +238,8 @@ pub struct Renderer {
     probe_kit: crate::passes::probes::Kit, probes: crate::passes::probes::Probes,
     /// Probe faces captured per frame (set_probe_budget)
     probe_budget: usize,
+    /// Capture probes again by themselves when the light changed (set_probe_auto)
+    probe_auto: bool,
     /// Glow channel gains (set_glow_gain), kept across scenes
     glow: [[f32; 4]; 4],
     refl: crate::scene::Reflections,
@@ -757,7 +759,7 @@ impl Renderer {
         ] });
         let fix = crate::passes::fixed_shadow::FixedShadows::new(&device, &spot_bgl, &joint_buf, 0, 1);
         let probe_kit = crate::passes::probes::Kit::new(&device, &queue);
-        let probes = crate::passes::probes::Probes::new(&device, &probe_kit, scene_fmt, msaa, 0, 1);
+        let probes = crate::passes::probes::Probes::new(&device, &probe_kit, scene_fmt, msaa, 0, 1, &spot_bgl, &joint_buf);
         let kit = PipeKit { shader, layout, format: scene_fmt, msaa, a2c: opt.diag.alpha_to_coverage };
         let pipes: Vec<Option<wgpu::RenderPipeline>> = (0..14).map(|_| None).collect();
         let s_lin = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::MipmapFilterMode::Linear, ..Default::default() });
@@ -797,7 +799,7 @@ impl Renderer {
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.half_res_scene_copy, opt.tune.post.active(), &mut post, &refl_dummy_v);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, shadow_opaque_pipe, shadow_clear_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, moon_tex, moon_view, moon_scale, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, sh_clock: None, sh_dt: 0.0, sh_age: [0; 2], inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, screens: Default::default(), scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, probe_auto: false, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, moon_tex, moon_view, moon_scale, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, sh_clock: None, sh_dt: 0.0, sh_age: [0; 2], inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, screens: Default::default(), scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -1060,7 +1062,7 @@ impl Renderer {
         self.joint_used = 0;
         self.fix.rev = u64::MAX;
         self.probes.rev = u64::MAX;
-        self.probes.ready = 0;
+        self.probes.reset();
         self.scene = Some(SceneGpu { frame_res, rev: 0, shadow_init: false, frame_u: fu, frame_buf, frame_bg, cull_bg, shadow_bg, frame_buf2, shadow_bg2, frame_buf3, shadow_bg3, parts, vis_buf, scratch, draws, opaque_order, blend_order, disp_order, outdoor: scene.env.is_some(), atlas, spot_t, spot_y: sh_size, spots: 0, shadow, bundles: None });
         self.rebuild_frame_bgs();
         for (si, sk) in &scene.skins {
@@ -1232,9 +1234,11 @@ impl Renderer {
         pg.cl = crate::cull::visibility::Clusters::new(&pg.sph, &pg.scl);
         Some((pg, draws))
     }
-    fn make_frame_bg(&self, frame_buf: &wgpu::Buffer, res: &FrameRes) -> wgpu::BindGroup {
+    fn make_frame_bg(&self, frame_buf: &wgpu::Buffer, res: &FrameRes) -> wgpu::BindGroup { self.make_frame_bg_with(frame_buf, res, None) }
+    /// `sun` replaces the scene's sun shadow map (binding 8)
+    fn make_frame_bg_with(&self, frame_buf: &wgpu::Buffer, res: &FrameRes, sun: Option<&wgpu::TextureView>) -> wgpu::BindGroup {
         let tv = wgpu::BindingResource::TextureView;
-        let mut e: Vec<wgpu::BindGroupEntry> = res.views.iter().map(|(b, v)| wgpu::BindGroupEntry { binding: *b, resource: tv(v) }).collect();
+        let mut e: Vec<wgpu::BindGroupEntry> = res.views.iter().map(|(b, v)| wgpu::BindGroupEntry { binding: *b, resource: tv(if *b == 8 { sun.unwrap_or(v) } else { v }) }).collect();
         e.extend([
             wgpu::BindGroupEntry { binding: 0, resource: frame_buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.s_lin) },
@@ -1257,7 +1261,7 @@ impl Renderer {
     fn rebuild_frame_bgs(&mut self) {
         let Some(sc) = &self.scene else { return };
         let bg = self.make_frame_bg(&sc.frame_buf, &sc.frame_res);
-        let cap: Vec<wgpu::BindGroup> = self.probes.frame_bufs.iter().map(|b| self.make_frame_bg(b, &sc.frame_res)).collect();
+        let cap: Vec<wgpu::BindGroup> = self.probes.frame_bufs.iter().map(|b| self.make_frame_bg_with(b, &sc.frame_res, Some(&self.probes.sh_view))).collect();
         let wr_bg = self.water_refl_tex.as_ref().map(|w| self.make_frame_bg(&w.frame_buf, &sc.frame_res));
         self.scene.as_mut().expect("scene").frame_bg = bg;
         self.probes.frame_bgs = cap;
@@ -1757,7 +1761,7 @@ impl Renderer {
         let n = probes.len() as u32;
         let size = if n == 0 { 1 } else { size.clamp(64, 512) };
         if self.probes.cap() < n || self.probes.size != size || (n == 0 && self.probes.cap() > 0) {
-            self.probes = crate::passes::probes::Probes::new(&self.device, &self.probe_kit, self.kit.format, self.kit.msaa, n, size);
+            self.probes = crate::passes::probes::Probes::new(&self.device, &self.probe_kit, self.kit.format, self.kit.msaa, n, size, &self.spot_pipe.get_bind_group_layout(0), &self.joint_buf);
             self.rebuild_frame_bgs();
         }
         self.probes.set(&self.queue, probes);
@@ -1767,7 +1771,13 @@ impl Renderer {
     /// move once, so raise it only while frame time does not matter (a loading screen: 36 fills 6 probes per frame) and set
     /// it back to 1 for play, where one face per frame keeps capture cost out of frame-time spikes
     pub fn set_probe_budget(&mut self, faces: usize) { self.probe_budget = faces.clamp(1, crate::passes::probes::MAX_FACES_PER_FRAME); }
-    /// Captures every probe again (lighting or time of day changed); the old captures stay in use until the new ones are done
+    /// Captures probes again by themselves when the light has visibly changed since their last capture: the sun by 1.5°, or a light,
+    /// sky or fog colour or a glow channel gain (`set_glow_gain`: street lamps, lit windows) by 8 %. One round at a time within
+    /// `set_probe_budget`, nothing while the light stays. Moved or switched lamps of `set_lights` and `update_ext` values are not
+    /// watched: call `recapture_probes` for those. Off by default
+    pub fn set_probe_auto(&mut self, on: bool) { self.probe_auto = on; }
+    /// Captures every probe again (lighting or time of day changed); the old captures stay in use until the new ones are done.
+    /// May be called every frame while time runs: a probe under way is finished first and the rest take turns
     pub fn recapture_probes(&mut self) { self.probes.queue_all(); }
     /// Probe faces still to capture (0 once every probe is up to date)
     pub fn probes_pending(&self) -> usize { if self.scene.as_ref().is_some_and(|sc| sc.rev != self.probes.rev) { self.probes.list.len() * 6 } else { self.probes.pending.len() } }
@@ -2038,9 +2048,12 @@ impl Renderer {
                     }
                     Pass::LightCull => { if sc.frame_u.nlight[3] > 0.5 { self.light_culler.cull(&mut enc, &sc.cull_bg, twc(Pass::LightCull)); } }
                     Pass::Scene => {
-                        if !self.probes.pending.is_empty() {
+                        if self.probe_auto { self.probes.queue_changed(&sc.frame_u); }
+                        // Lamps with cached shadows still to draw would light a capture through walls: wait for them
+                        if !self.probes.pending.is_empty() && (self.fix.pending.is_empty() || !self.tune.shadows) {
+                            let mut lit = crate::passes::probes::Lit { lights: &self.lights, n_dyn: self.n_dyn, n_fix: self.n_fix, fix_t: self.fix.size, pick: &mut self.light_pick, points: &self.points, pools: &self.pools, shadow_pipe: &self.spot_pipe };
                             let res = crate::passes::probes::Res { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, sky: &self.sky_pipe, scene_bg: &self.tg.scene_bg, clear };
-                            crate::passes::probes::record(&mut enc, &self.queue, sc, &mut self.probes, &self.probe_kit, &res, self.probe_budget);
+                            crate::passes::probes::record(&mut enc, &self.queue, sc, &mut self.probes, &self.probe_kit, &res, &mut lit, self.probe_budget);
                         }
                         if let (Some(plane_z), Some(wr)) = (self.water_refl, &mut self.water_refl_tex) {
                             let res = crate::passes::probes::Res { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, sky: &self.sky_pipe, scene_bg: &self.dummy_scene_bg, clear };
@@ -2206,7 +2219,7 @@ pub(crate) fn spot_cam(l: &crate::scene::Light, s: &crate::scene::Spot) -> (Mat4
 
 /// lights = dynamic [0, n_dyn), fixed with cached shadow layers [n_dyn, n_dyn + n_fix) (layer = index − n_dyn, tile fix_t), then baked (specular only)
 #[allow(clippy::too_many_arguments)]
-fn pick_lights(fu: &mut FrameU, lights: &[crate::scene::Light], n_dyn: usize, n_fix: usize, fix_t: u32, pick: &mut Vec<(f32, u32)>, eye: Vec3, spot_t: u32, shadows: bool, clustered: bool) -> u32 {
+pub(crate) fn pick_lights(fu: &mut FrameU, lights: &[crate::scene::Light], n_dyn: usize, n_fix: usize, fix_t: u32, pick: &mut Vec<(f32, u32)>, eye: Vec3, spot_t: u32, shadows: bool, clustered: bool) -> u32 {
     pick.clear();
     for (k, l) in lights.iter().enumerate() {
         if l.range <= 0.0 || l.intensity <= 0.0 { continue; }

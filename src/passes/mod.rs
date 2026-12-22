@@ -26,3 +26,16 @@ pub(crate) fn draw_part(rp: &mut wgpu::RenderPass, parts: &[crate::render::PartG
         rp.draw_indexed(0..*ni, 0, 0..n);
     }
 }
+
+/// Draws `ni` indices for the instances whose bounding spheres reach into `planes`, straight from the part's own instance buffer
+/// (one draw per run of neighbours). For passes with a camera of their own, outside the per-view selection of `cull::visibility`
+pub(crate) fn draw_inside(rp: &mut wgpu::RenderPass, p: &crate::render::PartGpu, planes: &[glam::Vec4; 6], ni: u32) {
+    let n = p.sph.len();
+    let mut j = 0;
+    while j < n {
+        if !crate::cull::visibility::inside(planes, &p.sph[j]) { j += 1; continue; }
+        let a = j;
+        while j < n && crate::cull::visibility::inside(planes, &p.sph[j]) { j += 1; }
+        rp.draw_indexed(0..ni, 0, a as u32..j as u32);
+    }
+}

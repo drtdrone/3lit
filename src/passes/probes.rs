@@ -1,8 +1,11 @@
 //! Box-projected reflection probes (`Renderer::set_probes`). Each probe renders the parts that do not move into six faces
 //! from its capture point (one face per frame, so filling a probe takes six frames), then prefilters them into a cube with
 //! roughness mips. Shading (shader.wgsl `probe_refl`) projects the reflected ray onto the box of every probe near the surface
-//! point and blends them by distance to the boxes. Probes are captured again when the scene changes (`SceneGpu::rev`) or on
-//! `Renderer::recapture_probes`; until a probe's first capture is done it is not used.
+//! point and blends them by distance to the boxes. Probes are captured again when the scene changes (`SceneGpu::rev`), on
+//! `Renderer::recapture_probes`, or by themselves when the light has changed (`Renderer::set_probe_auto`); until a probe's first
+//! capture is done it is not used. All six faces of a capture show the light of the moment its first face was drawn: that frame's
+//! values, the lamps picked around the probe (not around the camera) and a sun shadow map of the probe's own surroundings.
+//! Light points and light pools are drawn too, so street lamps show in night reflections.
 use crate::render::{FrameU, SceneGpu, DEPTH, P_BLEND};
 use glam::{Mat4, Vec3};
 
@@ -14,6 +17,12 @@ pub(crate) const FACES_PER_FRAME: usize = 1;
 pub const MAX_FACES_PER_FRAME: usize = 48;
 /// Probes at most
 pub const MAX_PROBES: usize = 64;
+/// Sun shadow map of the probe being captured \[px\]
+const SHADOW: u32 = 1024;
+/// How far toward the sun things still cast shadows into a capture \[m\]: towers and hills well outside the probe box count
+const SHADOW_BACK: f32 = 2000.0;
+/// Shadow camera slots: every probe that can start in one frame
+const SHADOW_SLOTS: usize = MAX_FACES_PER_FRAME / 6 + 1;
 /// Capture camera of each face: forward and up (right = forward × up). probes.wgsl `cap_sample` reads with the same bases
 const FACES: [(Vec3, Vec3); 6] = [(Vec3::X, Vec3::Z), (Vec3::NEG_X, Vec3::Z), (Vec3::Y, Vec3::Z), (Vec3::NEG_Y, Vec3::Z), (Vec3::Z, Vec3::Y), (Vec3::NEG_Z, Vec3::Y)];
 
@@ -58,11 +67,35 @@ pub(crate) struct Probes {
     pre_bgs: Vec<wgpu::BindGroup>,
     /// Face size, probes set, probes usable in shading (the leading ones whose first capture is done), faces still to draw (probe, face), scene revision captured
     pub(crate) size: u32, pub(crate) list: Vec<crate::scene::Probe>, pub(crate) ready: u32, pub(crate) pending: Vec<(u32, u32)>, pub(crate) rev: u64,
+    /// Sun shadow map around the probe being captured (frame binding 8 of the capture groups), its camera slots
+    pub(crate) sh_view: wgpu::TextureView, sh_cam: wgpu::Buffer, sh_bg: wgpu::BindGroup,
+    /// Frame values held for the probe being captured, and the light each probe was last captured in
+    held: Option<Box<FrameU>>, seen: Vec<Option<LightKey>>,
+}
+
+/// The parts of the frame values that decide how a capture looks: sun direction, colours (sun, sky and ground light, fog, zenith,
+/// horizon) and glow channel gains
+#[derive(Clone, Copy)]
+struct LightKey { dir: Vec3, col: [Vec3; 6], glow: [f32; 16] }
+
+impl LightKey {
+    fn of(f: &FrameU) -> Self {
+        let v = |a: [f32; 4]| Vec3::new(a[0], a[1], a[2]);
+        Self { dir: v(f.sun_dir), col: [v(f.sun_col), v(f.hemi_sky), v(f.hemi_gnd), v(f.fog_col), v(f.zenith), v(f.horizon)], glow: bytemuck::cast(f.glow) }
+    }
+    /// Different enough to see in a reflection: the sun moved 1.5°, or a colour or a gain changed by 8 %
+    fn differs(&self, o: &Self) -> bool {
+        let far = |a: f32, b: f32, eps: f32| (a - b).abs() > 0.08 * a.abs().max(b.abs()) + eps;
+        let sun = self.col[0].max_element().max(o.col[0].max_element()) > 1e-3;
+        (sun && self.dir.dot(o.dir) < 0.99966 * self.dir.length() * o.dir.length())
+            || self.col.iter().zip(&o.col).any(|(a, b)| (*a - *b).abs().max_element() > 0.08 * a.max_element().max(b.max_element()) + 1e-4)
+            || self.glow.iter().zip(&o.glow).any(|(a, b)| far(*a, *b, 0.01))
+    }
 }
 
 impl Probes {
     /// Room for `cap` probes of `size`² faces (a 1-probe 1×1 placeholder when cap = 0)
-    pub(crate) fn new(device: &wgpu::Device, kit: &Kit, fmt: wgpu::TextureFormat, msaa: u32, cap: u32, size: u32) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, kit: &Kit, fmt: wgpu::TextureFormat, msaa: u32, cap: u32, size: u32, spot_bgl: &wgpu::BindGroupLayout, joint_buf: &wgpu::Buffer) -> Self {
         let (cap, size) = if cap == 0 { (1, 1) } else { (cap, size) };
         let mips = MIPS.min(32 - size.leading_zeros());
         let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("probes"), size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 6 * cap }, mip_level_count: mips, sample_count: 1,
@@ -89,7 +122,14 @@ impl Probes {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&dst) },
             ] }));
         } }
-        Self { tex, view, buf, cap_layers, ms, depth, frame_bufs, frame_bgs: Vec::new(), pre_bgs, size, list: Vec::new(), ready: 0, pending: Vec::new(), rev: u64::MAX }
+        let ss = if size <= 1 { 1 } else { SHADOW };
+        let sh_view = device.create_texture(&wgpu::TextureDescriptor { label: Some("probe-shadow"), size: wgpu::Extent3d { width: ss, height: ss, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
+            dimension: wgpu::TextureDimension::D2, format: DEPTH, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[], texture_binding_view_dimension: None }).create_view(&Default::default());
+        let sh_cam = device.create_buffer(&wgpu::BufferDescriptor { label: Some("probe-shadow-cam"), size: 256 * SHADOW_SLOTS as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let sh_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("probe-shadow"), layout: spot_bgl, entries: &[
+            wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &sh_cam, offset: 0, size: wgpu::BufferSize::new(64) }) },
+            wgpu::BindGroupEntry { binding: 23, resource: joint_buf.as_entire_binding() }] });
+        Self { tex, view, buf, cap_layers, ms, depth, frame_bufs, frame_bgs: Vec::new(), pre_bgs, size, list: Vec::new(), ready: 0, pending: Vec::new(), rev: u64::MAX, sh_view, sh_cam, sh_bg, held: None, seen: Vec::new() }
     }
     pub(crate) fn cap(&self) -> u32 { if self.size <= 1 { 0 } else { self.tex.depth_or_array_layers() / 6 } }
     pub(crate) fn mips(&self) -> u32 { self.tex.mip_level_count() }
@@ -98,12 +138,39 @@ impl Probes {
         self.list = list.to_vec();
         let u: Vec<ProbeU> = list.iter().map(|p| ProbeU { pos: [p.pos[0], p.pos[1], p.pos[2], p.margin.max(1e-3)], lo: [p.min[0], p.min[1], p.min[2], 0.0], hi: [p.max[0], p.max[1], p.max[2], 0.0] }).collect();
         if !u.is_empty() { queue.write_buffer(&self.buf, 0, bytemuck::cast_slice(&u)); }
-        self.ready = 0;
+        self.reset();
         self.queue_all();
     }
-    pub(crate) fn queue_all(&mut self) {
+    /// Forgets every capture (new probes or a new scene): none is used until it is captured again
+    pub(crate) fn reset(&mut self) {
+        self.ready = 0;
         self.pending.clear();
-        self.pending.extend((0..self.list.len() as u32).flat_map(|p| (0..6).map(move |f| (p, f))));
+        self.held = None;
+        self.seen.clear();
+        self.seen.resize(self.list.len(), None);
+    }
+    /// Queues every probe once. A probe whose capture is under way is finished in the light it started in and comes last again; the
+    /// others keep their turn, so asking every frame (time running fast) still gets round to all of them
+    pub(crate) fn queue_all(&mut self) {
+        let n = self.list.len() as u32;
+        let (first, rest) = match self.pending.first() {
+            Some(&(p, f)) if f > 0 => ((p + 1) % n.max(1), 6 - f as usize),
+            Some(&(p, _)) => (p, 0),
+            None => (0, 0),
+        };
+        self.pending.truncate(rest);
+        self.pending.extend((0..n).flat_map(|k| (0..6).map(move |f| ((first + k) % n, f))));
+    }
+    /// Queues the probes last captured in a visibly different light, once the queue is empty
+    pub(crate) fn queue_changed(&mut self, f: &FrameU) {
+        if !self.pending.is_empty() || self.list.is_empty() { return; }
+        let now = LightKey::of(f);
+        for (p, s) in self.seen.iter().enumerate() {
+            if s.as_ref().is_some_and(|s| s.differs(&now)) { self.pending.extend((0..6).map(|f| (p as u32, f))); }
+        }
+        // Nearest to the camera first
+        let (list, eye) = (&self.list, Vec3::new(f.cam[0], f.cam[1], f.cam[2]));
+        self.pending.sort_by(|a, b| { let d = |p: u32| Vec3::from(list[p as usize].pos).distance_squared(eye); d(a.0).total_cmp(&d(b.0)).then(a.cmp(b)) });
     }
 }
 
@@ -113,27 +180,65 @@ pub(crate) struct Res<'a> {
     pub sky: &'a wgpu::RenderPipeline, pub scene_bg: &'a wgpu::BindGroup, pub clear: [f64; 3],
 }
 
+/// What lights a capture besides the frame values: the lamps to pick from (as `pick_lights`), sprites and pools, the shadow pipeline
+pub(crate) struct Lit<'a> {
+    pub lights: &'a [crate::scene::Light], pub n_dyn: usize, pub n_fix: usize, pub fix_t: u32, pub pick: &'a mut Vec<(f32, u32)>,
+    pub points: &'a crate::lightpoints::LightPoints, pub pools: &'a crate::lightpools::LightPools, pub shadow_pipe: &'a wgpu::RenderPipeline,
+}
+
+/// Frame values for a probe's six faces, taken when its first face is drawn; draws its sun shadow map (camera slot `slot`)
+fn hold(enc: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, sc: &SceneGpu, pr: &Probes, probe: &crate::scene::Probe, l: &mut Lit, slot: usize) -> Box<FrameU> {
+    let mut f = Box::new(sc.frame_u);
+    // Lamps near this probe. Spot tiles belong to the main camera's lamps: no per-frame spot shadows here (cached ones stay)
+    crate::render::pick_lights(&mut f, l.lights, l.n_dyn, l.n_fix, l.fix_t, l.pick, Vec3::from(probe.pos), 1, false, false);
+    f.nlight[3] = 0.0; // the light clusters belong to the main camera: loop over every light instead
+    if sc.shadow.is_none() { f.sun_col[3] = 0.0; }
+    if f.sun_col[3] > 0.5 {
+        let (lo, hi) = (Vec3::from(probe.min), Vec3::from(probe.max));
+        let half = ((hi - lo).truncate().length() * 0.75).clamp(40.0, 300.0);
+        let far = SHADOW_BACK + 1.5 * half;
+        let to_sun = Vec3::new(f.sun_dir[0], f.sun_dir[1], f.sun_dir[2]).normalize();
+        let up = if to_sun.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z };
+        let at = Vec3::new((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, lo.z);
+        let vp = Mat4::orthographic_rh(-half, half, -half, half, 0.0, far) * Mat4::look_to_rh(at + to_sun * SHADOW_BACK, -to_sun, up);
+        f.shadow_vp = vp.to_cols_array_2d();
+        f.shadow_px = [1.0 / SHADOW as f32, -1.0 / far, 2.0 * half / SHADOW as f32, 0.0];
+        f.shadow_px2[2] = 1.0; // one cascade that fills the whole map
+        f.atlas[0] = 1.0; f.atlas[1] = 1.0;
+        queue.write_buffer(&pr.sh_cam, 256 * slot as u64, bytemuck::cast_slice(&f.shadow_vp));
+        super::fixed_shadow::draw_map(enc, sc, &pr.sh_view, &pr.sh_bg, 256 * slot as u32, l.shadow_pipe, Some(&crate::cull::visibility::frustum(&vp, true)));
+    }
+    f
+}
+
 /// Captures up to `budget` pending faces, and prefilters a probe once its sixth face is drawn. Faces of one frame share the
 /// six capture layers; this is safe because each probe's prefilter is recorded right after its sixth face, before a later
 /// face can overwrite the layers
-pub(crate) fn record(enc: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, sc: &SceneGpu, pr: &mut Probes, kit: &Kit, r: &Res, budget: usize) {
+pub(crate) fn record(enc: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, sc: &SceneGpu, pr: &mut Probes, kit: &Kit, r: &Res, l: &mut Lit, budget: usize) {
     let take = pr.pending.len().min(budget.max(1)).min(pr.frame_bgs.len());
     let poff = if sc.outdoor { 0 } else { 6 };
+    let mut starts = 0;
     for slot in 0..take {
         let (p, face) = pr.pending.remove(0);
-        let Some(probe) = pr.list.get(p as usize) else { continue };
+        let Some(probe) = pr.list.get(p as usize).copied() else { continue };
+        if face == 0 || pr.held.is_none() {
+            pr.held = Some(hold(enc, queue, sc, pr, &probe, l, starts));
+            starts += 1;
+            pr.seen[p as usize] = Some(LightKey::of(&sc.frame_u));
+        }
         let pos = Vec3::from(probe.pos);
         let (fwd, up) = FACES[face as usize];
         let vp = Mat4::perspective_infinite_reverse_rh(std::f32::consts::FRAC_PI_2, 1.0, 0.05) * Mat4::look_to_rh(pos, fwd, up);
-        let mut f = sc.frame_u;
+        let mut f = **pr.held.as_ref().expect("held frame values");
         f.view_proj = vp.to_cols_array_2d();
         f.inv_vp = (vp.as_dmat4() * glam::DMat4::from_translation(pos.as_dvec3())).inverse().as_mat4().to_cols_array_2d();
         f.cam = [pos.x, pos.y, pos.z, 1.0];
         f.cam_fwd = [fwd.x, fwd.y, fwd.z, 0.0];
         f.shadow_px[3] = pr.size as f32 * 0.5;
-        f.nlight[3] = 0.0; // the light clusters belong to the main camera: loop over every light instead
-        f.probe = [0.0; 4]; // no probes inside a capture
+        // No probes inside a capture; w = face pixels per main-view pixel, so light points keep the angle they have on screen
+        f.probe = [0.0, 0.0, 0.0, pr.size as f32 * 0.5 / sc.frame_u.shadow_px[3].max(1.0)];
         queue.write_buffer(&pr.frame_bufs[slot], 0, bytemuck::bytes_of(&f));
+        let planes = crate::cull::visibility::frustum(&vp, false);
         let layer = &pr.cap_layers[face as usize];
         let (view, resolve) = match &pr.ms { Some(m) => (m, Some(layer)), None => (layer, None) };
         let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor { multiview_mask: None, label: Some("probe-capture"),
@@ -155,8 +260,10 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, sc: &S
             rp.set_vertex_buffer(0, d.vb.slice(..));
             rp.set_vertex_buffer(1, part.buf.slice(..));
             rp.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-            rp.draw_indexed(0..*ni, 0, 0..n);
+            super::draw_inside(&mut rp, part, &planes, *ni);
         }
+        l.pools.draw(&mut rp, &f.glow);
+        l.points.draw(&mut rp);
         drop(rp);
         if face == 5 {
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("probe-prefilter"), timestamp_writes: None });
