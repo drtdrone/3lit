@@ -949,6 +949,7 @@ impl Renderer {
     /// Upload the scene to the GPU. Returns elapsed time \[ms\]
     pub fn set_scene(&mut self, scene: &Scene) -> f64 {
         let t0 = std::time::Instant::now();
+        if let Some(a) = &mut self.auto_lat { if a.new_scene() && !self.target.set_latency(&self.device, 1) { a.cur = 2; } }
         self.scene = None; self.clouds = None; self.grass = None; self.groups.reset();
         let d2 = wgpu::TextureDimension::D2; let d3 = wgpu::TextureDimension::D3;
         let h16 = |v: &[f32]| v.iter().map(|x| half::f16::from_f32(*x).to_bits()).collect::<Vec<u16>>();
@@ -2267,7 +2268,7 @@ impl Renderer {
         if let (Some(a), true, true, Target::Window(_)) = (self.auto_lat.as_mut(), presented, view.is_some(), &self.target) {
             if self.frame_n % 120 == 0 { self.target.refresh_period(); }
             let cpu = ((t4 - t1).as_secs_f64() * 1e3) as f32;
-            if let Some(n) = a.after_present(self.target.period(), cpu, self.gpu_ms) { if !self.target.set_latency(&self.device, n) { a.cur = 3 - n; } }
+            if let Some(n) = a.after_present(std::time::Instant::now(), self.target.period(), cpu, self.gpu_ms) { if !self.target.set_latency(&self.device, n) { a.cur = 3 - n; } }
         }
         if let Some(ti) = self.lat_in.take() {
             self.lat_n = self.lat_n.wrapping_add(1);
