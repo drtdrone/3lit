@@ -2,6 +2,7 @@
 // Draw calls = one instanced draw per part piece (part x material). No memory allocation inside a frame (except the command encoder).
 // Outdoor scene: sun shadow map (follows the camera) → sky → scene, in that order. Overlay (2D UI) is the last pass of the same frame.
 // Other files do not use wgpu types, so a later comparison with a direct Metal backend only needs this file replaced (overlay.rs is the exception).
+use crate::lightpoints::Side;
 use crate::scene::{Env, Scene, Vertex};
 use crate::world::{PartDesc, PartId};
 #[path = "groups.rs"]
@@ -40,13 +41,19 @@ pub(crate) struct FrameU {
     pub(crate) night: [[f32; 4]; 12],
     /// Glossy screen-space reflections: camera of the frame held in the scene copy, (steps or 0, 0, 0, 0)
     pub(crate) hist_vp: [[f32; 4]; 4], pub(crate) hist: [f32; 4],
+    /// Detail shadow map (`Renderer::set_shadow_detail`): sun camera, (normal bias m, depth bias, on, 0)
+    pub(crate) detail_vp: [[f32; 4]; 4], pub(crate) detail: [f32; 4],
 }
 /// Shadowed spot lights per frame (tiles in the second row of the shadow atlas)
 pub const SPOT_SHADOWS: usize = 4;
 /// Glow channels (`Material::glow_ch`, `Renderer::set_glow_gain`), channel 0 = not on a channel
 pub const GLOW_CHANNELS: usize = 16;
-/// Culling views: main, sun near, sun mid, sun far, then one per spot shadow
-pub(crate) const VIEWS: usize = 4 + SPOT_SHADOWS;
+/// Tile of the detail shadow map in the second row of the shadow atlas (after the spot tiles; same pipelines and camera buffer)
+pub(crate) const DETAIL_TILE: usize = SPOT_SHADOWS;
+/// Culling views: main, sun near, sun mid, sun far, then one per spot shadow, then the detail shadow map
+pub(crate) const VIEWS: usize = 4 + SPOT_SHADOWS + 1;
+/// Views that can be drawn without spot shadows: main, three sun cascades, detail shadow map (room in the visible-instance buffer)
+const VIEWS_NO_SPOT: usize = 5;
 /// Dynamic lights drawn per frame (the nearest and brightest when more are set). Culled per 3D frustum cluster in `passes::lights`
 pub const MAX_LIGHTS: usize = 128;
 /// Per-scene (shader) extension resources
@@ -288,6 +295,8 @@ pub struct Renderer {
     auto_lat: Option<crate::latency::AutoLatency>,
     /// Ground height for the far shadow cascade (provided by the app; focus height if absent)
     shadow_ground: Option<f32>,
+    /// Detail shadow map: (center, half width \[m\])
+    shadow_detail: Option<([f32; 3], f32)>,
     /// Frames queued on the GPU: the surface is not waited on, so cap at 2 to keep the CPU from running ahead and growing the queue
     inflight: Arc<std::sync::atomic::AtomicU32>,
     /// Volumetric cloud layer (src/clouds.rs). Outdoor scenes with clouds only
@@ -765,7 +774,7 @@ impl Renderer {
         });
         let id_joints = vec![Mat4::IDENTITY.to_cols_array_2d(); MAX_JOINTS as usize];
         let joint_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("joints"), contents: bytemuck::cast_slice(&id_joints), usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST });
-        let spot_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("spot-shadow"), size: 256 * SPOT_SHADOWS as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let spot_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("spot-shadow"), size: 256 * (SPOT_SHADOWS + 1) as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let spot_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &spot_bgl, entries: &[
             wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &spot_buf, offset: 0, size: wgpu::BufferSize::new(64) }) },
             wgpu::BindGroupEntry { binding: 23, resource: joint_buf.as_entire_binding() },
@@ -812,7 +821,7 @@ impl Renderer {
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.half_res_scene_copy, opt.tune.post.active(), &mut post, &refl_dummy_v);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, shadow_opaque_pipe, shadow_clear_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, probe_auto: false, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, moon_tex, moon_view, moon_scale, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, sh_clock: None, sh_dt: 0.0, sh_age: [0; 2], inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, hist_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, screens: Default::default(), scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, shadow_detail: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, probe_auto: false, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, moon_tex, moon_view, moon_scale, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, sh_clock: None, sh_dt: 0.0, sh_age: [0; 2], inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, hist_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, screens: Default::default(), scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -962,9 +971,9 @@ impl Renderer {
         let sh_size = scene.env.as_ref().filter(|e| e.shadow).map(|e| e.shadow_size.min(self.quality.shadow)).unwrap_or(1);
         // Cascade count: 1 (near only), 2 (near + mid), or 3 (near + mid + ultra-far) placed side by side
         let sh_n: u32 = if !self.tune.shadows { 1 } else if scene.env.as_ref().is_some_and(|e| e.shadow && e.shadow_half2 > 0.0 && e.shadow_half3 > 0.0) { 3 } else if scene.env.as_ref().is_some_and(|e| e.shadow && e.shadow_half2 > 0.0) { 2 } else { 1 };
-        // Shadow atlas: sun cascades side by side in the top row, spot shadow tiles in a row below (tile 512 at quality low, else 1024)
+        // Shadow atlas: sun cascades side by side in the top row, spot shadow tiles and the detail map in a row below (tile 512 at quality low, else 1024)
         let spot_t: u32 = if self.tune.shadows { if self.quality.name == "low" { 512 } else { 1024 } } else { 1 };
-        let (aw, ah) = ((sh_size * sh_n).max(spot_t * SPOT_SHADOWS as u32), sh_size + spot_t);
+        let (aw, ah) = ((sh_size * sh_n).max(spot_t * (SPOT_SHADOWS + 1) as u32), sh_size + spot_t);
         fu.atlas = [sh_size as f32 / aw as f32, sh_size as f32 / ah as f32, spot_t as f32 / aw as f32, spot_t as f32 / ah as f32];
         fu.atlas2 = [sh_size as f32 / ah as f32, 1.0 / spot_t as f32, if self.tune.ibl { 1.0 } else { 0.0 }, 0.0];
         if let Some(e) = &scene.env { if self.tune.ibl { self.ibl.bake_env(&self.device, &self.queue, e); } }
@@ -976,7 +985,9 @@ impl Renderer {
         if let Some(e) = &scene.env {
             light_u(&mut fu, e, e.shadow);
             fu.macro_lo = v4(e.macro_lo, 0.0); fu.macro_hi = v4(e.macro_hi, self.quality.macro_layers as f32);
-            fu.shadow_px = [1.0 / sh_size as f32, -0.0004, 0.03, 0.0];
+            // Near cascade: biases follow the texel size (the pipelines add 1.5 texels of slope bias), so low things keep their shadow
+            let t1 = 2.0 * e.shadow_half / sh_size as f32;
+            fu.shadow_px = [1.0 / sh_size as f32, -0.5 * t1 / e.shadow_far.max(1.0), t1, 0.0];
             // Mid & ultra-far cascades: normal bias = one shadow texel, depth bias 1 m (far = 3x half-width)
             let (h2, t2) = (e.shadow_half2, 2.0 * e.shadow_half2 / sh_size as f32);
             let (h3, t3) = (e.shadow_half3, 2.0 * e.shadow_half3 / sh_size as f32);
@@ -1034,7 +1045,7 @@ impl Renderer {
         if !scene.imp_bakes.is_empty() {
             let tb = std::time::Instant::now();
             let baker = self.imp.get_or_insert_with(|| crate::passes::impostor::ImpostorBaker::new(&self.device));
-            for b in &scene.imp_bakes { let v = baker.bake(&self.device, &self.queue, b, &img_views[b.bark].srgb, &img_views[b.leaf].srgb, self.diag.impostor_dump.as_deref()); img_views[b.out] = ImgView { srgb: v.clone(), lin: v }; }
+            for b in &scene.imp_bakes { let (srgb, lin) = baker.bake(&self.device, &self.queue, b, &img_views[b.bark].srgb, &img_views[b.leaf].srgb, self.quality.imp_cell, self.diag.impostor_dump.as_deref()); img_views[b.out] = ImgView { srgb, lin }; }
             if self.diag.verbose { eprintln!("impostor bake: {} species ({} ms)", scene.imp_bakes.len(), tb.elapsed().as_millis()); }
         }
 
@@ -1069,7 +1080,7 @@ impl Renderer {
                 if g.lod_err.len() > 1 { println!("lod {}: triangles {:?}, error mm {:?}", p.name, g.lod_tris, g.lod_err.iter().map(|e| (e * 1000.0 * 10.0).round() / 10.0).collect::<Vec<_>>()); }
             }
         }
-        let views = if self.spot_req { VIEWS } else { 4 };
+        let views = if self.spot_req { VIEWS } else { VIEWS_NO_SPOT };
         let vis_buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("vis"), size: (total.max(1) * views * 80) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let scratch = Vec::with_capacity(total * views);
         self.joint_used = 0;
@@ -1231,7 +1242,8 @@ impl Renderer {
             let mb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&mu), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST });
             let mat = {
                 let tvw = scr_col.or(m.image.or(m.photo.as_ref().map(|p| p.image)).and_then(|i| img_views.get(i)).map(|v| &v.srgb)).unwrap_or(&self.white);
-                let nrm_v = m.normal_map.and_then(|i| img_views.get(i)).map(|v| &v.lin).unwrap_or(&self.flat_nrm);
+                // a tree impostor keeps its baked normals in the linear view of its image
+                let nrm_v = m.normal_map.or(m.image.filter(|_| m.mode == 4)).and_then(|i| img_views.get(i)).map(|v| &v.lin).unwrap_or(&self.flat_nrm);
                 let mr_v = m.mr_map.and_then(|i| img_views.get(i)).map(|v| &v.lin).unwrap_or(&self.white_lin);
                 let ao_v = m.ao_map.and_then(|i| img_views.get(i)).map(|v| &v.lin).unwrap_or(&self.white_lin);
                 let emi_v = scr_emi.or(m.emissive_map.and_then(|i| img_views.get(i)).map(|v| &v.srgb)).unwrap_or(&self.white);
@@ -1323,7 +1335,7 @@ impl Renderer {
         Self::reorder(sc);
         sc.rev += 1;
         let total: usize = sc.parts.iter().map(|p| p.data.len()).sum();
-        grow_vis(&self.device, sc, total * if self.spot_req { VIEWS } else { 3 });
+        grow_vis(&self.device, sc, total * if self.spot_req { VIEWS } else { VIEWS_NO_SPOT });
         ids
     }
     /// Remove a part: drop its draws and free the slot (generation 0). Stale handles change nothing
@@ -1471,6 +1483,12 @@ impl Renderer {
     }
     /// Ground height for the far shadow cascade (so that when flying high, the ground below the focus stays within the cascade depth). None = focus height
     pub fn set_shadow_ground(&mut self, z: Option<f32>) { self.shadow_ground = z; }
+    /// Sharp sun shadows around one spot, on top of the cascades: `(center, half width [m])`, `None` = off (default). Made for a small
+    /// thing the camera follows (a drone of 0.5 m needs millimeters where the near cascade has centimeters): set it every frame to the
+    /// thing's position, with a half width that holds the thing and its shadow on the ground nearby (1 to 3 m for small drones). The map
+    /// has 1024 texels (512 at quality low) and is redrawn every frame with whatever casts into the square, far things included.
+    /// Needs sun shadows (`Env::shadow`)
+    pub fn set_shadow_detail(&mut self, d: Option<([f32; 3], f32)>) { self.shadow_detail = d.filter(|d| d.1 > 0.0); }
     /// Change only instance colors (icol) offset.. (instance matrices unchanged)
     pub fn update_instance_colors(&mut self, id: PartId, offset: u32, cols: &[[f32; 3]]) {
         let Some(sc) = &mut self.scene else { return };
@@ -1503,7 +1521,7 @@ impl Renderer {
         sc.bundles = None;
         sc.rev += 1;
         let total: usize = sc.parts.iter().map(|p| p.data.len()).sum();
-        grow_vis(&self.device, sc, total * if self.spot_req { VIEWS } else { 3 });
+        grow_vis(&self.device, sc, total * if self.spot_req { VIEWS } else { VIEWS_NO_SPOT });
     }
     /// Acquire the next frame's surface ahead (waits for the display to free one). Read input after acquiring. Surface acquire time is added to prof\[0\]
     pub fn acquire(&mut self) {
@@ -1656,7 +1674,7 @@ impl Renderer {
         let mut planes = [[glam::Vec4::ZERO; 6]; VIEWS];
         planes[0] = crate::cull::visibility::frustum(&v.view_proj, false);
         let cpx = if self.px_cull { self.quality.px_cull } else { 0.0 };
-        crate::cull::visibility::select(&mut sc.parts, &mut sc.scratch, &crate::cull::visibility::Params { eye: v.eye, planes, shadow: [false; 3], shadow_texel: [0.0; 3], shadow_lod: self.quality.shadow_lod, shape_lod: self.quality.shape_lod, spots: 0, spot_mask: 0, cull: self.cull, kpx, lod_px: self.lod_px, px_cull: cpx });
+        crate::cull::visibility::select(&mut sc.parts, &mut sc.scratch, &crate::cull::visibility::Params { eye: v.eye, planes, shadow: [false; 3], shadow_texel: [0.0; 3], shadow_lod: self.quality.shadow_lod, shape_lod: self.quality.shape_lod, spots: 0, spot_mask: 0, detail_texel: 0.0, cull: self.cull, kpx, lod_px: self.lod_px, px_cull: cpx });
         if !sc.scratch.is_empty() { self.queue.write_buffer(&sc.vis_buf, 0, bytemuck::cast_slice(&sc.scratch)); }
         if let Some(mut b) = sc.bundles.take() { b.fill(&self.queue, sc); sc.bundles = Some(b); }
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -1997,6 +2015,22 @@ impl Renderer {
                     if *half2 > 0.0 && upd_c1 { sc.frame_u.shadow_vp2 = make_far(*half2); }
                     if *half3 > 0.0 && upd_c2 { sc.frame_u.shadow_vp3 = make_far(*half3); }
                 }
+                // Detail map: same depth range as the near cascade, a small square around the given spot
+                sc.frame_u.detail = [0.0; 4];
+                let mut detail_texel = 0.0;
+                if let (Some((_, _, _, far, _, _)), Some((at, half))) = (&sc.shadow, self.shadow_detail) {
+                    let l = Vec3::from_slice(&sc.frame_u.sun_dir[..3]).normalize();
+                    let up = if l.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z };
+                    let texel = 2.0 * half / sc.spot_t as f32;
+                    detail_texel = texel;
+                    let lv0 = Mat4::look_to_rh(Vec3::ZERO, -l, up);
+                    let c = lv0.transform_point3(at.into());
+                    let center = lv0.transpose().transform_point3(Vec3::new((c.x / texel).round() * texel, (c.y / texel).round() * texel, c.z));
+                    let vp = Mat4::orthographic_rh(-half, half, -half, half, 0.0, *far) * Mat4::look_to_rh(center + l * (far * 0.5), -l, up);
+                    sc.frame_u.detail_vp = vp.to_cols_array_2d();
+                    sc.frame_u.detail = [texel, -0.5 * texel / far, 1.0, 0.0];
+                    self.queue.write_buffer(&self.spot_buf, 256 * DETAIL_TILE as u64, bytemuck::cast_slice(&sc.frame_u.detail_vp));
+                }
                 // Screen height in pixels / (2 tan(fov/2)): same value for tree leaf thinning (shader) and LOD selection
                 sc.frame_u.shadow_px[3] = kpx;
                 // Water: wave slope and ripple variance from wind (baked four-octave variance 0.1464)
@@ -2019,6 +2053,7 @@ impl Renderer {
                 if let Some(m) = shadow_vp2 { planes[2] = crate::cull::visibility::frustum(&m, true); }
                 if let Some(m) = shadow_vp3 { planes[3] = crate::cull::visibility::frustum(&m, true); }
                 for k in 0..sc.spots as usize { planes[4 + k] = crate::cull::visibility::frustum(&Mat4::from_cols_array_2d(&sc.frame_u.spot_vp[k]), true); }
+                if detail_texel > 0.0 { planes[4 + DETAIL_TILE] = crate::cull::visibility::frustum(&Mat4::from_cols_array_2d(&sc.frame_u.detail_vp), true); }
                 // LOD selection, culling, front-to-back sort (cull/visibility.rs)
                 let cpx = if self.px_cull { self.quality.px_cull } else { 0.0 };
                 let shadow_texel = sc.shadow.as_ref().map_or([0.0; 3], |(_, sz, h1, _, h2, h3)| {
@@ -2031,7 +2066,7 @@ impl Renderer {
                 } else {
                     (0..sc.spots).fold(0u32, |m, k| if ((k as u64) & 1) == ((self.frame_n as u64) & 1) { m | (1u32 << k) } else { m })
                 };
-                let drawn = crate::cull::visibility::select(&mut sc.parts, &mut sc.scratch, &crate::cull::visibility::Params { eye: v.eye, planes, shadow: [shadow_vp.is_some(), shadow_vp2.is_some(), shadow_vp3.is_some()], shadow_texel, shadow_lod: self.quality.shadow_lod, shape_lod: self.quality.shape_lod, spots: sc.spots as usize, spot_mask, cull: self.cull, kpx, lod_px: self.lod_px, px_cull: cpx });
+                let drawn = crate::cull::visibility::select(&mut sc.parts, &mut sc.scratch, &crate::cull::visibility::Params { eye: v.eye, planes, shadow: [shadow_vp.is_some(), shadow_vp2.is_some(), shadow_vp3.is_some()], shadow_texel, shadow_lod: self.quality.shadow_lod, shape_lod: self.quality.shape_lod, spots: sc.spots as usize, spot_mask, detail_texel, cull: self.cull, kpx, lod_px: self.lod_px, px_cull: cpx });
                 self.drawn = drawn;
                 if self.diag.part_stats && { static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 120 == 0 } { // Diagnostics: parts with many visible instances
                     let mut v: Vec<(u32, u64, &str)> = sc.parts.iter().filter(|p| p.show).map(|p| { let n: u32 = (0..p.lod_err.len()).map(|l| p.vis[l][0].1).sum(); let t: u64 = (0..p.lod_err.len()).map(|l| p.lod_tris[l] * p.vis[l][0].1 as u64).sum(); (n, t, p.name.as_str()) }).collect();
@@ -2056,7 +2091,7 @@ impl Renderer {
                         let sh_mask = 1u8 | if upd_c1 { 2u8 } else { 0u8 } | if upd_c2 { 4u8 } else { 0u8 };
                         let sun = sc.shadow.as_ref().map(|(_, size, _, _, h2, h3)| (*size, if *h3 > 0.0 { 3 } else if *h2 > 0.0 { 2 } else { 1 }, sh_mask));
                         if sun.is_some() || sc.spots > 0 {
-                            crate::passes::shadow::record(&mut enc, sc, sun, (&self.shadow_opaque_pipe, &self.shadow_pipe, &self.shadow_clear_pipe), (&self.spot_opaque_pipe, &self.spot_pipe, &self.spot_bg, spot_mask), clear_all_shadows, tw(Pass::Shadow));
+                            crate::passes::shadow::record(&mut enc, sc, sun, (&self.shadow_opaque_pipe, &self.shadow_pipe, &self.shadow_clear_pipe), (&self.spot_opaque_pipe, &self.spot_pipe, &self.spot_bg, spot_mask | if detail_texel > 0.0 { 1 << DETAIL_TILE } else { 0 }), clear_all_shadows, tw(Pass::Shadow));
                             sc.shadow_init = true;
                         } }
                     Pass::GrassBake => {
@@ -2135,7 +2170,9 @@ impl Renderer {
                                     occlusion_query_set: None,
                                 });
                                 rp.set_bind_group(0, &sc.frame_bg, &[]);
-                                self.particles.draw_filtered(&mut rp, &self.tg.scene_bg, Some(true));
+                                // from above the clouds, what is below them was drawn before the clouds (passes/scene.rs)
+                                let over = self.clouds.is_some() && sc.frame_u.cam[2] > crate::clouds::Clouds::BASE;
+                                self.particles.draw_filtered(&mut rp, &self.tg.scene_bg, Some(true), if over { Side::High } else { Side::All });
                             }
                             if self.tg.ms.is_none() || self.tg.grab.is_some() {
                                 let dst = self.tg.off.as_ref().map(|o| &o.0).unwrap_or_else(|| &tex.as_ref().expect("surface").view);

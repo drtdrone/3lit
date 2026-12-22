@@ -28,7 +28,7 @@ struct Frame {
   macro_hi: vec4<f32>,
   shadow_vp: mat4x4<f32>,
   inv_vp: mat4x4<f32>,
-  shadow_px: vec4<f32>, // (1/shadow map size, depth bias, normal bias m, screen height pixels / (2 tan(fov/2)))
+  shadow_px: vec4<f32>, // (1/shadow map size, depth bias, normal bias m at grazing light, screen height pixels / (2 tan(fov/2)))
   water: vec4<f32>,     // (time s, wind direction x, y (ENU), wave slope = waterSlope(wind speed))
   water2: vec4<f32>,    // x = capillary ripple slope variance (capillaryVar), y = river time s
   shadow_vp2: mat4x4<f32>, // mid shadow cascade
@@ -47,6 +47,8 @@ struct Frame {
   night: array<vec4<f32>, 12>, // Env::night: (night_w, stars, mag_limit, milky_way), (glow, star_grid), (city_glow, star_density), (mag_min, mag_max, 0, 0), sky_rot rows, (moon_pos, moon_k), (moon_color, radius m), (sun dir for the moon, lit fraction), (moon x axis, in air), (moon z axis, 0)
   hist_vp: mat4x4<f32>, // camera of the frame held in the scene copy while opaque parts are drawn (the previous frame)
   hist: vec4<f32>,      // (glossy reflection steps or 0, 0, 0, 0)
+  detail_vp: mat4x4<f32>, // detail shadow map (Renderer::set_shadow_detail), tile after the spot tiles
+  detail: vec4<f32>,      // (normal bias m, depth bias, on, 0)
 };
 // pos.w = range [m]; dir = unit spot direction, w = cos(outer) (-2 for a point light); col = colour x intensity, w = cos(inner)
 struct LightU { pos: vec4<f32>, dir: vec4<f32>, col: vec4<f32>, sh: vec4<f32> }; // sh = (shadow tile or -1, texel world size at 1 m, 0, 0)
@@ -273,32 +275,54 @@ fn imp_vs(v: VIn) -> VOut {
   o.clip = fr.view_proj * vec4<f32>(wp, 1.0);
   if (m > 0.999) { o.clip = vec4<f32>(0.0, 0.0, 0.0, 1.0); } // near tree: collapse the quad to a point (not drawn)
   o.wpos = wp;
-  // quad normal shaped like a round crown (center = toward the camera, sideways and up toward the edges)
-  o.nrm = normalize(fd + q / half * 0.8);
-  let vi = i32(mat.imp.w);
-  let off = vec2<f32>(f32(vi % 2), f32(vi / 2)) * 8.0;
+  // quad normal shaped like a round crown (center = toward the camera, sideways and up toward the edges), leaning up as leaves do:
+  // without that a far forest seen from the side is a dark band
+  o.nrm = normalize(fd + q / half * 0.8 + vec3<f32>(0.0, 0.0, 0.7));
+  let off = imp_off();
   let loc = vec2<f32>(v.uv.x + 0.5, 0.5 - v.uv.y);
   o.uv = (off + fq + loc) / 16.0;
   o.col = vec4<f32>(fq, min(fq + vec2<f32>(1.0), vec2<f32>(7.0)));
   o.lp = vec3<f32>(loc, v.icol.x);
   o.ln = vec3<f32>(gq - fq, m);
-  o.vo = vec3<f32>(off, 0.0);
+  o.vo = vec3<f32>(R[0].xy, 2.0 * half * sy / 0.28); // xy = heading of the tree, z = leaf clumps (0.28 m) across the quad
   return o;
+}
+// First cell of this material's variant (2 x 2 variants of 8 x 8 cells)
+fn imp_off() -> vec2<f32> { let vi = i32(mat.imp.w); return vec2<f32>(f32(vi % 2), f32(vi / 2)) * 8.0; }
+// Average leaf normal under this pixel, in the world: length 1 where the leaves face one way, shorter where they are mixed
+fn imp_normal(i: VOut) -> vec3<f32> {
+  let g0 = dpdx(i.uv); let g1 = dpdy(i.uv);
+  let s = 1.0 / 16.0; let w = i.ln.xy; let off = imp_off();
+  let sz = f32(textureDimensions(t_nrm).x);
+  let mg = 0.5 * max(1.0, max(length(g0), length(g1)) * sz) * 16.0 / sz;
+  let lc = clamp(i.lp.xy, vec2<f32>(mg), vec2<f32>(1.0 - mg));
+  let t = mix(mix(textureSampleGrad(t_nrm, s_rep, (off + i.col.xy + lc) * s, g0, g1), textureSampleGrad(t_nrm, s_rep, (off + i.col.zy + lc) * s, g0, g1), w.x),
+              mix(textureSampleGrad(t_nrm, s_rep, (off + i.col.xw + lc) * s, g0, g1), textureSampleGrad(t_nrm, s_rep, (off + i.col.zw + lc) * s, g0, g1), w.x), w.y);
+  let m = t.xyz / max(t.a, 0.02) * 2.0 - 1.0;
+  return vec3<f32>(i.vo.x * m.x - i.vo.y * m.y, i.vo.y * m.x + i.vo.x * m.y, m.z);
 }
 fn imp_frag(i: VOut) -> vec4<f32> {
   let g0 = dpdx(i.uv); let g1 = dpdy(i.uv);
-  let s = 1.0 / 16.0;
+  let s = 1.0 / 16.0; let off = imp_off();
+  let cell = i.lp.xy * i.vo.z;
+  let cpx = max(length(dpdx(cell)), length(dpdy(cell)));
   let w = i.ln.xy;
   // pull inward from cell edges (half a pixel at the mip level) so neighboring cells (other view directions) do not bleed in through mip filtering
-  let mp = max(0.0, log2(max(length(g0), length(g1)) * 1024.0));
-  let mg = 0.5 * exp2(mp) / 64.0;
-  let lc = clamp(i.lp.xy, vec2<f32>(mg), vec2<f32>(1.0 - mg));
-  let t = mix(mix(textureSampleGrad(t_base, s_rep, (i.vo.xy + i.col.xy + lc) * s, g0, g1), textureSampleGrad(t_base, s_rep, (i.vo.xy + i.col.zy + lc) * s, g0, g1), w.x),
-              mix(textureSampleGrad(t_base, s_rep, (i.vo.xy + i.col.xw + lc) * s, g0, g1), textureSampleGrad(t_base, s_rep, (i.vo.xy + i.col.zw + lc) * s, g0, g1), w.x), w.y);
   let sz = vec2<f32>(textureDimensions(t_base));
+  let mp = max(0.0, log2(max(length(g0), length(g1)) * sz.x));
+  let mg = 0.5 * exp2(mp) * 16.0 / sz.x;
+  let lc = clamp(i.lp.xy, vec2<f32>(mg), vec2<f32>(1.0 - mg));
+  let t = mix(mix(textureSampleGrad(t_base, s_rep, (off + i.col.xy + lc) * s, g0, g1), textureSampleGrad(t_base, s_rep, (off + i.col.zy + lc) * s, g0, g1), w.x),
+              mix(textureSampleGrad(t_base, s_rep, (off + i.col.xw + lc) * s, g0, g1), textureSampleGrad(t_base, s_rep, (off + i.col.zw + lc) * s, g0, g1), w.x), w.y);
   let mip = max(0.0, log2(max(length(g0 * sz), length(g1 * sz))));
   var col = t.rgb / max(t.a, 0.02);
-  let a = clamp(t.a * (1.0 + mip * 0.5), 0.0, 1.0);
+  var a = clamp(t.a * (1.0 + mip * 0.5), 0.0, 1.0);
+  // One image pixel is wider than a screen pixel close to the switch, which rounds off the crown: break outline and brightness up in
+  // clumps of leaves (green only, so thin trunks stay whole), gone where a clump is smaller than a pixel
+  let ih = fract(sin(dot(floor(cell), vec2<f32>(12.9898, 78.233))) * 43758.5453);
+  let ik = (1.0 - smoothstep(0.5, 1.4, cpx)) * clamp((1.0 - col.r / max(col.g, 1e-3)) * 8.0, 0.0, 1.0);
+  a = clamp(a + (ih - 0.5) * 0.9 * ik * step(0.02, a), 0.0, 1.0);
+  col *= 1.0 + (fract(ih * 17.0) - 0.5) * 0.5 * ik;
   let tint = i.lp.z;
   let leafy = clamp((col.g - max(col.r, col.b) * 0.95) * 10.0, 0.0, 1.0);
   col = mix(col, col * (0.9 + 0.2 * (tint * 0.5 + 0.5)), leafy);
@@ -403,8 +427,25 @@ fn shadow_pcf(uv: vec2<f32>, d: f32, c: f32, nc: f32) -> f32 {
 }
 fn shadow_at(p: vec3<f32>, n: vec3<f32>) -> f32 {
   if (fr.sun_col.w < 0.5) { return 1.0; }
+  // The offset along the normal matters only where the light grazes the surface
+  let ndl = dot(n, fr.sun_dir.xyz);
+  let slope = sqrt(max(1.0 - ndl * ndl, 0.0));
+  if (fr.detail.z > 0.5) {
+    let q = fr.detail_vp * vec4<f32>(p + n * fr.detail.x * slope, 1.0);
+    let e = max(abs(q.x), abs(q.y));
+    if (e < 0.98 && q.z >= 0.0 && q.z <= 1.0) {
+      let s = tile_pcf(4.0, vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5), q.z + fr.detail.y);
+      let w = smoothstep(0.85, 0.98, e);
+      if (w <= 0.0) { return s; }
+      return mix(s, shadow_cascades(p, n, slope), w);
+    }
+  }
+  return shadow_cascades(p, n, slope);
+}
+// Sun cascades only. slope = sine of the angle between the normal and the sun
+fn shadow_cascades(p: vec3<f32>, n: vec3<f32>, slope: f32) -> f32 {
   let nc = max(fr.shadow_px2.z, 1.0);
-  let q = fr.shadow_vp * vec4<f32>(p + n * fr.shadow_px.z, 1.0);
+  let q = fr.shadow_vp * vec4<f32>(p + n * fr.shadow_px.z * slope, 1.0);
   let uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
   // with two cascades, exclude one and a half texels at the cell edge so the neighbor cell is not read (with one, use the map up to its edge as before)
   let m = select(0.0, 1.5 * fr.shadow_px.x, nc > 1.5);
@@ -689,7 +730,7 @@ fn fs_cut_pre(i: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_cut_eq(i: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
   dither(i.clip.xy);
-  if (mmode() > 3.5) { let t = imp_frag(i); return vec4<f32>(fog_mix(sunlit(t.rgb, normalize(i.nrm), i.wpos), i.wpos), 1.0); }
+  if (mmode() > 3.5) { let t = imp_frag(i); return vec4<f32>(fog_mix(imp_lit(t.rgb, normalize(i.nrm), imp_normal(i), i.wpos), i.wpos), 1.0); }
   return vec4<f32>(shade(i, ff).rgb, 1.0);
 }
 
@@ -700,7 +741,7 @@ fn fs_cut(i: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
     let t = imp_frag(i);
     if (fr.probe.z > 0.5) { discard; }
     if (t.a < mat.flags.w || swap_noise(i.clip.xy) < i.ln.z) { discard; }
-    return vec4<f32>(fog_mix(sunlit(t.rgb, normalize(i.nrm), i.wpos), i.wpos), 1.0);
+    return vec4<f32>(fog_mix(imp_lit(t.rgb, normalize(i.nrm), imp_normal(i), i.wpos), i.wpos), 1.0);
   }
   let c = shade(i, ff);
   if (leaf_alpha(i, c.a / fade(i)) < mat.flags.w || faded(i)) { discard; }
@@ -819,10 +860,14 @@ fn spot_shadow(k: i32, p: vec3<f32>, n: vec3<f32>, texel: f32) -> f32 {
   let uv = vec2<f32>(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
   let m = 1.5 * fr.atlas2.y;
   if (any(uv < vec2<f32>(m)) || any(uv > vec2<f32>(1.0 - m)) || c.z > 1.0) { return 1.0; }
+  return tile_pcf(f32(k), uv, c.z);
+}
+// 3×3 comparison average in tile k of the second atlas row
+fn tile_pcf(k: f32, uv: vec2<f32>, d: f32) -> f32 {
   var s = 0.0;
   for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
     let u = uv + vec2<f32>(f32(x), f32(y)) * fr.atlas2.y;
-    s += textureSampleCompareLevel(t_shadow, s_cmp, vec2<f32>((f32(k) + u.x) * fr.atlas.z, fr.atlas2.x + u.y * fr.atlas.w), c.z);
+    s += textureSampleCompareLevel(t_shadow, s_cmp, vec2<f32>((k + u.x) * fr.atlas.z, fr.atlas2.x + u.y * fr.atlas.w), d);
   } }
   return s / 9.0;
 }
@@ -989,6 +1034,19 @@ fn sunlit_r(d: vec3<f32>, n: vec3<f32>, p: vec3<f32>, recv: bool) -> vec3<f32> {
   let sh = select(1.0, shadow_at(p, n), recv && ndl > 0.0);
   let hemi = mix(fr.hemi_gnd.rgb, fr.hemi_sky.rgb, n.z * 0.5 + 0.5);
   return d * (fr.sun_col.rgb * ndl * sh + hemi + dyn_lights_r(n, p, recv)) * 0.31830988618;
+}
+// Impostor light: sunlit() for a pixel that holds many leaves, plus sun coming through them toward the shaded side.
+// m = their average normal (imp_normal): the part |m| faces along m, the rest every way (a sphere of directions catches 1/4 of the sun).
+// n = smooth crown normal, only to start the shadow lookup on the sun side
+fn imp_lit(d: vec3<f32>, n: vec3<f32>, m: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
+  let l = fr.sun_dir.xyz;
+  let sh = shadow_at(p, select(-n, n, dot(n, l) >= 0.0));
+  let r = min(length(m), 1.0);
+  let front = 0.25 * (1.0 - r) + max(dot(m, l), 0.0);
+  let behind = front - dot(m, l);
+  let hemi = mix(fr.hemi_gnd.rgb, fr.hemi_sky.rgb, m.z * 0.5 + 0.5);
+  let back = (behind * 0.45 + 0.06) * vec3<f32>(1.05, 1.1, 0.55);
+  return d * (fr.sun_col.rgb * sh * (front + back) + hemi + dyn_lights_r(m / max(r, 1e-3), p, true)) * 0.31830988618;
 }
 // Glow channel gain of this material (Material::glow_ch, Renderer::set_glow_gain); 1 when not on a channel. Extensions may call it
 fn glow_gain() -> f32 { let c = u32(mat.wire.w); return select(fr.glow[c / 4u][c % 4u], 1.0, c == 0u); }
@@ -1533,7 +1591,9 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
       let h0 = fract(sin(dot(cid, vec2<f32>(12.9898, 78.233))) * 43758.5453);
       let tk = floor(fr.water.x * 6.0 + h0 * 17.0);
       let h1 = fract(sin(dot(cid + tk * vec2<f32>(3.17, 1.93), vec2<f32>(39.346, 11.135))) * 43758.5453);
-      c += fr.sun_col.rgb * 2.5 * step(1.0 - 0.25 * pf_s, h1) * fade;
+      // From high above a cell holds so many facets that they average out, and the smooth glint above already has their mean
+      let few = 1.0 - smoothstep(200.0, 1000.0, fr.cam.z - i.wpos.z);
+      c += fr.sun_col.rgb * 2.5 * step(1.0 - 0.25 * pf_s, h1) * fade * few;
     }
     var contact_foam = 0.0;
     if (has_bg && contact_h < 0.42) {

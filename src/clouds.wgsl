@@ -80,7 +80,8 @@ fn hash12(p: vec2<f32>) -> f32 {
 }
 
 // Find world point p in the previous frame image: reject if off screen or if the ground distance then differs greatly from now (previously occluded)
-fn reproject(p: vec3<f32>, sceneT: f32, hc: ptr<function, vec4<f32>>) -> bool {
+// hf = cloud front distance there (0 = none)
+fn reproject(p: vec3<f32>, sceneT: f32, hc: ptr<function, vec4<f32>>, hf: ptr<function, f32>) -> bool {
   let q = c.prev_vp * vec4<f32>(p, 1.0);
   if (q.w < 1.0) { return false; }
   let pu = vec2<f32>(q.x / q.w * 0.5 + 0.5, 0.5 - q.y / q.w * 0.5);
@@ -90,6 +91,7 @@ fn reproject(p: vec3<f32>, sceneT: f32, hc: ptr<function, vec4<f32>>) -> bool {
   let a = min(hd.z, 1e8); let b = min(sceneT, 1e8);
   if (abs(a - b) > 0.05 * max(b, 1.0) + 2.0) { return false; }
   *hc = textureSampleLevel(h_col, s_l, pu, 0.0);
+  *hf = hd.y;
   return true;
 }
 
@@ -134,7 +136,8 @@ fn fs_march(i: VO) -> MO {
           let hd0 = textureLoad(h_dep, clamp(vec2<i32>(pu0 * c.size.xy), vec2<i32>(0), n - 1), 0);
           let d_est = select(min(maxd, sceneT), hd0.x, hd0.x > 0.0);
           var hc = vec4<f32>(0.0);
-          if (reproject(ro + dir * d_est, sceneT, &hc)) {
+          var hf = 0.0;
+          if (reproject(ro + dir * d_est, sceneT, &hc, &hf)) {
             var o: MO;
             o.col = hc;
             o.dep = vec4<f32>(hd0.x, hd0.y, sceneT, 0.0);
@@ -180,11 +183,18 @@ fn fs_march(i: VO) -> MO {
   if (ws > 0.0 && c.cfg2.x > 0.0) { let th = exp(-c.cfg2.x * cd); S *= th; T = 1.0 - (1.0 - T) * th; }
   if (c.cfg2.y > 0.0 && c.cfg2.w > 0.5) {
     var hc = vec4<f32>(0.0);
-    if (reproject(ro + dir * select(min(maxd, sceneT), cd, ws > 0.0), sceneT, &hc)) { S = mix(S, hc.rgb, c.cfg2.y); T = mix(T, hc.a, c.cfg2.y); }
+    var hf = 0.0;
+    // A ray that met no cloud this time looks for the previous frame at the middle of the layer, not on the ground far behind it
+    let miss = select(min(maxd, sceneT), 0.5 * (t0 + t1), t1 > t0);
+    if (reproject(ro + dir * select(miss, cd, ws > 0.0), sceneT, &hc, &hf)) {
+      S = mix(S, hc.rgb, c.cfg2.y); T = mix(T, hc.a, c.cfg2.y);
+      // what is left of the previous frames' cloud keeps its place in depth
+      if (ws == 0.0 && T < 0.999) { tfront = hf; }
+    }
   }
   var o: MO;
   o.col = vec4<f32>(S, T);
-  o.dep = vec4<f32>(cd, select(0.0, tfront, ws > 0.0), sceneT, 0.0);
+  o.dep = vec4<f32>(cd, tfront, sceneT, 0.0);
   return o;
 }
 
@@ -195,8 +205,14 @@ fn fs_comp(i: VO) -> CO {
   let col = textureSampleLevel(t_col, s_r, uv, 0.0);
   if (col.a > 0.999) { discard; }
   let n = vec2<i32>(c.size.xy);
-  let px = clamp(vec2<i32>(uv * c.size.xy), vec2<i32>(0), n - 1);
-  let tf = textureLoad(t_dep, px, 0).y;
+  // Front distance: nearest of the four cells the colour is filtered from. A cell without cloud has none, and taking it alone would put
+  // the edge of the cloud behind the ground (seen from above) in some frames only
+  let p0 = vec2<i32>(floor(uv * c.size.xy - 0.5));
+  var tf = 0.0;
+  for (var k = 0; k < 4; k++) {
+    let d = textureLoad(t_dep, clamp(p0 + vec2<i32>(k & 1, k >> 1u), vec2<i32>(0), n - 1), 0).y;
+    if (d > 0.0 && (tf == 0.0 || d < tf)) { tf = d; }
+  }
   var depth = 0.0; // reverse-Z: 0 = farthest (sky)
   if (tf > 0.0) { let q = c.view_proj * vec4<f32>(c.cam.xyz + view_dir(i.ndc) * tf, 1.0); depth = clamp(q.z / q.w, 0.0, 1.0); }
   var o: CO; o.col = col; o.depth = depth; return o;

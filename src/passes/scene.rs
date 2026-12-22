@@ -154,7 +154,9 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
     if let (Some(cl), true) = (r.clouds, over) {
         let low = |di: usize| sc.parts[sc.draws[di].inst].below(crate::clouds::Clouds::BASE);
         for &di in &sc.blend_order { if low(di) { draw(&mut rp, di, &mut cur); } }
-        if let Some(p) = r.points { p.draw(&mut rp, Side::Low); }
+        // half-resolution mist too: far below, it covers few pixels
+        if let Some(p) = r.particles { p.draw_filtered(&mut rp, r.scene_bg, None, Side::Low); }
+        if let Some(p) = r.points { rp.set_bind_group(0, &sc.frame_bg, &[]); p.draw(&mut rp, Side::Low); }
         cl.composite(&mut rp); cur = usize::MAX;
         rp.set_bind_group(0, &sc.frame_bg, &[]);
         rp.set_bind_group(2, r.scene_bg, &[]);
@@ -162,8 +164,9 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
     } else {
         for &di in &sc.blend_order { draw(&mut rp, di, &mut cur); }
     }
-    if let Some(p) = r.particles { p.draw_filtered(&mut rp, r.scene_bg, if r.half_res_mist { Some(false) } else { None }); }
-    if let Some(p) = r.points { rp.set_bind_group(0, &sc.frame_bg, &[]); p.draw(&mut rp, if over { Side::High } else { Side::All }); }
+    let side = if over { Side::High } else { Side::All };
+    if let Some(p) = r.particles { p.draw_filtered(&mut rp, r.scene_bg, if r.half_res_mist { Some(false) } else { None }, side); }
+    if let Some(p) = r.points { rp.set_bind_group(0, &sc.frame_bg, &[]); p.draw(&mut rp, side); }
     // Display pass: same images through non-sRGB views, so blending works on the stored display values (as WebGL does)
     if let (true, Some((cu, ru))) = (disp, r.disp_target) {
         drop(rp);

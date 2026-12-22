@@ -14,6 +14,7 @@ const MIN_PX: f32 = 1.5;
 @group(1) @binding(30) var<storage, read> parts: array<Particle>;
 @group(1) @binding(31) var<uniform> pu: PartU;
 @group(1) @binding(32) var<storage, read> alive: array<u32>;
+@group(1) @binding(33) var<uniform> pside: vec4<f32>; // (0 all particles / 1 those below z / 2 the others, z [m], 0, 0)
 @group(3) @binding(0) var p_scene: texture_2d<f32>;
 @group(3) @binding(1) var p_sdepth: texture_depth_2d;
 
@@ -39,7 +40,7 @@ fn vs_particle(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32)
   let f = clamp(q.p0.w / max(q.p1.w, 1e-4), 0.0, 1.0);
   let c = mix(pu.c0, pu.c1, f);
   // Fully faded (no pixel would change an 8-bit colour): drop the quad. Fading mist is often largest at the end of its life
-  if (c.a < 1.0 / 255.0) { o.clip = vec4<f32>(0.0, 0.0, -2.0, 1.0); return o; }
+  if (c.a < 1.0 / 255.0 || (pside.x > 0.5 && (q.p0.z < pside.y) != (pside.x < 1.5))) { o.clip = vec4<f32>(0.0, 0.0, -2.0, 1.0); return o; }
   var s = mix(pu.size.x, pu.size.y, f) * q.p2.x;
   // Drops smaller than a pixel would vanish between pixel centres (a far jet of 2 cm drops): draw them at least
   // MIN_PX wide and fade them by the share of that width they really cover, like an anti-aliased thin line

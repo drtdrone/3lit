@@ -5,6 +5,9 @@
 //! camera-facing quads after blended materials. Drawing does not sort: alpha and additive blending of small soft quads
 //! look right in any order.
 
+use crate::lightpoints::Side;
+use wgpu::util::DeviceExt;
+
 /// One particle to spawn (ENU metres, seconds)
 #[derive(Clone, Copy, Debug)]
 pub struct Spawn {
@@ -167,7 +170,8 @@ pub(crate) struct System {
     stage: Vec<Slot>,
     inbox: wgpu::Buffer,
     sim_bg: Option<wgpu::BindGroup>,
-    draw_bg: wgpu::BindGroup,
+    /// One per `lightpoints::Side`
+    draw_bg: [wgpu::BindGroup; 3],
     /// Time not yet simulated \[s\]
     dt: f32,
 }
@@ -183,6 +187,8 @@ pub(crate) struct Kit {
     sort_bg: wgpu::BindGroup,
     _sort_buf: wgpu::Buffer,
     draw_bgl: wgpu::BindGroupLayout,
+    /// (side, cloud base z, 0, 0) for each `lightpoints::Side`
+    sides: [wgpu::Buffer; 3],
     alpha: wgpu::RenderPipeline,
     add: wgpu::RenderPipeline,
     alpha_half: wgpu::RenderPipeline,
@@ -228,9 +234,9 @@ impl Particles {
         let alive_cap = cap.next_power_of_two().min(MAX_SORT_CAP).max(cap);
         let alive = storage(device, "particles-alive", alive_cap as u64 * 4, wgpu::BufferUsages::empty());
         let inbox = storage(device, "particles-inbox", 256 * slot, wgpu::BufferUsages::empty());
-        let draw_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("particles-draw"), layout: &kit.draw_bgl, entries: &[
+        let draw_bg = [0, 1, 2].map(|side: usize| device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("particles-draw"), layout: &kit.draw_bgl, entries: &[
             wgpu::BindGroupEntry { binding: 30, resource: buf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 31, resource: ubo.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 32, resource: alive.as_entire_binding() }] });
+            wgpu::BindGroupEntry { binding: 32, resource: alive.as_entire_binding() }, wgpu::BindGroupEntry { binding: 33, resource: kit.sides[side].as_entire_binding() }] }));
         let id = self.next_id; self.next_id += 1;
         self.sys.push(System { id, cap, look, forces, sort: false, half_res: false, depth_collision: 0.0, planes: Vec::new(), splash: Vec::new(), buf, ubo, ctl, alive, stage: Vec::new(), inbox, sim_bg: None, draw_bg, dt: 0.0 });
         ParticlesId(id)
@@ -411,11 +417,12 @@ impl Particles {
     /// Draws every system's live particles (frame values must be bound at group 0, the scene copy is bound at group 3)
     #[allow(dead_code)]
     pub fn draw(&self, rp: &mut wgpu::RenderPass, scene_bg: &wgpu::BindGroup) {
-        self.draw_filtered(rp, scene_bg, None);
+        self.draw_filtered(rp, scene_bg, None, Side::All);
     }
 
-    /// Draws particle systems filtered by `half_res` (`None` = all, `Some(false)` = full-res only, `Some(true)` = half-res mist only).
-    pub fn draw_filtered(&self, rp: &mut wgpu::RenderPass, scene_bg: &wgpu::BindGroup, half_res: Option<bool>) {
+    /// Draws particle systems filtered by `half_res` (`None` = all, `Some(false)` = full-res only, `Some(true)` = half-res mist only)
+    /// and by the side of the cloud base their particles are on.
+    pub(crate) fn draw_filtered(&self, rp: &mut wgpu::RenderPass, scene_bg: &wgpu::BindGroup, half_res: Option<bool>, side: Side) {
         let Some(kit) = &self.kit else { return };
         rp.set_bind_group(3, scene_bg, &[]);
         for s in &self.sys {
@@ -426,7 +433,7 @@ impl Particles {
                 if s.look.additive { &kit.add_half } else { &kit.alpha_half }
             } else if s.look.additive { &kit.add } else { &kit.alpha };
             rp.set_pipeline(pipe);
-            rp.set_bind_group(1, &s.draw_bg, &[]);
+            rp.set_bind_group(1, &s.draw_bg[side as usize], &[]);
             rp.draw_indirect(&s.ctl, 0);
         }
     }
@@ -450,7 +457,9 @@ impl Kit {
         let sort_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("particles-sort"),
             entries: &[wgpu::BindGroupLayoutEntry { binding: 0, visibility: c, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(16) }, count: None }] });
         let draw_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("particles-draw"),
-            entries: &[buf_entry(30, wgpu::ShaderStages::VERTEX, true), ubo_entry(31, wgpu::ShaderStages::VERTEX_FRAGMENT), buf_entry(32, wgpu::ShaderStages::VERTEX, true)] });
+            entries: &[buf_entry(30, wgpu::ShaderStages::VERTEX, true), ubo_entry(31, wgpu::ShaderStages::VERTEX_FRAGMENT), buf_entry(32, wgpu::ShaderStages::VERTEX, true), ubo_entry(33, wgpu::ShaderStages::VERTEX)] });
+        let sides = [0.0f32, 1.0, 2.0].map(|side| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("particles-side"), usage: wgpu::BufferUsages::UNIFORM,
+            contents: bytemuck::cast_slice(&[side, crate::clouds::Clouds::BASE, 0.0, 0.0]) }));
         let sim_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("particles-sim"), source: wgpu::ShaderSource::Wgsl(include_str!("particles_sim.wgsl").into()) });
         let sim_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&sim_bgl)], immediate_size: 0 });
         let sort_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&sim_bgl), Some(&sort_bgl)], immediate_size: 0 });
@@ -508,6 +517,6 @@ impl Kit {
             alpha_half: pipe_half(alpha_half_blend, "particles-alpha-half"), add_half: pipe_half(add_half_blend, "particles-add-half"),
             inject: cpipe("inject", &sim_layout), step: cpipe("step", &sim_layout), compact: cpipe("compact", &sim_layout),
             sort_init: cpipe("sort_init", &sort_layout), sort_step: cpipe("sort_step", &sort_layout),
-            sim_bgl, sort_bg, _sort_buf: sort_buf, draw_bgl, no_child, dummy_depth }
+            sim_bgl, sort_bg, _sort_buf: sort_buf, draw_bgl, sides, no_child, dummy_depth }
     }
 }

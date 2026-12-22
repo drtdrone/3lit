@@ -204,6 +204,7 @@ fn hold(enc: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, sc: &SceneGpu, pr: 
         let vp = Mat4::orthographic_rh(-half, half, -half, half, 0.0, far) * Mat4::look_to_rh(at + to_sun * SHADOW_BACK, -to_sun, up);
         f.shadow_vp = vp.to_cols_array_2d();
         f.shadow_px = [1.0 / SHADOW as f32, -1.0 / far, 2.0 * half / SHADOW as f32, 0.0];
+        f.detail[2] = 0.0;
         f.shadow_px2[2] = 1.0; // one cascade that fills the whole map
         f.atlas[0] = 1.0; f.atlas[1] = 1.0;
         queue.write_buffer(&pr.sh_cam, 256 * slot as u64, bytemuck::cast_slice(&f.shadow_vp));

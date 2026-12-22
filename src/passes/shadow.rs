@@ -4,7 +4,8 @@
 //! Supports per-cascade time-slicing via `update_mask` (bit `c` = redraw cascade `c`; untouched tiles keep their cached depth via `LoadOp::Load`).
 use crate::render::{SceneGpu, P_CUT};
 
-/// sun = (cascade size, cascade count 1..=3, update bitmask) when sun shadows are on; spot tiles follow in the row below (sc.spots of them).
+/// sun = (cascade size, cascade count 1..=3, update bitmask) when sun shadows are on; spot tiles follow in the row below (sc.spots of them), then the detail map
+/// (`Renderer::set_shadow_detail`), which is drawn like a spot tile when its bit is set.
 /// `sun_pipes` = (opaque depth-only, alpha-cut/dithered, tile depth-clear); `spot` = (opaque depth-only, alpha-cut/dithered, bind group, update bitmask).
 pub(crate) fn record(
     enc: &mut wgpu::CommandEncoder,
@@ -45,7 +46,7 @@ pub(crate) fn record(
     }
     // Spot tiles: row below the sun cascades (at y = sun cascade size; 1 when sun shadows are off)
     let (t, y0) = (sc.spot_t, sc.spot_y);
-    for k in 0..sc.spots {
+    for k in (0..sc.spots).chain(std::iter::once(crate::render::DETAIL_TILE as u32)) {
         if (spot.3 & (1u32 << k)) == 0 { continue; }
         rp.set_viewport((t * k) as f32, y0 as f32, t as f32, t as f32, 0.0, 1.0);
         rp.set_scissor_rect(t * k, y0, t, t);
