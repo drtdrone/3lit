@@ -1651,7 +1651,8 @@ impl Renderer {
     }
     /// Draw the scene seen from `v` into a screen (a camera feed: the FPV camera on a controller screen). The view's aspect should match the screen.
     /// Shares this frame's scene state with the main view: sun shadow maps and the picked lights are the main view's (from its last frame),
-    /// LOD levels and culling follow this camera. Leaves out what is bound to the main camera: grass, volumetric clouds, particles, water and
+    /// LOD levels and culling follow this camera. Shadows therefore appear in the feed only within the main view's shadow boxes: when the feed's
+    /// camera is far from the viewer, centre them on it (`View::focus` of the main view) or widen the outer cascades. Leaves out what is bound to the main camera: grass, volumetric clouds, particles, water and
     /// refraction copies, and reflection probes being captured. Exposure and tone mapping match the main view; bloom and FXAA are not applied.
     /// Submits at once; call before `frame`. Returns false without a scene or for a removed screen
     pub fn render_screen(&mut self, id: crate::screens::ScreenId, v: &View) -> bool {
