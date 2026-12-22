@@ -29,7 +29,7 @@ fn sun_at(p: vec3<f32>) -> f32 {
   let q = fr.shadow_vp * vec4<f32>(p, 1.0);
   let uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
   if (any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) || q.z > 1.0) { return 1.0; }
-  return textureSampleCompareLevel(t_shadow, s_cmp, uv * fr.atlas.xy, q.z + fr.shadow_px.y);
+  return textureSampleCompareLevel(t_shadow, s_cmp, uv, 0, q.z + fr.shadow_px.y);
 }
 
 // Four corners as a triangle strip; lighting and fog are worked out once per corner (a particle is small, so per-pixel adds nothing)

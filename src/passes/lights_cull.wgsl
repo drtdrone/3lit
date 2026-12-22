@@ -49,8 +49,7 @@ struct Frame {
   lights: array<LightU, 128>,
   nlight: vec4<f32>,
   spot_vp: array<mat4x4<f32>, 4>,
-  atlas: vec4<f32>,
-  atlas2: vec4<f32>,
+  maps: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> fr: Frame;

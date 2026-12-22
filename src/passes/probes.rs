@@ -68,7 +68,7 @@ pub(crate) struct Probes {
     /// Face size, probes set, probes usable in shading (the leading ones whose first capture is done), faces still to draw (probe, face), scene revision captured
     pub(crate) size: u32, pub(crate) list: Vec<crate::scene::Probe>, pub(crate) ready: u32, pub(crate) pending: Vec<(u32, u32)>, pub(crate) rev: u64,
     /// Sun shadow map around the probe being captured (frame binding 8 of the capture groups), its camera slots
-    pub(crate) sh_view: wgpu::TextureView, sh_cam: wgpu::Buffer, sh_bg: wgpu::BindGroup,
+    pub(crate) sh_view: wgpu::TextureView, sh_map: wgpu::TextureView, sh_cam: wgpu::Buffer, sh_bg: wgpu::BindGroup,
     /// Frame values held for the probe being captured, and the light each probe was last captured in
     held: Option<Box<FrameU>>, seen: Vec<Option<LightKey>>,
 }
@@ -123,13 +123,16 @@ impl Probes {
             ] }));
         } }
         let ss = if size <= 1 { 1 } else { SHADOW };
-        let sh_view = device.create_texture(&wgpu::TextureDescriptor { label: Some("probe-shadow"), size: wgpu::Extent3d { width: ss, height: ss, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
-            dimension: wgpu::TextureDimension::D2, format: DEPTH, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[], texture_binding_view_dimension: None }).create_view(&Default::default());
+        let sh_tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("probe-shadow"), size: wgpu::Extent3d { width: ss, height: ss, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
+            dimension: wgpu::TextureDimension::D2, format: DEPTH, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[], texture_binding_view_dimension: None });
+        // Sampled as the first layer of the sun maps, drawn as a plain texture
+        let sh_view = sh_tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+        let sh_map = sh_tex.create_view(&Default::default());
         let sh_cam = device.create_buffer(&wgpu::BufferDescriptor { label: Some("probe-shadow-cam"), size: 256 * SHADOW_SLOTS as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let sh_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("probe-shadow"), layout: spot_bgl, entries: &[
             wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &sh_cam, offset: 0, size: wgpu::BufferSize::new(64) }) },
             wgpu::BindGroupEntry { binding: 23, resource: joint_buf.as_entire_binding() }] });
-        Self { tex, view, buf, cap_layers, ms, depth, frame_bufs, frame_bgs: Vec::new(), pre_bgs, size, list: Vec::new(), ready: 0, pending: Vec::new(), rev: u64::MAX, sh_view, sh_cam, sh_bg, held: None, seen: Vec::new() }
+        Self { tex, view, buf, cap_layers, ms, depth, frame_bufs, frame_bgs: Vec::new(), pre_bgs, size, list: Vec::new(), ready: 0, pending: Vec::new(), rev: u64::MAX, sh_view, sh_map, sh_cam, sh_bg, held: None, seen: Vec::new() }
     }
     pub(crate) fn cap(&self) -> u32 { if self.size <= 1 { 0 } else { self.tex.depth_or_array_layers() / 6 } }
     pub(crate) fn mips(&self) -> u32 { self.tex.mip_level_count() }
@@ -206,9 +209,8 @@ fn hold(enc: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, sc: &SceneGpu, pr: 
         f.shadow_px = [1.0 / SHADOW as f32, -1.0 / far, 2.0 * half / SHADOW as f32, 0.0];
         f.detail[2] = 0.0;
         f.shadow_px2[2] = 1.0; // one cascade that fills the whole map
-        f.atlas[0] = 1.0; f.atlas[1] = 1.0;
         queue.write_buffer(&pr.sh_cam, 256 * slot as u64, bytemuck::cast_slice(&f.shadow_vp));
-        super::fixed_shadow::draw_map(enc, sc, &pr.sh_view, &pr.sh_bg, 256 * slot as u32, l.shadow_pipe, Some(&crate::cull::visibility::frustum(&vp, true)));
+        super::fixed_shadow::draw_map(enc, sc, &pr.sh_map, &pr.sh_bg, 256 * slot as u32, l.shadow_pipe, Some(&crate::cull::visibility::frustum(&vp, true)));
     }
     f
 }

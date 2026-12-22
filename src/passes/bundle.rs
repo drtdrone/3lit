@@ -72,7 +72,7 @@ impl Bundles {
             part(&mut be, sc, &buf, &mut slots, di, 0);
         }
         let scene = be.finish(&wgpu::RenderBundleDescriptor { label: Some("opaque") });
-        let ncas = sc.shadow.as_ref().map_or(0, |s| if s.5 > 0.0 { 3 } else if s.4 > 0.0 { 2 } else { 1 });
+        let ncas = sc.shadow.as_ref().map_or(0, |s| if s.4 > 0.0 { 3 } else if s.3 > 0.0 { 2 } else { 1 });
         let shadow = (0..ncas).map(|c| {
             let mut be = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor { label: Some("shadow"), color_formats: &[],
                 depth_stencil: Some(wgpu::RenderBundleDepthStencil { format: s.depth, depth_read_only: false, stencil_read_only: true }), sample_count: 1, multiview: None });

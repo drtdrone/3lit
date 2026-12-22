@@ -38,8 +38,7 @@ struct Frame {
   lights: array<LightU, 128>, // dynamic lights (scene::Light), first nlight.x are used
   nlight: vec4<f32>,          // (count, cluster z_near, cluster 1/ln(z_far/z_near), clustered enabled)
   spot_vp: array<mat4x4<f32>, 4>, // spot shadow cameras
-  atlas: vec4<f32>,  // (sun cell w / W, sun cell h / H, spot tile w / W, spot tile h / H)
-  atlas2: vec4<f32>, // (spot row top / H, 1 / tile, IBL on, 0)
+  maps: vec4<f32>, // (1 / size of a spot shadow map, IBL on, 0, 0)
   refl: vec4<f32>,   // reflected ground (albedo, z)
   refl2: vec4<f32>,  // (single origin, mode: 0 sky only, 1 ground, 2 ground seen from the single origin)
   probe: vec4<f32>,  // (probes usable, highest roughness mip, 0, capture face pixels per screen pixel; 0 outside a capture)
@@ -47,13 +46,13 @@ struct Frame {
   night: array<vec4<f32>, 12>, // Env::night: (night_w, stars, mag_limit, milky_way), (glow, star_grid), (city_glow, star_density), (mag_min, mag_max, 0, 0), sky_rot rows, (moon_pos, moon_k), (moon_color, radius m), (sun dir for the moon, lit fraction), (moon x axis, in air), (moon z axis, 0)
   hist_vp: mat4x4<f32>, // camera of the frame held in the scene copy while opaque parts are drawn (the previous frame)
   hist: vec4<f32>,      // (glossy reflection steps or 0, 0, 0, 0)
-  detail_vp: mat4x4<f32>, // detail shadow map (Renderer::set_shadow_detail), tile after the spot tiles
+  detail_vp: mat4x4<f32>, // detail shadow map (Renderer::set_shadow_detail), layer after the spot lights
   detail: vec4<f32>,      // (normal bias m, depth bias, on, 0)
   water_plane: vec4<f32>, // plane mirrored by the planar water reflection (unit normal, distance from the origin; 1e9 = none)
   refl_vp: mat4x4<f32>,   // camera of that mirrored picture
 };
 // pos.w = range [m]; dir = unit spot direction, w = cos(outer) (-2 for a point light); col = colour x intensity, w = cos(inner)
-struct LightU { pos: vec4<f32>, dir: vec4<f32>, col: vec4<f32>, sh: vec4<f32> }; // sh = (shadow tile or -1, texel world size at 1 m, 0, 0)
+struct LightU { pos: vec4<f32>, dir: vec4<f32>, col: vec4<f32>, sh: vec4<f32> }; // sh = (shadow map or -1, texel world size at 1 m, 0, 0)
 struct Mat {
   base: vec4<f32>,
   emissive: vec4<f32>, // w = metalness
@@ -85,7 +84,7 @@ struct Mat {
 @group(1) @binding(4) var t_mr: texture_2d<f32>;
 @group(1) @binding(5) var t_ao: texture_2d<f32>;
 @group(1) @binding(6) var t_emi: texture_2d<f32>;
-@group(0) @binding(8) var t_shadow: texture_depth_2d;
+@group(0) @binding(8) var t_shadow: texture_depth_2d_array; // sun cascades
 @group(0) @binding(9) var s_cmp: sampler_comparison;
 @group(0) @binding(21) var<storage, read> cluster_counts: array<u32>;
 @group(0) @binding(22) var<storage, read> cluster_indices: array<u32>;
@@ -101,6 +100,7 @@ struct Probe { pos: vec4<f32>, lo: vec4<f32>, hi: vec4<f32> };
 @group(0) @binding(29) var<storage, read> probes: array<Probe>;
 // Moon surface map (Renderer::set_moon_map): layer 0 colour (sRGB bytes), layer 1 slopes east, north (±0.5 over 0..1)
 @group(0) @binding(30) var t_moon: texture_2d_array<f32>;
+@group(0) @binding(31) var t_spots: texture_depth_2d_array; // spot light shadow maps, then the detail map
 /// Scene copy after opaque + clouds (set_scene_copy(true)): color & reverse-Z depth for water absorption/contact foam and shader extensions.
 @group(2) @binding(0) var t_scene: texture_2d<f32>;
 @group(2) @binding(1) var t_sdepth: texture_depth_2d;
@@ -441,13 +441,12 @@ fn indoor_irr(p: vec3<f32>, n: vec3<f32>) -> f32 {
   return n2.x * select(a.g, a.r, n.x > 0.0) + n2.y * select(a.a, a.b, n.y > 0.0) + n2.z * select(b.g, b.r, n.z > 0.0);
 }
 
-// 3×3 comparison average for cascade c. The cascade maps are side by side (nc cascades), so x is scaled into its cell
-fn shadow_pcf(uv: vec2<f32>, d: f32, c: f32, nc: f32) -> f32 {
+// 3×3 comparison average for cascade c
+fn shadow_pcf(uv: vec2<f32>, d: f32, c: i32) -> f32 {
   let t = fr.shadow_px.x;
   var s = 0.0;
   for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
-    let u = uv + vec2<f32>(f32(x), f32(y)) * t;
-    s += textureSampleCompareLevel(t_shadow, s_cmp, vec2<f32>((c + u.x) * fr.atlas.x, u.y * fr.atlas.y), d);
+    s += textureSampleCompareLevel(t_shadow, s_cmp, uv + vec2<f32>(f32(x), f32(y)) * t, c, d);
   } }
   return s / 9.0;
 }
@@ -460,7 +459,7 @@ fn shadow_at(p: vec3<f32>, n: vec3<f32>) -> f32 {
     let q = fr.detail_vp * vec4<f32>(p + n * fr.detail.x * slope, 1.0);
     let e = max(abs(q.x), abs(q.y));
     if (e < 0.98 && q.z >= 0.0 && q.z <= 1.0) {
-      let s = tile_pcf(4.0, vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5), q.z + fr.detail.y);
+      let s = tile_pcf(4, vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5), q.z + fr.detail.y);
       let w = smoothstep(0.85, 0.98, e);
       if (w <= 0.0) { return s; }
       return mix(s, shadow_cascades(p, n, slope), w);
@@ -473,11 +472,11 @@ fn shadow_cascades(p: vec3<f32>, n: vec3<f32>, slope: f32) -> f32 {
   let nc = max(fr.shadow_px2.z, 1.0);
   let q = fr.shadow_vp * vec4<f32>(p + n * fr.shadow_px.z * slope, 1.0);
   let uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
-  // with two cascades, exclude one and a half texels at the cell edge so the neighbor cell is not read (with one, use the map up to its edge as before)
+  // with two cascades, leave out one and a half texels at the edge, where the filter would reach past the map (with one, use the map up to its edge)
   let m = select(0.0, 1.5 * fr.shadow_px.x, nc > 1.5);
   let in0 = all(uv > vec2<f32>(m)) && all(uv < vec2<f32>(1.0 - m)) && q.z <= 1.0;
   var s0 = 1.0;
-  if (in0) { s0 = shadow_pcf(uv, q.z + fr.shadow_px.y, 0.0, nc); }
+  if (in0) { s0 = shadow_pcf(uv, q.z + fr.shadow_px.y, 0); }
   if (nc < 1.5) { return s0; }
   // blend into the second cascade over the outer 15 % of the near cascade
   let e = max(abs(q.x), abs(q.y));
@@ -488,7 +487,7 @@ fn shadow_cascades(p: vec3<f32>, n: vec3<f32>, slope: f32) -> f32 {
   let in1 = all(uv2 > vec2<f32>(m)) && all(uv2 < vec2<f32>(1.0 - m)) && q2.z <= 1.0;
   var s1 = 1.0;
   if (in1) {
-    s1 = shadow_pcf(uv2, q2.z + fr.shadow_px2.y, 1.0, nc);
+    s1 = shadow_pcf(uv2, q2.z + fr.shadow_px2.y, 1);
     if (nc < 2.5) {
       // 2 cascades: fade shadows out at the far cascade edge (avoid a hard cutoff line)
       s1 = mix(s1, 1.0, smoothstep(0.85, 1.0, max(abs(q2.x), abs(q2.y))));
@@ -502,7 +501,7 @@ fn shadow_cascades(p: vec3<f32>, n: vec3<f32>, slope: f32) -> f32 {
       let uv3 = vec2<f32>(q3.x * 0.5 + 0.5, 0.5 - q3.y * 0.5);
       var s2 = 1.0;
       if (all(uv3 > vec2<f32>(m)) && all(uv3 < vec2<f32>(1.0 - m)) && q3.z <= 1.0) {
-        s2 = shadow_pcf(uv3, q3.z + fr.shadow_px3.y, 2.0, nc);
+        s2 = shadow_pcf(uv3, q3.z + fr.shadow_px3.y, 2);
         s2 = mix(s2, 1.0, smoothstep(0.85, 1.0, max(abs(q3.x), abs(q3.y))));
       }
       s1 = mix(s1, s2, w2);
@@ -878,22 +877,21 @@ fn surface(b: vec4<f32>, uv0: vec2<f32>, lp: vec3<f32>, ln: vec3<f32>, vo: vec3<
   return base;
 }
 
-/// Spot shadow: 3×3 comparison average in this light's atlas tile. texel = world size of one shadow texel at p (normal offset)
+/// Spot shadow: 3×3 comparison average in this light's map. texel = world size of one shadow texel at p (normal offset)
 fn spot_shadow(k: i32, p: vec3<f32>, n: vec3<f32>, texel: f32) -> f32 {
   let q = fr.spot_vp[k] * vec4<f32>(p + n * texel * 1.5, 1.0);
   if (q.w <= 0.0) { return 1.0; }
   let c = q.xyz / q.w;
   let uv = vec2<f32>(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
-  let m = 1.5 * fr.atlas2.y;
+  let m = 1.5 * fr.maps.x;
   if (any(uv < vec2<f32>(m)) || any(uv > vec2<f32>(1.0 - m)) || c.z > 1.0) { return 1.0; }
-  return tile_pcf(f32(k), uv, c.z);
+  return tile_pcf(k, uv, c.z);
 }
-// 3×3 comparison average in tile k of the second atlas row
-fn tile_pcf(k: f32, uv: vec2<f32>, d: f32) -> f32 {
+// 3×3 comparison average in spot map k (4 = detail map)
+fn tile_pcf(k: i32, uv: vec2<f32>, d: f32) -> f32 {
   var s = 0.0;
   for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
-    let u = uv + vec2<f32>(f32(x), f32(y)) * fr.atlas2.y;
-    s += textureSampleCompareLevel(t_shadow, s_cmp, vec2<f32>((k + u.x) * fr.atlas.z, fr.atlas2.x + u.y * fr.atlas.w), d);
+    s += textureSampleCompareLevel(t_spots, s_cmp, uv + vec2<f32>(f32(x), f32(y)) * fr.maps.x, k, d);
   } }
   return s / 9.0;
 }
@@ -1171,7 +1169,7 @@ fn shade(i: VOut, ff: bool) -> vec4<f32> {
         if (ndl > 0.0) { c += fr.sun_col.rgb * (ndl * sh) * ggx_brdf(n, V, Ls, F0, a2, ndv, ndl); }
         let R = reflect(-V, n);
         let F_env = F0 + (max(vec3<f32>(1.0 - r), F0) - F0) * pow(1.0 - ndv, 5.0);
-        if (fr.atlas2.z > 0.5) {
+        if (fr.maps.y > 0.5) {
           let prefiltered = probe_refl(i.wpos, R, r, refl_ground(i.wpos, R, r, textureSampleLevel(t_env, s_lin, R, r * 4.0).rgb));
           let brdf = textureSampleLevel(t_brdf, s_lin, vec2<f32>(ndv, r), 0.0).rg;
           c += prefiltered * (F_env * brdf.x + brdf.y) * ao;
@@ -1207,11 +1205,6 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
 }
 
 // Shadow map: depth only, from the sun direction
-@vertex
-fn vs_shadow_clear(@builtin(vertex_index) k: u32) -> @builtin(position) vec4<f32> {
-  let p = vec2<f32>(f32((k << 1u) & 2u) * 2.0 - 1.0, f32(k & 2u) * 2.0 - 1.0);
-  return vec4<f32>(p, 1.0, 1.0);
-}
 struct ShOut { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> };
 @group(0) @binding(20) var<uniform> spot_cam: mat4x4<f32>;
 @vertex
