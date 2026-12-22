@@ -88,6 +88,7 @@ All scenes are built in code; no asset files are needed.
 | `water_grass` | A lake and a river, with grass near the camera (`set_grass`) |
 | `moon` | The moon at real size and distance from the ground and up close, with a surface map you supply (`set_moon_map`; for example the public NASA SVS CGI Moon Kit maps). Headless: writes four PNGs, no `--shot` |
 | `glass_heat` | Extension shader reading the scene copy: glass refraction and heat haze |
+| `reflection_cost` | Frame time of screen-space reflections (glossy floor, water) and of the planar water mirror on one scene, against none. Headless: prints a table, `--shots <dir>` writes PNGs, no `--shot` |
 | `shader_ext` | A custom striped material and ground grid via a shader extension |
 | `lights` | Coloured point lights and a sweeping flashlight with shadows at dusk (`set_lights`) |
 | `particles` | A clear water jet against a glass wall: refraction, wall splash into drops, floor splash into mist (`--sun behind` for the rainbow side) |
