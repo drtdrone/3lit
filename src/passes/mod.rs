@@ -16,7 +16,7 @@ pub(crate) mod water_refl;
 /// Per draw and LOD level: map this frame's selected instances (k = 0 main view, 1 shadow, 2 far shadow) to a range of the vis buffer or the original buffer
 pub(crate) fn draw_part(rp: &mut wgpu::RenderPass, parts: &[crate::render::PartGpu], vis_buf: &wgpu::Buffer, d: &crate::render::Draw, k: usize) {
     let p = &parts[d.inst];
-    rp.set_bind_group(1, &d.mat, &[]);
+    rp.set_bind_group(1, &d.mat.bg, &[]);
     rp.set_vertex_buffer(0, d.vb.slice(..));
     for (l, (ib, ni)) in d.lods.iter().enumerate() {
         let (off, n, full) = p.vis[l][k];

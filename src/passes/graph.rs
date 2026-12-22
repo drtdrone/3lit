@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 /// One pass in a frame (a node of the render graph). Order is PASSES; GPU time is in the same index of Renderer::gpu_pass
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Pass { Shadow, GrassBake, CloudMarch, Particles, LightCull, Scene, Blit }
-pub const NPASS: usize = 7;
-pub const PASSES: [Pass; NPASS] = [Pass::Shadow, Pass::GrassBake, Pass::CloudMarch, Pass::Particles, Pass::LightCull, Pass::Scene, Pass::Blit];
+pub enum Pass { Shadow, GrassBake, CloudMarch, Particles, LightCull, Reflect, Scene, Blit }
+pub const NPASS: usize = 8;
+pub const PASSES: [Pass; NPASS] = [Pass::Shadow, Pass::GrassBake, Pass::CloudMarch, Pass::Particles, Pass::LightCull, Pass::Reflect, Pass::Scene, Pass::Blit];
 impl Pass {
-    pub fn name(self) -> &'static str { match self { Pass::Shadow => "shadow", Pass::GrassBake => "grass-bare", Pass::CloudMarch => "clouds", Pass::Particles => "particles", Pass::LightCull => "light-cull", Pass::Scene => "scene", Pass::Blit => "blit" } }
+    pub fn name(self) -> &'static str { match self { Pass::Shadow => "shadow", Pass::GrassBake => "grass-bare", Pass::CloudMarch => "clouds", Pass::Particles => "particles", Pass::LightCull => "light-cull", Pass::Reflect => "reflect", Pass::Scene => "scene", Pass::Blit => "blit" } }
 }
 
 /// Slot count: reading back GPU timestamps takes a few frames, so slots are rotated

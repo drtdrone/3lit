@@ -19,7 +19,7 @@ struct Frame {
   fog: vec4<f32>,      // x mode (0 none, 1 linear, 2 exponential), y near or σ, z far, w = distance of complete fog (Env::haze, 0 = off)
   fog_col: vec4<f32>,  // w = share of the colour taken from the sky behind
   cam: vec4<f32>,      // camera position
-  cam_fwd: vec4<f32>,
+  cam_fwd: vec4<f32>,  // w = depth pull scale of layered parts in the mirrored water view (0 elsewhere)
   zenith: vec4<f32>,   // w = 1 / fog scale height [1/m] (0 = uniform)
   horizon: vec4<f32>,  // w = height of the full fog density [m]
   sun_disc: vec4<f32>, // w = sun visible
@@ -39,7 +39,7 @@ struct Frame {
   nlight: vec4<f32>,          // (count, cluster z_near, cluster 1/ln(z_far/z_near), clustered enabled)
   spot_vp: array<mat4x4<f32>, 4>, // spot shadow cameras
   atlas: vec4<f32>,  // (sun cell w / W, sun cell h / H, spot tile w / W, spot tile h / H)
-  atlas2: vec4<f32>, // (spot row top / H, 1 / tile, IBL on, planar water reflection height m (-1e9 = none))
+  atlas2: vec4<f32>, // (spot row top / H, 1 / tile, IBL on, 0)
   refl: vec4<f32>,   // reflected ground (albedo, z)
   refl2: vec4<f32>,  // (single origin, mode: 0 sky only, 1 ground, 2 ground seen from the single origin)
   probe: vec4<f32>,  // (probes usable, highest roughness mip, 0, capture face pixels per screen pixel; 0 outside a capture)
@@ -49,6 +49,8 @@ struct Frame {
   hist: vec4<f32>,      // (glossy reflection steps or 0, 0, 0, 0)
   detail_vp: mat4x4<f32>, // detail shadow map (Renderer::set_shadow_detail), tile after the spot tiles
   detail: vec4<f32>,      // (normal bias m, depth bias, on, 0)
+  water_plane: vec4<f32>, // plane mirrored by the planar water reflection (unit normal, distance from the origin; 1e9 = none)
+  refl_vp: mat4x4<f32>,   // camera of that mirrored picture
 };
 // pos.w = range [m]; dir = unit spot direction, w = cos(outer) (-2 for a point light); col = colour x intensity, w = cos(inner)
 struct LightU { pos: vec4<f32>, dir: vec4<f32>, col: vec4<f32>, sh: vec4<f32> }; // sh = (shadow tile or -1, texel world size at 1 m, 0, 0)
@@ -205,13 +207,17 @@ fn place(v: VIn, vp: mat4x4<f32>, eye: vec4<f32>) -> Placed {
   return Placed(vec4<f32>(c + right * (v.pos.x * s.x) + up * (v.pos.z * s.z) - n * (v.pos.y * s.y), 1.0), n);
 }
 
+// Layered parts are pulled forward by a share of their distance. With infinite reverse-Z, depth = near plane / distance, so clip z times
+// (1 + share); the mirrored water view has its near plane laid on the water, where depth changes by cam_fwd.w / distance
+fn pull(z: f32) -> f32 { return select(z * (1.0 + mat.extra.x), z + mat.extra.x * fr.cam_fwd.w, fr.cam_fwd.w > 0.0); }
+
 @vertex
 fn vs_in(v: VIn) -> VOutI {
   let pl = place(v, fr.view_proj, vec4<f32>(fr.cam.xyz, 1.0));
   let w = pl.w;
   var o: VOutI;
   o.clip = fr.view_proj * w;
-  o.clip.z = o.clip.z * (1.0 + mat.extra.x);
+  o.clip.z = pull(o.clip.z);
   o.wpos = w.xyz;
   o.nrm = pl.n;
   o.uv = v.uv;
@@ -338,7 +344,7 @@ fn vs(v: VIn) -> VOut {
   var o: VOut;
   o.clip = fr.view_proj * w;
   // priority: with infinite reverse-Z, depth = near plane / distance, so multiplying clip.z by (1 + p) equals dividing distance by (1 + p) (screen position unchanged)
-  o.clip.z = o.clip.z * (1.0 + mat.extra.x);
+  o.clip.z = pull(o.clip.z);
   o.wpos = w.xyz;
   o.nrm = pl.n; // no object scale (objects are assumed to have rotation and translation only)
   o.uv = v.uv;
@@ -1037,7 +1043,8 @@ fn sunlit_r(d: vec3<f32>, n: vec3<f32>, p: vec3<f32>, recv: bool) -> vec3<f32> {
 }
 // Impostor light: sunlit() for a pixel that holds many leaves, plus sun coming through them toward the shaded side.
 // m = their average normal (imp_normal): the part |m| faces along m, the rest every way (a sphere of directions catches 1/4 of the sun).
-// n = smooth crown normal, only to start the shadow lookup on the sun side
+// n = smooth crown normal, only to start the shadow lookup on the sun side.
+// Light through green leaves turns yellow-green, light through pale petals keeps their colour (imp.z: 0 leaves .. 1 petals)
 fn imp_lit(d: vec3<f32>, n: vec3<f32>, m: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
   let l = fr.sun_dir.xyz;
   let sh = shadow_at(p, select(-n, n, dot(n, l) >= 0.0));
@@ -1045,7 +1052,7 @@ fn imp_lit(d: vec3<f32>, n: vec3<f32>, m: vec3<f32>, p: vec3<f32>) -> vec3<f32> 
   let front = 0.25 * (1.0 - r) + max(dot(m, l), 0.0);
   let behind = front - dot(m, l);
   let hemi = mix(fr.hemi_gnd.rgb, fr.hemi_sky.rgb, m.z * 0.5 + 0.5);
-  let back = (behind * 0.45 + 0.06) * vec3<f32>(1.05, 1.1, 0.55);
+  let back = (behind * 0.45 + 0.06) * mix(vec3<f32>(1.05, 1.1, 0.55), vec3<f32>(1.3, 1.16, 1.2), mat.imp.z);
   return d * (fr.sun_col.rgb * sh * (front + back) + hemi + dyn_lights_r(m / max(r, 1e-3), p, true)) * 0.31830988618;
 }
 // Glow channel gain of this material (Material::glow_ch, Renderer::set_glow_gain); 1 when not on a channel. Extensions may call it
@@ -1538,14 +1545,15 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
   // sun glint GGX (same formula as standard PBR: α² = 0.07⁴ + removed wave variance + far capillary ripple variance)
   if (ndl > 0.0 && ff) { c += fr.sun_col.rgb * (ndl * sh) * ggx_brdf(nW, V, Ls, vec3<f32>(0.02), a2, ndv, ndl); }
   if (ff) { c += dl.spec; }
-  // sky / planar water reflection
+  // Reflection: the planar picture where this water lies in its plane (the farther the camera from the water, the less a height error
+  // shows), else screen-space, else the sky colour
   let rW = reflect(-V, nW);
   var refl_col = mix(fr.horizon.rgb, fr.zenith.rgb, pow(clamp(rW.z, 0.0, 1.0), 0.5));
-  let rdim = textureDimensions(t_refl);
-  // Screen-space reflections cover water that is not at the planar reflection's height (a river, a pond on a hill, no planar pass)
+  let w_off = abs(dot(i.wpos, fr.water_plane.xyz) - fr.water_plane.w);
+  let w_tol = clamp(0.15 * (dot(fr.cam.xyz, fr.water_plane.xyz) - fr.water_plane.w), 0.05, 1.0);
+  let mirror = select(0.0, 1.0 - smoothstep(0.6, 1.0, w_off / w_tol), ff && textureDimensions(t_refl).x > 1u);
   let ssr = u32(fr.shadow_px2.w);
-  let use_ssr = ssr > 0u && has_copy && abs(i.wpos.z - fr.atlas2.w) > 0.25;
-  if (use_ssr) {
+  if (ssr > 0u && has_copy && mirror < 1.0) {
     let k = smoothstep(0.022, 0.05, fres); // looking down, the reflection is too weak to see: skip the trace
     if (k > 0.0) {
       // A fifth of the ripple slope: one ray per pixel cannot blur over the ripples, and the full slope tears the image apart
@@ -1553,17 +1561,21 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
       let h = water_ssr(i.wpos, normalize(vec3<f32>(r.xy, max(r.z, 0.02))), ssr);
       refl_col = mix(refl_col, h.rgb, h.a * k);
     }
-  } else if (rdim.x > 1u && ff) {
+  }
+  if (mirror > 0.0) {
     let r_fade = smoothstep(0.0, 0.35, contact_h);
     let dist_k = mix(1.0, 0.55, smoothstep(15.0, 120.0, dist));
     let w_uv = nW.xy * (0.24 * r_fade * dist_k);
-    let base_uv = vec2<f32>(uv_sc.x, 1.0 - uv_sc.y) + w_uv;
-    // Subtle 3-tap vertical shimmer blur so reflections read as rippling water instead of a flat mirror
-    let blur_y = (0.0022 + 0.06 * length(nW.xy)) * r_fade;
+    // Where this point of the water lies in the mirrored picture (which may be one frame old)
+    let rq = fr.refl_vp * vec4<f32>(i.wpos, 1.0);
+    let base_uv = rq.xy / rq.w * vec2<f32>(0.5, -0.5) + 0.5 + w_uv;
+    // Subtle 3-tap shimmer blur along the world's up on screen, so reflections read as rippling water instead of a flat mirror
+    let up_s = fr.refl_vp[2].xy * vec2<f32>(1.0, -1.0);
+    let blur = up_s / max(length(up_s), 1e-3) * ((0.0022 + 0.06 * length(nW.xy)) * r_fade);
     let r0 = textureSampleLevel(t_refl, s_lin, clamp(base_uv, vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
-    let r1 = textureSampleLevel(t_refl, s_lin, clamp(base_uv + vec2<f32>(0.0, blur_y), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
-    let r2 = textureSampleLevel(t_refl, s_lin, clamp(base_uv - vec2<f32>(0.0, blur_y), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
-    refl_col = r0 * 0.5 + (r1 + r2) * 0.25;
+    let r1 = textureSampleLevel(t_refl, s_lin, clamp(base_uv + blur, vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
+    let r2 = textureSampleLevel(t_refl, s_lin, clamp(base_uv - blur, vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
+    refl_col = mix(refl_col, r0 * 0.5 + (r1 + r2) * 0.25, mirror);
   }
   c = mix(c, refl_col, fres);
   var a: f32;

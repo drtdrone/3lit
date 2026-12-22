@@ -250,7 +250,7 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, sc: &S
             timestamp_writes: None, occlusion_query_set: None });
         rp.set_bind_group(0, &pr.frame_bgs[slot], &[]);
         rp.set_bind_group(2, r.scene_bg, &[]);
-        if sc.outdoor && !sc.draws.is_empty() { rp.set_pipeline(r.sky); rp.set_bind_group(1, &sc.draws[0].mat, &[]); rp.draw(0..3, 0..1); }
+        if sc.outdoor && !sc.draws.is_empty() { rp.set_pipeline(r.sky); rp.set_bind_group(1, &sc.draws[0].mat.bg, &[]); rp.draw(0..3, 0..1); }
         for d in sc.draws.iter().filter(|d| d.pipe < P_BLEND && d.show && !d.disp) {
             let part = &sc.parts[d.inst];
             let n = part.data.len() as u32;
@@ -258,7 +258,7 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, sc: &S
             let Some((ib, ni)) = d.lods.first() else { continue };
             if *ni == 0 { continue; }
             rp.set_pipeline(super::scene::pick(r.pipes, r.spec, r.dpipes, r.dspec, d, poff));
-            rp.set_bind_group(1, &d.mat, &[]);
+            rp.set_bind_group(1, &d.mat.bg, &[]);
             rp.set_vertex_buffer(0, d.vb.slice(..));
             rp.set_vertex_buffer(1, part.buf.slice(..));
             rp.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);

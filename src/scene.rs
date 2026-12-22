@@ -51,7 +51,7 @@ pub struct Material { pub base: [f32; 4], pub emissive: [f32; 3], pub metal: f32
     /// Standard materials (mode 0): lit as if nothing shadows them (no sun or spot shadows on it), e.g. thin prop blades that would show self-shadow streaks
     pub no_receive: bool,
     /// Draw mode: 0 default, 1 tree leaves, 2 tree bark, 3 heightmap terrain, 4 tree impostor, 5 water. 6 and up = shader extension (ext.rs).
-    /// swap = switch between tree mesh and impostor (switch screen size \[part m/pixel\], cross-fade band width ratio), imp = impostor (half extent, center height, 0, variant)
+    /// swap = switch between tree mesh and impostor (switch screen size \[part m/pixel\], cross-fade band width ratio), imp = impostor (half extent, center height, light coming through the crown: 0 green leaves .. 1 pale petals, variant)
     pub mode: u8, pub swap: [f32; 2], pub imp: [f32; 4],
     /// Extension material values (mat.ext in the shader; meaning is defined by the extension)
     pub ext: [[f32; 4]; 22],

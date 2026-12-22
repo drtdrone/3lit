@@ -24,7 +24,7 @@ pub(crate) struct Spec<'a> {
 fn part<'a>(be: &mut wgpu::RenderBundleEncoder<'a>, sc: &'a SceneGpu, buf: &'a wgpu::Buffer, slots: &mut Vec<Slot>, di: usize, k: u8) {
     let d = &sc.draws[di];
     let p = &sc.parts[d.inst];
-    be.set_bind_group(1, &d.mat, &[]);
+    be.set_bind_group(1, &d.mat.bg, &[]);
     be.set_vertex_buffer(0, d.vb.slice(..));
     for (l, (ib, ni)) in d.lods.iter().enumerate() {
         if *ni == 0 { continue; }
@@ -49,7 +49,7 @@ impl Bundles {
             depth_stencil: Some(wgpu::RenderBundleDepthStencil { format: s.depth, depth_read_only: false, stencil_read_only: true }), sample_count: s.msaa, multiview: None });
         be.set_bind_group(0, &sc.frame_bg, &[]);
         be.set_bind_group(2, s.scene_bg, &[]);
-        if sc.outdoor && !sc.draws.is_empty() { be.set_pipeline(s.sky); be.set_bind_group(1, &sc.draws[0].mat, &[]); be.draw(0..3, 0..1); }
+        if sc.outdoor && !sc.draws.is_empty() { be.set_pipeline(s.sky); be.set_bind_group(1, &sc.draws[0].mat.bg, &[]); be.draw(0..3, 0..1); }
         let pre = sc.outdoor && s.cut_pre;
         let (mut cur, mut pre_done) = (usize::MAX, false);
         for di in 0..nopaque {

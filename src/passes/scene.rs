@@ -77,13 +77,15 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
     rp.set_bind_group(0, &sc.frame_bg, &[]);
     rp.set_bind_group(2, r.scene_bg, &[]);
     let bundled = sc.bundles.is_some();
-    if !bundled && sc.outdoor && !sc.draws.is_empty() { rp.set_pipeline(r.sky); rp.set_bind_group(1, &sc.draws[0].mat, &[]); rp.draw(0..3, 0..1); } // The sky uses no material, but the layout is shared, so one group is bound
+    if !bundled && sc.outdoor && !sc.draws.is_empty() { rp.set_pipeline(r.sky); rp.set_bind_group(1, &sc.draws[0].mat.bg, &[]); rp.draw(0..3, 0..1); } // The sky uses no material, but the layout is shared, so one group is bound
     let poff = if sc.outdoor { 0 } else { 6 };
     let mut cur = usize::MAX;
     {
         let (parts, draws) = (&sc.parts, &sc.draws);
         if r.front_to_back {
-            sc.opaque_order.sort_unstable_by(|&a, &b| parts[draws[a].inst].far.total_cmp(&parts[draws[b].inst].far).then(draws[a].pipe.cmp(&draws[b].pipe)).then(draws[a].pso.cmp(&draws[b].pso)).then(a.cmp(&b)));
+            // Near to far in bands (each twice as far as the last), and by pipeline and material inside a band: exact distance order would
+            // switch material on almost every draw. far is a squared distance >= 0, so its float exponent / 2 is the band and its bits sort by size
+            sc.opaque_order.sort_unstable_by_key(|&i| { let d = &draws[i]; let f = parts[d.inst].far.to_bits(); (f >> 24, d.pipe, d.pso, d.dith, d.mat.id, f, i) });
         }
         sc.blend_order.sort_unstable_by(|&a, &b| parts[draws[b].inst].far.total_cmp(&parts[draws[a].inst].far).then(a.cmp(&b))); // A stable sort allocates a buffer, so the order is fixed by index
         sc.disp_order.sort_unstable_by(|&a, &b| parts[draws[b].inst].far.total_cmp(&parts[draws[a].inst].far).then(a.cmp(&b)));

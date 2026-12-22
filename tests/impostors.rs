@@ -37,13 +37,15 @@ fn tree() -> ImpVar {
 /// The impostor seen from 40 m, sun straight behind it (30° up) or none, against a black sky
 fn shot(quality: &str, sun: f32) -> image::RgbaImage { shot_of(quality, tree(), Vec3::new(0.0, 0.87, 0.5), sun, 0.0) }
 /// Any tree turned by `yaw`, sun of strength `sun` toward `to_sun`
-fn shot_of(quality: &str, tree: ImpVar, to_sun: Vec3, sun: f32, yaw: f32) -> image::RgbaImage {
+fn shot_of(quality: &str, tree: ImpVar, to_sun: Vec3, sun: f32, yaw: f32) -> image::RgbaImage { shot_leaf(quality, tree, to_sun, sun, yaw, [60, 140, 40, 255], 0.0) }
+/// The same with this leaf colour and `Material::imp[2]` (0 leaves .. 1 petals)
+fn shot_leaf(quality: &str, tree: ImpVar, to_sun: Vec3, sun: f32, yaw: f32, leaf: [u8; 4], petal: f32) -> image::RgbaImage {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let one = |c: [u8; 4]| Image { w: 4, h: 4, rgba: c.repeat(16) };
-    let mut sc = Scene { images: vec![one([120, 70, 40, 255]), one([60, 140, 40, 255]), Image { w: 0, h: 0, rgba: vec![] }], ..Default::default() };
+    let mut sc = Scene { images: vec![one([120, 70, 40, 255]), one(leaf), Image { w: 0, h: 0, rgba: vec![] }], ..Default::default() };
     sc.imp_bakes.push(ImpBake { name: "tree".into(), vars: vec![tree], bark: 0, leaf: 1, out: 2 });
     let q = |x: f32, y: f32, k: f32| Vertex { pos: [k * HALF, k * HALF, 6.0 + k * HALF], nrm: [0.0, 0.0, 1.0], uv: [x, y], col: [1.0; 4], ext: [0.0; 4] };
-    let mat = Material { image: Some(2), cut: 0.5, double: true, mode: 4, swap: [1e-6, 0.15], imp: [HALF, 6.0, 0.0, 0.0], no_cast: true, ..Default::default() };
+    let mat = Material { image: Some(2), cut: 0.5, double: true, mode: 4, swap: [1e-6, 0.15], imp: [HALF, 6.0, petal, 0.0], no_cast: true, ..Default::default() };
     sc.parts.push(Part { name: "impostor".into(), prims: vec![Prim { verts: vec![q(-0.5, -0.5, -1.0), q(0.5, -0.5, 1.0), q(0.5, 0.5, 1.0), q(-0.5, 0.5, -1.0)], idx: vec![0, 1, 2, 0, 2, 3], mat }],
         instances: vec![Mat4::from_rotation_z(yaw)], icol: Some(vec![[0.0; 3]]), lods: vec![], lod_auto: false, lod_shape: 0 });
     let dir = to_sun.normalize();
@@ -69,6 +71,22 @@ fn sun_behind_the_tree_comes_through_the_leaves() {
         assert!(a > 20.0, "the crown is drawn");
         assert!(b > a * 1.2, "no light comes through the leaves");
     }
+}
+
+/// Light through the crown is yellow-green for leaves; blossom must keep its own hue instead of turning olive
+#[test]
+fn light_through_petals_keeps_their_colour() {
+    let blue_to_green = |sun: f32, petal: f32| {
+        let img = shot_leaf("high", tree(), Vec3::new(0.0, 0.87, 0.5), sun, 0.0, [200, 150, 170, 255], petal);
+        let (mut g, mut b) = (0.0f64, 0.0f64);
+        for y in 70..110 { for x in 140..180 { let p = img.get_pixel(x, y); if p[1] > 20 { g += p[1] as f64; b += p[2] as f64; } } }
+        assert!(g > 0.0, "the crown is drawn");
+        b / g
+    };
+    let (own, leaf, petal) = (blue_to_green(0.0, 0.0), blue_to_green(3.0, 0.0), blue_to_green(3.0, 1.0));
+    eprintln!("blue to green of the blossom: without sun {own:.3}, light through it as leaves {leaf:.3}, as petals {petal:.3}");
+    assert!((petal - own).abs() < 0.04, "the blossom changes its hue");
+    assert!(leaf < own - 0.08, "green leaves tint the light");
 }
 
 #[test]

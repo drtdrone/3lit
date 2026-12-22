@@ -21,7 +21,7 @@ and for dense indoor scenes, at high frame rates.
 - Static batching of small parts (`merge::merge_static`) and per-part culling (frustum, shadow-texel, pixel size)
 - Streaming: groups of parts upload over several frames within a time budget, nearest first
 - Tree rendering: leaves, bark, and octahedral impostors baked on the GPU
-- Water (lake and river shading with flow, depth-delta contact foam, soft water edges, Beer-Lambert shallow underwater absorption/refraction, shoreline wetness line via `set_wetness_level`, sun glints, dynamic light specular reflections, planar reflections of one water level via `set_water_reflection`, and screen-space reflections at any water height via `set_water_ssr`), near-camera grass, volumetric clouds (2×2 temporal checkerboard reprojection)
+- Water (lake and river shading with flow, depth-delta contact foam, soft water edges, Beer-Lambert shallow underwater absorption/refraction, shoreline wetness line via `set_wetness_level`, sun glints, dynamic light specular reflections, planar reflections of one water plane, given by height (`set_water_reflection`) or picked from the water in view at any height and tilt (`set_water_reflection_auto`), and screen-space reflections at any water height via `set_water_ssr`), near-camera grass, volumetric clouds (2×2 temporal checkerboard reprojection)
 - GPU particles: a compute pass moves them (gravity, linear and quadratic drag toward the wind, jet breakup after a distance flown, up to 8 collision planes or rectangles, optional scene depth-buffer collision, splashes spawned on the GPU into up to 3 other systems), optional GPU bitonic back-to-front depth sorting, camera-facing or velocity-stretched quads draw only the live ones; random rotation + 2-octave procedural noise alpha erosion for organic smoke/mist, optional half-resolution bilateral-upsampled mist pass (`Tune::half_res_mist`), soft edges against surfaces, clear water drops that refract the scene behind them, reflect the sky and catch sun glints and rainbow colours
 - Shader extensions: append your own WGSL material, ground and surface hooks
 - Optional copy of the opaque scene for refraction, water absorption/contact foam, and heat-haze materials (works both with and without MSAA)
@@ -287,6 +287,7 @@ These keep tile-based GPUs (Apple) fast and cost nothing on desktop GPUs:
   up to 4 spot lights cast shadows (`Light::shadow`); omnidirectional point-light shadows and
   indirect bounce from dynamic lights are not implemented yet.
 - Indoor scenes still take their main light from pre-baked lighting (`Scene::bake`).
+- Planar water reflections mirror one plane at a time (other water falls back to screen-space reflections or the sky colour) and hold no grass, particles or volumetric clouds.
 - Screen-space reflections (`set_water_ssr`) are for water only; they miss what is off screen or hidden, and objects thinner than a ray step break up.
 - Water has no large ocean swell waves yet (depth-delta shore/piling contact foam and Beer-Lambert shallow absorption are supported when `set_scene_copy(true)` is enabled).
 - The glTF loader does not read morph targets or Draco compression yet.

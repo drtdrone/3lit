@@ -43,6 +43,8 @@ pub(crate) struct FrameU {
     pub(crate) hist_vp: [[f32; 4]; 4], pub(crate) hist: [f32; 4],
     /// Detail shadow map (`Renderer::set_shadow_detail`): sun camera, (normal bias m, depth bias, on, 0)
     pub(crate) detail_vp: [[f32; 4]; 4], pub(crate) detail: [f32; 4],
+    /// Planar water reflection: plane mirrored (unit normal, distance from the origin), camera of the mirrored picture
+    pub(crate) water_plane: [f32; 4], pub(crate) refl_vp: [[f32; 4]; 4],
 }
 /// Shadowed spot lights per frame (tiles in the second row of the shadow atlas)
 pub const SPOT_SHADOWS: usize = 4;
@@ -63,9 +65,7 @@ pub(crate) struct FrameRes { views: Vec<(u32, wgpu::TextureView)>, ext: Vec<ExtR
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct MatU { base: [f32; 4], emissive: [f32; 4], flags: [f32; 4], photo: [f32; 4], extra: [f32; 4], imp: [f32; 4], ext: [[f32; 4]; 22], dith: [f32; 4], pbr: [f32; 4], pbr_uv: [f32; 4], skin: [u32; 4], pane: [f32; 4], wire: [f32; 4] }
-/// Byte offset of MatU::skin (rewritten when attaching a skeletal skin)
-const SKIN_OFF: u64 = std::mem::offset_of!(MatU, skin) as u64;
+pub(crate) struct MatU { base: [f32; 4], emissive: [f32; 4], flags: [f32; 4], photo: [f32; 4], extra: [f32; 4], imp: [f32; 4], ext: [[f32; 4]; 22], dith: [f32; 4], pbr: [f32; 4], pbr_uv: [f32; 4], skin: [u32; 4], pane: [f32; 4], wire: [f32; 4] }
 /// Byte offset of FrameU::shadow_vp (used to update cascade 2/3 shadow uniforms with 64 bytes instead of ~10 KB)
 const SHADOW_VP_OFF: u64 = std::mem::offset_of!(FrameU, shadow_vp) as u64;
 /// Maximum joint matrices stored in the GPU skinning palette buffer (4096 × 64 B = 256 KB)
@@ -138,6 +138,8 @@ pub(crate) struct PartGpu {
     pub(crate) cl: crate::cull::visibility::Clusters,
     /// Some piece casts shadows (otherwise shadow views are skipped)
     pub(crate) cast: bool,
+    /// Flat pieces of its water surfaces (empty for other parts)
+    pub(crate) water: Vec<crate::passes::water_refl::Patch>,
 }
 impl PartGpu {
     /// Whether every instance lies below height z \[m\] (its box, so wide flat parts such as water count by their surface)
@@ -151,11 +153,16 @@ impl PartGpu {
 /// Including small parts makes stacked layered surfaces (a guard's black band is a tube 2 mm thicker than the yellow tube) thinner than the LOD error, so the pattern changes
 
 
-pub(crate) struct Draw { pub(crate) vb: wgpu::Buffer, pub(crate) lods: Vec<(wgpu::Buffer, u32)>, pub(crate) inst: usize, pub(crate) mat: wgpu::BindGroup, pub(crate) pipe: usize, pub(crate) cast: bool, pub(crate) show: bool, /** Per-material-kind pipeline (index in spec); if None, the shared one in pipes */ pub(crate) pso: Option<usize>,
-    /// Material uniform buffer (dither range rewritten in place), range written to it, and whether the dithered pipeline variant is used
-    pub(crate) mbuf: wgpu::Buffer, pub(crate) dr: [f32; 2], pub(crate) dith: bool,
+pub(crate) struct Draw { pub(crate) vb: wgpu::Buffer, pub(crate) lods: Vec<(wgpu::Buffer, u32)>, pub(crate) inst: usize, pub(crate) mat: std::sync::Arc<crate::materials::Mat>, pub(crate) pipe: usize, pub(crate) cast: bool, pub(crate) show: bool, /** Per-material-kind pipeline (index in spec); if None, the shared one in pipes */ pub(crate) pso: Option<usize>,
+    /// Screen-door range written to the material, and whether the dithered pipeline variant is used (then `mat` belongs to this draw alone)
+    pub(crate) dr: [f32; 2], pub(crate) dith: bool,
     /// Blends in display space (Material::display): drawn in the display pass, not in blend_order
     pub(crate) disp: bool }
+
+impl Draw {
+    /// Order of the draw list: pipeline kinds, then equal materials together (transparent kinds keep upload order, which settles ties when blending)
+    fn order(&self) -> (usize, Option<usize>, u32) { (self.pipe, self.pso, if self.pipe < P_BLEND { self.mat.id } else { 0 }) }
+}
 
 pub use crate::options::{Diag, Options, Post, ToneMap, Tune};
 
@@ -211,6 +218,7 @@ pub struct Renderer {
     /// Shader extension: resource layout, how blend passes draw, renderer + extension WGSL (grass shader is appended too)
     ext_bind: Vec<crate::ext::ExtBinding>, ext_blend: Vec<u8>, shader_src: String,
     mat_bgl: wgpu::BindGroupLayout,
+    mats: crate::materials::Materials,
     /// Shared pipelines (14: kind × outdoor/indoor, then the two alpha-cut depth pre-pass ones), built on first use: under DX12 FXC
     /// each takes seconds, and with per-material pipelines on most maps need only the alpha-cut ones
     pipes: Vec<Option<wgpu::RenderPipeline>>,
@@ -263,8 +271,8 @@ pub struct Renderer {
     refl: crate::scene::Reflections,
     /// Optional water surface height [m] for shoreline/piling/rock wetness darkening & gloss (`set_wetness_level`)
     wetness: Option<f32>,
-    /// Optional half-res planar water reflection plane height [m] (`set_water_reflection`)
-    water_refl: Option<f32>,
+    /// Optional half-res planar water reflection: a plane height [m] (`set_water_reflection`) or the water in view (`set_water_reflection_auto`)
+    water_refl: Option<crate::passes::water_refl::Mirror>,
     water_refl_tex: Option<crate::passes::water_refl::WaterRefl>,
     refl_dummy_v: wgpu::TextureView,
     /// Moon surface map (`set_moon_map`): texture, view (binding 30) and 1 / mean brightness (0 = none)
@@ -820,7 +828,7 @@ impl Renderer {
         let mut post = crate::passes::post::PostPass::new(&device, &queue, format, DEPTH);
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.half_res_scene_copy, opt.tune.post.active(), &mut post, &refl_dummy_v);
-        Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, shadow_opaque_pipe, shadow_clear_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
+        Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, mats: Default::default(), pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, shadow_opaque_pipe, shadow_clear_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
             clear: [0.01, 0.01, 0.012], shadow_ground: None, shadow_detail: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, probe_auto: false, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, moon_tex, moon_view, moon_scale, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, sh_clock: None, sh_dt: 0.0, sh_age: [0; 2], inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, hist_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, screens: Default::default(), scale, dpr, rsize })
     }
 
@@ -1065,7 +1073,7 @@ impl Renderer {
             for d in &mut pd { d.inst = inst; }
             draws.extend(pd);
         }
-        draws.sort_by_key(|d| (d.pipe, d.pso)); // opaque → double-sided → decal → blended film → additive
+        draws.sort_by_key(Draw::order); // opaque → double-sided → decal → blended film → additive
         for d in &draws { if d.pipe >= P_BLEND { parts[d.inst].blend = true; } if d.show { parts[d.inst].show = true; } }
         let opaque_order: Vec<usize> = (0..draws.len()).filter(|&i| draws[i].pipe < P_BLEND && draws[i].pipe != P_CUT).collect();
         let blend_order: Vec<usize> = (0..draws.len()).filter(|&i| draws[i].pipe >= P_BLEND && !draws[i].disp).collect();
@@ -1193,7 +1201,7 @@ impl Renderer {
         let nlev = lod_err.len();
         let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(&part.name), contents: bytemuck::cast_slice(&data), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST });
         let n = data.len() as u32;
-        let mut pg = PartGpu { moving: false, gen: self.next_gen(), name: part.name.clone(), lsph: [c.x, c.y, c.z, r], half, buf, data, sph, scl, base: part.instances.clone(), lod_err, lod_shape, lod_tris, lv: vec![0; n as usize], keys: Vec::with_capacity(n as usize), blend: false, far: 0.0, dith: DITH_ALL, show: false, vis: vec![[(0, n, true); VIEWS]; nlev], skin: None, cl: crate::cull::visibility::Clusters::default(), cast: true };
+        let mut pg = PartGpu { water: crate::passes::water_refl::patches(part), moving: false, gen: self.next_gen(), name: part.name.clone(), lsph: [c.x, c.y, c.z, r], half, buf, data, sph, scl, base: part.instances.clone(), lod_err, lod_shape, lod_tris, lv: vec![0; n as usize], keys: Vec::with_capacity(n as usize), blend: false, far: 0.0, dith: DITH_ALL, show: false, vis: vec![[(0, n, true); VIEWS]; nlev], skin: None, cl: crate::cull::visibility::Clusters::default(), cast: true };
         let mut draws = Vec::new();
         for p in &part.prims {
             let pk = part.prims.iter().position(|q| std::ptr::eq(q, p)).unwrap();
@@ -1239,7 +1247,6 @@ impl Renderer {
             ];
             let pbr_uv = if m.pbr_uv[2] == 0.0 && m.pbr_uv[3] == 0.0 { [m.pbr_uv[0], m.pbr_uv[1], 1.0, 1.0] } else { m.pbr_uv };
             let mu = MatU { base: m.base, emissive: [m.emissive[0], m.emissive[1], m.emissive[2], m.metal], flags: [mode, size, gain, m.cut], photo: [turn, vary, m.unlit as u8 as f32, m.ground as u8 as f32], extra: [layer_pull(m.layer), m.mode as f32, m.swap[0], m.swap[1]], imp: if m.mode == 0 { [m.imp[0], m.imp[1], (m.no_receive as u8 | (m.billboard as u8) << 1) as f32, m.imp[3]] } else { m.imp }, ext: m.ext, dith: [0.0, 1.0, 0.0, 0.0], pbr, pbr_uv, skin: [0; 4], pane: [m.panes.size[0], m.panes.size[1], m.panes.tilt, m.panes.bow], wire: [m.wire.pitch[0], m.wire.pitch[1], m.wire.width, m.glow_ch.min(GLOW_CHANNELS as u8 - 1) as f32] };
-            let mb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&mu), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST });
             let mat = {
                 let tvw = scr_col.or(m.image.or(m.photo.as_ref().map(|p| p.image)).and_then(|i| img_views.get(i)).map(|v| &v.srgb)).unwrap_or(&self.white);
                 // a tree impostor keeps its baked normals in the linear view of its image
@@ -1247,15 +1254,8 @@ impl Renderer {
                 let mr_v = m.mr_map.and_then(|i| img_views.get(i)).map(|v| &v.lin).unwrap_or(&self.white_lin);
                 let ao_v = m.ao_map.and_then(|i| img_views.get(i)).map(|v| &v.lin).unwrap_or(&self.white_lin);
                 let emi_v = scr_emi.or(m.emissive_map.and_then(|i| img_views.get(i)).map(|v| &v.srgb)).unwrap_or(&self.white);
-                self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.mat_bgl, entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: mb.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(tvw) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.s_rep) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(nrm_v) },
-                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(mr_v) },
-                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(ao_v) },
-                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(emi_v) },
-                ] })
+                let views = [tvw, nrm_v, mr_v, ao_v, emi_v].map(|v| v.clone());
+                self.mats.get(&self.device, &self.mat_bgl, &self.s_rep, mu, views)
             };
             let pipe = self.pipe_of(m);
             let disp = m.display && pipe >= P_BLEND;
@@ -1268,7 +1268,7 @@ impl Renderer {
                 self.spec_of.insert(key, self.spec.len() - 1); self.spec.len() - 1
             });
             for k in self.base_keys(m, outdoor) { self.ensure_base(k); }
-            draws.push(Draw { vb, lods, inst: usize::MAX, mat, pipe, cast, show: !m.shadow_only, pso, mbuf: mb, dr: DITH_ALL, dith: false, disp });
+            draws.push(Draw { vb, lods, inst: usize::MAX, mat, pipe, cast, show: !m.shadow_only, pso, dr: DITH_ALL, dith: false, disp });
         }
         pg.cast = draws.iter().any(|d| d.cast);
         pg.cl = crate::cull::visibility::Clusters::new(&pg.sph, &pg.scl);
@@ -1360,11 +1360,11 @@ impl Renderer {
         let ids = vec![Mat4::IDENTITY.to_cols_array_2d(); joint_count];
         self.queue.write_buffer(&self.joint_buf, off as u64 * 64, bytemuck::cast_slice(&ids));
         let skin_u = if self.tune.skinning { [off + 1, count, 0, 0] } else { [0; 4] };
-        for d in &sc.draws {
-            if d.inst == idx {
-                self.queue.write_buffer(&d.mbuf, SKIN_OFF, bytemuck::cast_slice(&skin_u));
-            }
+        for d in sc.draws.iter_mut().filter(|d| d.inst == idx) {
+            let (u, v) = (MatU { skin: skin_u, ..d.mat.u }, d.mat.views.clone());
+            d.mat = if d.dith { self.mats.own(&self.device, &self.mat_bgl, &self.s_rep, u, v) } else { self.mats.get(&self.device, &self.mat_bgl, &self.s_rep, u, v) };
         }
+        sc.bundles = None;
         true
     }
     /// Update the joint skinning matrices (`joint_world * inverse_bind`) for a skinned part.
@@ -1408,8 +1408,12 @@ impl Renderer {
             let r = parts[d.inst].dith;
             if d.dr == r { continue; }
             d.dr = r;
-            self.queue.write_buffer(&d.mbuf, DITH_OFF, bytemuck::cast_slice(&[r[0], r[1], 0.0, 0.0]));
             let on = r[0] > 0.0 || r[1] < 1.0;
+            // Fading draws get a material of their own (rewritten in place each step) and go back to the shared one at the end
+            if on != d.dith {
+                let (u, v) = (MatU { dith: [r[0], r[1], 0.0, 0.0], ..d.mat.u }, d.mat.views.clone());
+                d.mat = if on { self.mats.own(&self.device, &self.mat_bgl, &self.s_rep, u, v) } else { self.mats.get(&self.device, &self.mat_bgl, &self.s_rep, u, v) };
+            } else { self.queue.write_buffer(&d.mat.buf, DITH_OFF, bytemuck::cast_slice(&[r[0], r[1], 0.0, 0.0])); }
             if on != d.dith { d.dith = on; toggled = true; if on { need.push((d.pipe, d.pso)); } }
         }
         if toggled { sc.bundles = None; }
@@ -1440,7 +1444,7 @@ impl Renderer {
     }
     fn reorder(sc: &mut SceneGpu) {
         sc.bundles = None;
-        sc.draws.sort_by_key(|d| (d.pipe, d.pso));
+        sc.draws.sort_by_key(Draw::order);
         for p in &mut sc.parts { p.blend = false; p.show = false; }
         for d in &sc.draws { if d.pipe >= P_BLEND { sc.parts[d.inst].blend = true; } if d.show { sc.parts[d.inst].show = true; } }
         sc.opaque_order = (0..sc.draws.len()).filter(|&i| sc.draws[i].pipe < P_BLEND && sc.draws[i].pipe != P_CUT).collect();
@@ -1867,9 +1871,15 @@ impl Renderer {
         if let Some(sc) = &mut self.scene { sc.frame_u.glow = self.glow; }
     }
     pub fn glow_gain(&self, ch: u8) -> f32 { let c = ch as usize; if c == 0 || c >= GLOW_CHANNELS { 1.0 } else { self.glow[c / 4][c % 4] } }
-    /// Enable half-resolution planar water reflection across horizontal plane `z` (None = off).
-    /// Updated every 2nd frame or immediately when the camera moves/rotates.
-    pub fn set_water_reflection(&mut self, z: Option<f32>) {
+    /// Planar water reflection: water (`mode: 5`) at height `z` \[m\] mirrors the scene, drawn once more at half resolution from the
+    /// camera mirrored in that level (None = off). Water at other heights has `set_water_ssr` or the sky colour. The picture holds
+    /// opaque and alpha-cut parts and the sky, not grass, particles or clouds. Drawn every 2nd frame (every 8th high over the water), or at once when the camera moves
+    pub fn set_water_reflection(&mut self, z: Option<f32>) { self.set_mirror(z.map(crate::passes::water_refl::Mirror::Level)); }
+    /// Like `set_water_reflection`, for scenes with water at several heights: mirrors the water that reflects most in the current view and
+    /// changes over as the camera travels (tilted water too, such as map cells on a curved earth). Costs next to nothing while no water is in view
+    pub fn set_water_reflection_auto(&mut self, on: bool) { self.set_mirror(on.then_some(crate::passes::water_refl::Mirror::Auto)); }
+    fn set_mirror(&mut self, z: Option<crate::passes::water_refl::Mirror>) {
+        if self.water_refl == z { return; }
         let changed = self.water_refl.is_some() != z.is_some();
         self.water_refl = z;
         if z.is_some() {
@@ -1889,7 +1899,7 @@ impl Renderer {
     }
     /// Screen-space reflections on water (`mode: 5`): each water pixel follows its reflected ray through the scene copy for up to
     /// `steps` steps (0 = off, 16 = low, 32 = good, 64 = thin objects too; at most 64). Works at any water height, where
-    /// `set_water_reflection` mirrors one level only; water within 0.25 m of that level keeps the planar reflection. Reflects opaque
+    /// `set_water_reflection` mirrors one level at a time; water at that level keeps the planar reflection. Reflects opaque
     /// objects that are on screen; elsewhere the sky colour. Needs `set_scene_copy(true)`. Takes effect on the next frame
     pub fn set_water_ssr(&mut self, steps: u32) { self.tune.water_ssr = steps; }
     /// Screen-space reflections on glossy opaque surfaces (`roughness` below 0.5: wet or polished floors, glass, painted metal): each such
@@ -1970,7 +1980,6 @@ impl Renderer {
                 let hist = self.hist_vp.filter(|_| self.tg.grab.is_some());
                 sc.frame_u.hist = [hist.map_or(0.0, |_| self.tune.glossy_ssr.min(WATER_SSR_MAX) as f32), 0.0, 0.0, 0.0];
                 sc.frame_u.hist_vp = hist.unwrap_or(v.view_proj).to_cols_array_2d();
-                sc.frame_u.atlas2[3] = self.water_refl.unwrap_or(-1e9);
                 sc.frame_u.refl2 = match (rg, ro) { (None, _) => [0.0; 4], (Some(_), None) => [0.0, 0.0, 0.0, 1.0], (Some(_), Some(o)) => [o[0], o[1], o[2], 2.0] };
                 sc.spots = pick_lights(&mut sc.frame_u, &self.lights, self.n_dyn, self.n_fix, self.fix.size, &mut self.light_pick, v.eye, sc.spot_t, self.tune.shadows && self.spot_req, self.tune.light_clusters);
                 for k in 0..sc.spots as usize { self.queue.write_buffer(&self.spot_buf, 256 * k as u64, bytemuck::cast_slice(&sc.frame_u.spot_vp[k])); }
@@ -2039,6 +2048,11 @@ impl Renderer {
                 let (wx, wy) = if ws > 0.05 { (self.water[1] / ws, self.water[2] / ws) } else { (1.0, 0.0) };
                 sc.frame_u.water = [self.water[0] % 3600.0, wx, wy, slope];
                 sc.frame_u.water2 = [(0.003 + 0.00512 * ws - 0.1464 * slope * slope).max(0.0), self.water[0] % 1600.0, 1.0 / self.rsize.0.max(1) as f32, 1.0 / self.rsize.1.max(1) as f32];
+                sc.frame_u.water_plane = crate::passes::water_refl::OFF;
+                if let (Some(m), Some(wr)) = (self.water_refl, &mut self.water_refl_tex) {
+                    let pick = crate::passes::water_refl::Pick { kpx, lod_px: self.lod_px, px_cull: if self.px_cull { self.quality.px_cull } else { 0.0 }, shape_lod: self.quality.shape_lod, cull: self.cull };
+                    wr.prepare(&self.device, &self.queue, sc, v, m, &pick, self.frame_n.into());
+                }
                 self.queue.write_buffer(&sc.frame_buf, 0, bytemuck::bytes_of(&sc.frame_u));
                 // Frustum culling: main view uses the view frustum (four sides + near plane), shadow uses a sun-aligned box
                 let shadow_vp = sc.shadow.as_ref().map(|_| Mat4::from_cols_array_2d(&sc.frame_u.shadow_vp));
@@ -2120,6 +2134,10 @@ impl Renderer {
                         self.particles.simulate(&self.device, &self.queue, &mut enc, twc(Pass::Particles), v.eye, self.prev_vp, dv, self.tune.particle_sort, self.tune.particle_depth_collision);
                     }
                     Pass::LightCull => { if sc.frame_u.nlight[3] > 0.5 { self.light_culler.cull(&mut enc, &sc.cull_bg, twc(Pass::LightCull)); } }
+                    Pass::Reflect => if let Some(wr) = self.water_refl_tex.as_ref().filter(|w| w.due()) {
+                        let res = crate::passes::probes::Res { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, sky: &self.sky_pipe, scene_bg: &self.dummy_scene_bg, clear };
+                        crate::passes::water_refl::record(&mut enc, &self.queue, sc, wr, &res, &self.dummy_scene_bg, tw(Pass::Reflect));
+                    },
                     Pass::Scene => {
                         if self.probe_auto { self.probes.queue_changed(&sc.frame_u); }
                         // Lamps with cached shadows still to draw would light a capture through walls: wait for them
@@ -2127,10 +2145,6 @@ impl Renderer {
                             let mut lit = crate::passes::probes::Lit { lights: &self.lights, n_dyn: self.n_dyn, n_fix: self.n_fix, fix_t: self.fix.size, pick: &mut self.light_pick, points: &self.points, pools: &self.pools, shadow_pipe: &self.spot_pipe };
                             let res = crate::passes::probes::Res { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, sky: &self.sky_pipe, scene_bg: &self.tg.scene_bg, clear };
                             crate::passes::probes::record(&mut enc, &self.queue, sc, &mut self.probes, &self.probe_kit, &res, &mut lit, self.probe_budget);
-                        }
-                        if let (Some(plane_z), Some(wr)) = (self.water_refl, &mut self.water_refl_tex) {
-                            let res = crate::passes::probes::Res { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, sky: &self.sky_pipe, scene_bg: &self.dummy_scene_bg, clear };
-                            crate::passes::water_refl::record(&mut enc, &self.queue, sc, wr, &res, &self.dummy_scene_bg, v, self.rsize, plane_z, self.frame_n.into());
                         }
                         // Scene target: (with MSAA, multisample → resolve) scene image (off when drawn smaller, otherwise the surface)
                         // Diagnostics (NATIVE_BENCH=n): draw the scene pass n times to keep the GPU busy and time only the last (background windows lower clocks and make values unstable)

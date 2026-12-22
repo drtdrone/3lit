@@ -82,3 +82,29 @@ fn large_parts_go_up_in_bands_and_draw_the_same() {
     r.remove_group(id);
     assert!(grab(&mut r, "removed") == empty, "a group removed while uploading shows");
 }
+
+/// Parts with equal materials share one material group: fading or skinning one of them must leave the others alone
+#[test]
+fn equal_materials_do_not_leak_fade_or_skin() {
+    let mut r = Renderer::new_headless((W, H), &Options::default()).expect("renderer");
+    let part = |name: &str, x: f32| { let (v, i) = sheet(8, 20.0); Part::new(name, v, i, Material { base: [0.9, 0.3, 0.2, 1.0], ..Default::default() }, vec![Mat4::from_translation(Vec3::new(x, 0.0, 0.0)) * Mat4::from_scale(Vec3::splat(0.2))]) };
+    let (left, right) = (|| part("left", -10.0), || part("right", 30.0));
+    let shot = |r: &mut Renderer, tag: &str, parts: Vec<Part>| { let mut s = base(); s.parts = parts; r.set_scene(&s); grab(r, tag) };
+    let both = shot(&mut r, "both", vec![left(), right()]);
+    let only = shot(&mut r, "only", vec![right()]);
+    assert!(both != only, "the left part does not show");
+
+    r.set_scene(&base());
+    let mut add = |p: Part| { let g = r.add_group(GroupDesc { name: p.name.clone(), images: vec![], parts: vec![p] }).expect("group"); while r.group_state(g) != GroupState::Ready { r.pump_uploads(); } g };
+    let (a, _b) = (add(left()), add(right()));
+    assert!(grab(&mut r, "groups") == both, "groups differ from the scene");
+    r.set_group_dither(a, 0.0, 0.0);
+    assert!(grab(&mut r, "faded") == only, "fading one part changed the other");
+    r.set_group_dither(a, 0.0, 1.0);
+    assert!(grab(&mut r, "back") == both, "the faded part did not come back");
+
+    let id = r.group_parts(a)[0];
+    assert!(r.set_part_skin(id, 1));
+    r.update_joints(id, &[Mat4::from_translation(Vec3::Z * -1.0e4)]);
+    assert!(grab(&mut r, "skinned") == only, "skinning one part changed the other");
+}

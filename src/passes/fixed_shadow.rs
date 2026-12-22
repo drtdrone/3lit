@@ -60,7 +60,7 @@ fn draw_all(rp: &mut wgpu::RenderPass, parts: &[PartGpu], d: &crate::render::Dra
     if p.moving || p.skin.is_some() || n == 0 || p.gen == 0 { return; }
     let Some((ib, ni)) = d.lods.first() else { return };
     if *ni == 0 { return; }
-    rp.set_bind_group(1, &d.mat, &[]);
+    rp.set_bind_group(1, &d.mat.bg, &[]);
     rp.set_vertex_buffer(0, d.vb.slice(..));
     rp.set_vertex_buffer(1, p.buf.slice(..));
     rp.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
