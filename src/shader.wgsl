@@ -1496,9 +1496,16 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
       refl_col = mix(refl_col, h.rgb, h.a * k);
     }
   } else if (rdim.x > 1u && ff) {
-    let r_fade = smoothstep(0.0, 0.25, contact_h);
-    let ruv = clamp(vec2<f32>(uv_sc.x, 1.0 - uv_sc.y) + nW.xy * (0.032 * r_fade), vec2<f32>(0.002), vec2<f32>(0.998));
-    refl_col = textureSampleLevel(t_refl, s_lin, ruv, 0.0).rgb;
+    let r_fade = smoothstep(0.0, 0.35, contact_h);
+    let dist_k = mix(1.0, 0.55, smoothstep(15.0, 120.0, dist));
+    let w_uv = nW.xy * (0.24 * r_fade * dist_k);
+    let base_uv = vec2<f32>(uv_sc.x, 1.0 - uv_sc.y) + w_uv;
+    // Subtle 3-tap vertical shimmer blur so reflections read as rippling water instead of a flat mirror
+    let blur_y = (0.0022 + 0.06 * length(nW.xy)) * r_fade;
+    let r0 = textureSampleLevel(t_refl, s_lin, clamp(base_uv, vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
+    let r1 = textureSampleLevel(t_refl, s_lin, clamp(base_uv + vec2<f32>(0.0, blur_y), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
+    let r2 = textureSampleLevel(t_refl, s_lin, clamp(base_uv - vec2<f32>(0.0, blur_y), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
+    refl_col = r0 * 0.5 + (r1 + r2) * 0.25;
   }
   c = mix(c, refl_col, fres);
   var a: f32;
