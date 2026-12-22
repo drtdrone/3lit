@@ -45,6 +45,8 @@ pub(crate) struct FrameU {
     pub(crate) detail_vp: [[f32; 4]; 4], pub(crate) detail: [f32; 4],
     /// Planar water reflection: plane mirrored (unit normal, distance from the origin), camera of the mirrored picture
     pub(crate) water_plane: [f32; 4], pub(crate) refl_vp: [[f32; 4]; 4],
+    /// Open sea (`Renderer::set_sea`)
+    pub(crate) sea: crate::sea::SeaU,
 }
 /// Shadowed spot lights per frame (layers of the spot shadow maps)
 pub const SPOT_SHADOWS: usize = 4;
@@ -126,6 +128,8 @@ pub(crate) struct PartGpu {
     /// Calling write_buffer per moving part makes wgpu create an upload buffer per call, costing 1~2 ms per frame on DX12 (traffic, aircraft)
     pub(crate) moving: bool,
     pub(crate) far: f32,
+    /// Surface of the open sea: drawn before all other blended parts (it writes depth)
+    pub(crate) sea: bool,
     /// Screen-door range [lo, hi) asked for this part (set_group_dither)
     pub(crate) dith: [f32; 2],
     /// Has pieces drawn on screen (shadow-only parts are not counted as drawn)
@@ -321,6 +325,7 @@ pub struct Renderer {
     prev_vp: Option<Mat4>,
     /// Camera of the picture the scene copy holds from the last frame (None = nothing usable: first frame, new targets or scene)
     hist_vp: Option<Mat4>,
+    sea: Option<crate::sea::SeaState>,
     /// Water shader values: (time s, wind x, wind y \[m/s, ENU\]) — set by the caller every frame
     pub water: [f32; 3],
     /// Cloud drift \[m\]: mean wind x 2 accumulated over frame time. (accumulated drift, smoothed wind, previous time)
@@ -388,6 +393,8 @@ fn make_pipe(device: &wgpu::Device, kit: &PipeKit, k: usize, consts: &[(&str, f6
             }
             let (kind, indoor) = (k % 6, k >= 6);
             let a2c = kind == P_CUT && kit.msaa > 1 && kit.a2c;
+            // The waves of the sea hide each other (mode 5 with ground)
+            let sea = kind == P_BLEND && [("MODE", 5.0), ("GROUND", 1.0)].iter().all(|c| consts.contains(c));
             let blend = match kind { P_BLEND => Some(wgpu::BlendState::ALPHA_BLENDING), P_ADD => Some(wgpu::BlendState { color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add }, alpha: wgpu::BlendComponent::OVER }), _ => None };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(["opaque", "double", "cut", "decal", "blend", "add"][kind]), layout: Some(&kit.layout),
@@ -396,7 +403,7 @@ fn make_pipe(device: &wgpu::Device, kit: &PipeKit, k: usize, consts: &[(&str, f6
                     targets: &[Some(wgpu::ColorTargetState { format: kit.format, blend, write_mask: wgpu::ColorWrites::ALL })] }),
                 primitive: wgpu::PrimitiveState { cull_mode: if kind == P_OPAQUE || kind == P_DECAL { Some(wgpu::Face::Back) } else { None }, ..Default::default() },
                 // Reverse-Z (near 1, infinity 0). Decal: biased forward like polygon offset (+ direction because of reverse-Z)
-                depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(blend.is_none()), depth_compare: Some(wgpu::CompareFunction::GreaterEqual), stencil: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(blend.is_none() || sea), depth_compare: Some(wgpu::CompareFunction::GreaterEqual), stencil: Default::default(),
                     bias: if kind == P_DECAL { wgpu::DepthBiasState { constant: 4, slope_scale: 2.0, clamp: 0.0 } } else { Default::default() } }),
                 multisample: wgpu::MultisampleState { count: kit.msaa, mask: !0, alpha_to_coverage_enabled: a2c }, multiview_mask: None, cache: None,
             })
@@ -822,7 +829,7 @@ impl Renderer {
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.half_res_scene_copy, opt.tune.post.active(), &mut post, &refl_dummy_v);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, mats: Default::default(), uploads: Default::default(), pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, shadow_opaque_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, shadow_detail: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, probe_auto: false, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, moon_tex, moon_view, moon_scale, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, sh_clock: None, sh_dt: 0.0, sh_age: [0; 2], inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, hist_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, screens: Default::default(), scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, shadow_detail: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, probe_auto: false, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, moon_tex, moon_view, moon_scale, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, sh_clock: None, sh_dt: 0.0, sh_age: [0; 2], inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, hist_vp: None, sea: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, screens: Default::default(), scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -1198,7 +1205,7 @@ impl Renderer {
         let nlev = lod_err.len();
         let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(&part.name), contents: bytemuck::cast_slice(&data), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST });
         let n = data.len() as u32;
-        let mut pg = PartGpu { water: crate::passes::water_refl::patches(part), moving: false, gen: self.next_gen(), name: part.name.clone(), lsph: [c.x, c.y, c.z, r], half, buf, data, sph, scl, base: part.instances.clone(), lod_err, lod_shape, lod_tris, lv: vec![0; n as usize], keys: Vec::with_capacity(n as usize), blend: false, far: 0.0, dith: DITH_ALL, show: false, vis: vec![[(0, n, true); VIEWS]; nlev], skin: None, cl: crate::cull::visibility::Clusters::default(), cast: true };
+        let mut pg = PartGpu { sea: part.prims.iter().any(|p| p.mat.mode == 5 && p.mat.ground), water: crate::passes::water_refl::patches(part), moving: false, gen: self.next_gen(), name: part.name.clone(), lsph: [c.x, c.y, c.z, r], half, buf, data, sph, scl, base: part.instances.clone(), lod_err, lod_shape, lod_tris, lv: vec![0; n as usize], keys: Vec::with_capacity(n as usize), blend: false, far: 0.0, dith: DITH_ALL, show: false, vis: vec![[(0, n, true); VIEWS]; nlev], skin: None, cl: crate::cull::visibility::Clusters::default(), cast: true };
         let mut draws = Vec::new();
         for p in &part.prims {
             let pk = part.prims.iter().position(|q| std::ptr::eq(q, p)).unwrap();
@@ -1869,6 +1876,27 @@ impl Renderer {
         if let Some(sc) = &mut self.scene { sc.frame_u.glow = self.glow; }
     }
     pub fn glow_gain(&self, ch: u8) -> f32 { let c = ch as usize; if c == 0 || c >= GLOW_CHANNELS { 1.0 } else { self.glow[c / 4][c % 4] } }
+    /// Open sea with large waves around the camera ([`crate::sea::Sea`]), None = none. Call it every frame with the waves of that moment
+    /// (no allocation once the lists have their size). Shallow water and shore foam come from the depth of the scene behind the surface
+    /// and need `set_scene_copy(true)`; short wind ripples come from `water` (time and wind). Kept across scenes. The surface is centred on
+    /// the main camera, also in `render_screen`
+    pub fn set_sea(&mut self, sea: Option<&crate::sea::Sea>) {
+        match (sea, &mut self.sea) {
+            (Some(s), Some(st)) => st.set(s),
+            (Some(s), None) => self.sea = Some(crate::sea::SeaState::new(s)),
+            (None, st) => if let Some(id) = st.take().and_then(|st| st.part) { self.remove_part(id); },
+        }
+    }
+    /// Upload the surface of the sea when it is new, its look changed or the scene was replaced
+    fn ensure_sea(&mut self) {
+        if self.scene.is_none() { return; }
+        let Some(mut st) = self.sea.take() else { return };
+        if st.stale() || st.part.is_none_or(|id| self.part_gpu(id).is_none()) {
+            if let Some(id) = st.part.take() { self.remove_part(id); }
+            st.part = self.add_part(st.build());
+        }
+        self.sea = Some(st);
+    }
     /// Planar water reflection: water (`mode: 5`) at height `z` \[m\] mirrors the scene, drawn once more at half resolution from the
     /// camera mirrored in that level (None = off). Water at other heights has `set_water_ssr` or the sky colour. The picture holds
     /// opaque and alpha-cut parts and the sky, not grass, particles or clouds. Drawn every 2nd frame (every 8th high over the water), or at once when the camera moves
@@ -1926,6 +1954,7 @@ impl Renderer {
     /// Draw and present one frame. Without view, draws without a scene (start screen). With shot, saves that frame as PNG (only when surface copy is possible)
     pub fn frame(&mut self, view: Option<&View>, ui: Option<Ui>, shot: Option<&std::path::Path>) -> Result<(), crate::Error> {
         self.pump_uploads();
+        self.ensure_sea();
         let t0 = std::time::Instant::now();
         let uncap = self.target.uncap();
         if uncap {
@@ -2046,6 +2075,7 @@ impl Renderer {
                 let (wx, wy) = if ws > 0.05 { (self.water[1] / ws, self.water[2] / ws) } else { (1.0, 0.0) };
                 sc.frame_u.water = [self.water[0] % 3600.0, wx, wy, slope];
                 sc.frame_u.water2 = [(0.003 + 0.00512 * ws - 0.1464 * slope * slope).max(0.0), self.water[0] % 1600.0, 1.0 / self.rsize.0.max(1) as f32, 1.0 / self.rsize.1.max(1) as f32];
+                if let Some(st) = &self.sea { st.place(sc, v.eye); }
                 sc.frame_u.water_plane = crate::passes::water_refl::OFF;
                 if let (Some(m), Some(wr)) = (self.water_refl, &mut self.water_refl_tex) {
                     let pick = crate::passes::water_refl::Pick { kpx, lod_px: self.lod_px, px_cull: if self.px_cull { self.quality.px_cull } else { 0.0 }, shape_lod: self.quality.shape_lod, cull: self.cull };

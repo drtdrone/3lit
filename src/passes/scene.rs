@@ -87,7 +87,7 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
             // switch material on almost every draw. far is a squared distance >= 0, so its float exponent / 2 is the band and its bits sort by size
             sc.opaque_order.sort_unstable_by_key(|&i| { let d = &draws[i]; let f = parts[d.inst].far.to_bits(); (f >> 24, d.pipe, d.pso, d.dith, d.mat.id, f, i) });
         }
-        sc.blend_order.sort_unstable_by(|&a, &b| parts[draws[b].inst].far.total_cmp(&parts[draws[a].inst].far).then(a.cmp(&b))); // A stable sort allocates a buffer, so the order is fixed by index
+        sc.blend_order.sort_unstable_by(|&a, &b| parts[draws[b].inst].sea.cmp(&parts[draws[a].inst].sea).then(parts[draws[b].inst].far.total_cmp(&parts[draws[a].inst].far)).then(a.cmp(&b))); // A stable sort allocates a buffer, so the order is fixed by index
         sc.disp_order.sort_unstable_by(|&a, &b| parts[draws[b].inst].far.total_cmp(&parts[draws[a].inst].far).then(a.cmp(&b)));
     }
     // Draws are sorted by pipeline kind, so opaque kinds come first

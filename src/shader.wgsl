@@ -50,6 +50,16 @@ struct Frame {
   detail: vec4<f32>,      // (normal bias m, depth bias, on, 0)
   water_plane: vec4<f32>, // plane mirrored by the planar water reflection (unit normal, distance from the origin; 1e9 = none)
   refl_vp: mat4x4<f32>,   // camera of that mirrored picture
+  sea: SeaU,              // open sea (Renderer::set_sea)
+};
+// Horizontal positions are measured from the anchor (camera of the main view)
+struct SeaU {
+  mean: vec4<f32>,   // (mean level at the anchor, slope x, y, wave count / 4)
+  curv: vec4<f32>,   // (curvature xx, xy, yy, hole count)
+  anchor: vec4<f32>, // (anchor x, y, whitecap share, wave height in standard deviations where whitecaps start)
+  sigma: vec4<f32>,  // (1 / standard deviation of the wave height, slope variance of ripples, of capillaries, 0)
+  waves: array<array<vec4<f32>, 4>, 8>,      // waves in fours: wave vectors x, y, amplitudes, phases at the anchor
+  holes: array<array<vec4<f32>, 2>, 8>,      // (centre, cos, sin of the heading), (half length, half width, foam, foam width)
 };
 // pos.w = range [m]; dir = unit spot direction, w = cos(outer) (-2 for a point light); col = colour x intensity, w = cos(inner)
 struct LightU { pos: vec4<f32>, dir: vec4<f32>, col: vec4<f32>, sh: vec4<f32> }; // sh = (shadow map or -1, texel world size at 1 m, 0, 0)
@@ -164,6 +174,7 @@ fn out_space(c: vec4<f32>) -> vec4<f32> {
 fn mmode() -> f32 { if (MODE >= 0.0) { return MODE; } return mat.extra.y; }
 fn mground() -> f32 { if (GROUND >= 0.0) { return GROUND; } return mat.photo.w; }
 
+fn is_sea() -> bool { return mground() > 0.5 && mmode() > 4.5 && mmode() < 5.5; }
 fn vary(m3: vec4<f32>) -> vec3<f32> {
   // per-object image offset: hash of the object position (Y-up coordinates) rounded to 1 dm
   let k = floor(vec3<f32>(m3.x, m3.z, -m3.y) * 10.0 + 0.5);
@@ -363,6 +374,15 @@ fn vs(v0: VIn) -> VOut {
   let w = pl.w;
   var o: VOut;
   o.clip = fr.view_proj * w;
+  if (is_sea()) {
+    // Lift the vertex by the waves. m3 is the anchor, so the offset from it comes from the part's own small numbers
+    let q = (mat3x3<f32>(v.m0.xyz, v.m1.xyz, v.m2.xyz) * v.pos).xy;
+    o.wpos = vec3<f32>(w.xy, sea_height(q, v.uv.x));
+    o.clip = fr.view_proj * vec4<f32>(o.wpos, 1.0);
+    o.nrm = vec3<f32>(0.0, 0.0, 1.0);
+    o.col = v.col;
+    return o;
+  }
   // priority: with infinite reverse-Z, depth = near plane / distance, so multiplying clip.z by (1 + p) equals dividing distance by (1 + p) (screen position unchanged)
   o.clip.z = pull(o.clip.z);
   o.wpos = w.xyz;
@@ -1232,7 +1252,7 @@ fn fs_shadow(i: ShOut) {
 
 // ---------- Water. Vertex color = (depth m, flow x, flow y [m/s, ENU], foam) ----------
 // Lake: four wave layers at the wind direction and +35°, −25°, +70° (wavelengths 1.7, 0.9, 0.37, 0.13 m, deep-water phase speed); layers finer than one screen cell are removed and their variance goes into roughness (Toksvig).
-// River: flow map (two samples half a period out of phase, period 1.6 s), foam and current streaks. Sea: lake model (large wave sum and shore foam not yet implemented).
+// River: flow map (two samples half a period out of phase, period 1.6 s), foam and current streaks. Sea: see sea_waves.
 // Common: sun glint GGX (roughness 0.07), sky reflection x Fresnel (F0 0.02), shallower water is more transparent and brighter. The underside seen from below water shows only the underwater color (no Snell's window).
 var<private> w_lost: f32;
 fn lake_g(p: vec2<f32>) -> vec2<f32> {
@@ -1284,6 +1304,91 @@ fn lake_g(p: vec2<f32>) -> vec2<f32> {
                       vnoise(nuv2 + vec2<f32>(0.0, eps)) - vnoise(nuv2 - vec2<f32>(0.0, eps))) * (0.5 / eps);
   g += (ng1 * (0.28 * aa_n) + ng2 * (0.16 * aa_n2)) * s * mix(0.65, 1.35, gust);
   return g;
+}
+// ---------- Open sea (Renderer::set_sea): sum of waves on a mesh that follows the camera ----------
+fn sea_mean(q: vec2<f32>) -> f32 {
+  return fr.sea.mean.x + dot(fr.sea.mean.yz, q) - (fr.sea.curv.x * q.x * q.x + fr.sea.curv.y * q.x * q.y + fr.sea.curv.z * q.y * q.y);
+}
+// Surface height at offset q from the anchor on a mesh whose vertices are `cell` apart: waves with fewer than 5 vertices per length
+// fade out down to 2.5 (the shading still has them), so they do not crawl as the mesh moves along
+fn sea_height(q: vec2<f32>, cell: f32) -> f32 {
+  var h = sea_mean(q);
+  for (var i = 0u; i < u32(fr.sea.mean.w); i++) {
+    let kx = fr.sea.waves[i][0]; let ky = fr.sea.waves[i][1];
+    let f = 1.0 - smoothstep(vec4<f32>(1.257), vec4<f32>(2.513), sqrt(kx * kx + ky * ky) * cell);
+    h += dot(f * fr.sea.waves[i][2], cos(kx * q.x + ky * q.y + fr.sea.waves[i][3]));
+  }
+  return h;
+}
+// Slope of the surface for shading. Waves shorter than about two pixels fade out and leave their slope variance in w_lost (rougher
+// water); they come longest first, so whole groups drop out
+fn sea_waves(q: vec2<f32>) -> vec2<f32> {
+  let dx = dpdx(q); let dy = dpdy(q);
+  var s = vec2<f32>(0.0);
+  for (var i = 0u; i < u32(fr.sea.mean.w); i++) {
+    let kx = fr.sea.waves[i][0]; let ky = fr.sea.waves[i][1]; let a = fr.sea.waves[i][2];
+    let aa = clamp(1.25 - 0.5 * (abs(kx * dx.x + ky * dx.y) + abs(kx * dy.x + ky * dy.y)), vec4<f32>(0.0), vec4<f32>(1.0));
+    w_lost += 0.5 * dot(a * a * (1.0 - aa * aa), kx * kx + ky * ky);
+    if (all(aa <= vec4<f32>(0.0))) { continue; }
+    let sn = -aa * a * sin(kx * q.x + ky * q.y + fr.sea.waves[i][3]);
+    s += vec2<f32>(dot(sn, kx), dot(sn, ky));
+  }
+  return s;
+}
+// Short wind ripples: three layers of a tile of slopes (sea.rs ripples) that turn and drift against each other, with the slope variance `v`
+// the wind leaves to them. What a pixel cannot show goes to w_lost. sea_soft = soft noise (fine, broad) for foam
+var<private> sea_soft: vec2<f32>;
+fn ripple_layer(uv: vec2<f32>) -> vec4<f32> {
+  let t = textureSample(t_nrm, s_rep, uv);
+  let g = (t.xy - 0.5) * 8.0;
+  return vec4<f32>(g, max(t.z * 12.0 - dot(g, g), 0.0), t.w);
+}
+fn sea_ripples(p0: vec2<f32>, v: f32, dist: f32) -> vec2<f32> {
+  let t = fr.water.x;
+  // Broad samples (blurred by their mip level, long waves only) give gusts and push the tiles about by some decimetres: the spacing of the ripples changes from place to
+  // place, and neither the repeat of a tile nor a grid shows
+  let bs = textureSampleLevel(t_nrm, s_rep, p0 / 61.0 + vec2<f32>(0.011, 0.007) * t, 3.5);
+  let bs2 = textureSampleLevel(t_nrm, s_rep, p0.yx / 23.0 - vec2<f32>(0.017, 0.013) * t, 3.5);
+  let broad = bs.a;
+  let p = p0 + (bs.xy - 0.5) * 1.5 + (bs2.xy - 0.5) * 0.5;
+  let a = ripple_layer(p / 13.7 + vec2<f32>(0.081, 0.043) * t);
+  let b = ripple_layer(vec2<f32>(0.7986 * p.x + 0.6018 * p.y, -0.6018 * p.x + 0.7986 * p.y) / 5.9 + vec2<f32>(-0.05, 0.16) * t);
+  // The finest layer is gone long before its waves are (at 200 m they are a pixel or two wide)
+  var c = vec4<f32>(0.0, 0.0, 1.0, 0.0);
+  let near = 1.0 - smoothstep(80.0, 200.0, dist);
+  if (near > 0.0) {
+    c = ripple_layer(vec2<f32>(-0.4161 * p.x + 0.9093 * p.y, -0.9093 * p.x - 0.4161 * p.y) / 2.3 + vec2<f32>(0.21, -0.19) * t);
+    c = vec4<f32>(c.xy * near, mix(1.0, c.z, near), 0.0);
+  }
+  sea_soft = vec2<f32>(b.a, (broad - 0.5) * 1.6 + 0.5);
+  let gust = 0.25 + 0.9 * broad + 0.6 * bs2.a;
+  w_lost = v / 3.0 * gust * gust * (a.z + b.z + c.z);
+  // slopes back from the turned frames
+  let g = a.xy + vec2<f32>(0.7986 * b.x - 0.6018 * b.y, 0.6018 * b.x + 0.7986 * b.y) + vec2<f32>(-0.4161 * c.x - 0.9093 * c.y, 0.9093 * c.x - 0.4161 * c.y);
+  return g * sqrt(v / 3.0) * gust;
+}
+// Holes in the sea (hulls, docks): x = 1 inside one, y = foam around them
+fn sea_holes(q: vec2<f32>) -> vec2<f32> {
+  var o = vec2<f32>(0.0);
+  for (var i = 0u; i < u32(fr.sea.curv.w); i++) {
+    let a = fr.sea.holes[i][0]; let b = fr.sea.holes[i][1];
+    let d = q - a.xy;
+    let e = abs(vec2<f32>(dot(d, a.zw), dot(d, vec2<f32>(-a.w, a.z)))) - b.xy;
+    let sd = length(max(e, vec2<f32>(0.0))) + min(max(e.x, e.y), 0.0);
+    if (sd < 0.0) { o.x = 1.0; }
+    o.y = max(o.y, b.z * (1.0 - smoothstep(0.0, b.w, sd)));
+  }
+  return o;
+}
+// Whitecaps: patchy foam on the crests above the height that the given share of the surface exceeds; far away their mean
+fn sea_caps(eta: f32, dist: f32) -> f32 {
+  let share = fr.sea.anchor.z;
+  if (share < 1e-4) { return 0.0; }
+  let soft = smoothstep(vec2<f32>(0.1), vec2<f32>(0.9), sea_soft);
+  let n = soft.y * (0.55 + 0.9 * soft.x);
+  let z = fr.sea.anchor.w;
+  let crest = smoothstep(z - 0.5, z + 0.4, eta * fr.sea.sigma.x + 1.2 * (n - 0.5));
+  return clamp(mix(crest * smoothstep(0.25, 0.6, n) * 1.6, share * 1.5, smoothstep(250.0, 1100.0, dist)), 0.0, 1.0);
 }
 fn rip(p: vec2<f32>) -> vec2<f32> {
   // Pre-normalized ripple directions (dx, dy, freq) — avoids per-pixel normalize() in loop
@@ -1496,7 +1601,17 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
   var nW: vec3<f32>;
   var cap = 0.0;
   let dist = distance(fr.cam.xyz, i.wpos);
-  if (kind > 1.5 && kind < 2.5) {
+  var foam = 0.0; // of the open sea
+  if (is_sea()) {
+    let q = p - fr.sea.anchor.xy;
+    let h = sea_holes(q);
+    let r = sea_ripples(p, fr.sea.sigma.y, dist); // starts w_lost
+    let s = sea_waves(q);
+    if (h.x > 0.5) { discard; }
+    nW = normalize(vec3<f32>(-s - r, 1.0));
+    cap = fr.sea.sigma.z;
+    foam = max(sea_caps(i.wpos.z - sea_mean(q), dist), h.y * (0.35 + 0.65 * smoothstep(0.35, 0.65, sea_soft.x)));
+  } else if (kind > 1.5 && kind < 2.5) {
     let T = 1.6; let t = fr.water2.y;
     let p0 = fract(t / T); let p1 = fract(t / T + 0.5);
     let g = mix(rip(p - flow * p0 * T), rip(p - flow * p1 * T + 0.37), abs(1.0 - 2.0 * p0));
@@ -1510,7 +1625,12 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
   }
   let V = normalize(fr.cam.xyz - i.wpos);
   let ndv = max(dot(nW, V), 1e-4);
-  let fres = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+  var fres = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+  if (is_sea()) {
+    // Mean reflectance of the waves too small to see (Bruneton et al. 2010): seen at a grazing angle, rough water turns its near faces up
+    let sv = sqrt(w_lost + cap);
+    fres = 0.02 + 0.98 * pow(1.0 - ndv, 5.0 * exp(-2.69 * sv)) / (1.0 + 22.7 * pow(sv, 1.5));
+  }
   // Depth-delta contact foam, soft edge & Beer-Lambert underwater absorption when scene_copy is active
   let uv_sc = clamp(i.clip.xy * fr.water2.zw, vec2<f32>(0.0), vec2<f32>(1.0));
   let sdim = textureDimensions(t_sdepth);
@@ -1519,6 +1639,7 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
   var dz_view = depth;
   var bg_col = vec3<f32>(0.0);
   var has_bg = false;
+  var bed = 1.0; // how level the ground behind the surface lies
   if (has_copy) {
     let px = clamp(vec2<i32>(uv_sc * vec2<f32>(sdim)), vec2<i32>(0), vec2<i32>(sdim) - vec2<i32>(1));
     let d_bg = textureLoad(t_sdepth, px, 0);
@@ -1526,6 +1647,7 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
       let ndc_bg = vec2<f32>(uv_sc.x * 2.0 - 1.0, 1.0 - uv_sc.y * 2.0);
       let bg_q = fr.inv_vp * vec4<f32>(ndc_bg, d_bg, 1.0);
       let bg_rel = bg_q.xyz / max(bg_q.w, 1e-6);
+      if (is_sea()) { let bn = cross(dpdx(bg_rel), dpdy(bg_rel)); bed = smoothstep(0.55, 0.85, abs(bn.z) / max(length(bn), 1e-9)); }
       let w_rel = i.wpos - fr.cam.xyz;
       dz_view = max(length(bg_rel) - length(w_rel), 0.0);
       let dh_vert = max(w_rel.z - bg_rel.z, 0.0);
@@ -1540,7 +1662,7 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
     has_bg = true;
   }
   // base: shallow water color where shallow (light from underwater soil and sand)
-  let base = mix(mat.imp.rgb, mat.base.rgb, smoothstep(0.0, 2.0, contact_h));
+  let base = mix(mat.imp.rgb, mat.base.rgb, select(smoothstep(0.0, 2.0, contact_h), 1.0 - bed * (1.0 - smoothstep(0.0, 8.0, contact_h)), is_sea()));
   let Ls = fr.sun_dir.xyz;
   let H = normalize(Ls + V);
   let ndl = max(dot(nW, Ls), 0.0);
@@ -1565,7 +1687,7 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
   var refl_col = mix(fr.horizon.rgb, fr.zenith.rgb, pow(clamp(rW.z, 0.0, 1.0), 0.5));
   let w_off = abs(dot(i.wpos, fr.water_plane.xyz) - fr.water_plane.w);
   let w_tol = clamp(0.15 * (dot(fr.cam.xyz, fr.water_plane.xyz) - fr.water_plane.w), 0.05, 1.0);
-  let mirror = select(0.0, 1.0 - smoothstep(0.6, 1.0, w_off / w_tol), ff && textureDimensions(t_refl).x > 1u);
+  let mirror = select(0.0, 1.0 - smoothstep(0.6, 1.0, w_off / w_tol), ff && !is_sea() && textureDimensions(t_refl).x > 1u);
   let ssr = u32(fr.shadow_px2.w);
   if (ssr > 0u && has_copy && mirror < 1.0) {
     let k = smoothstep(0.022, 0.05, fres); // looking down, the reflection is too weak to see: skip the trace
@@ -1619,10 +1741,12 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
       let h1 = fract(sin(dot(cid + tk * vec2<f32>(3.17, 1.93), vec2<f32>(39.346, 11.135))) * 43758.5453);
       // From high above a cell holds so many facets that they average out, and the smooth glint above already has their mean
       let few = 1.0 - smoothstep(200.0, 1000.0, fr.cam.z - i.wpos.z);
-      c += fr.sun_col.rgb * 2.5 * step(1.0 - 0.25 * pf_s, h1) * fade * few;
+      // Cells of the open sea reach the horizon, where they are long streaks
+      let steep = select(1.0, smoothstep(0.04, 0.2, V.z) * 0.5, is_sea());
+      c += fr.sun_col.rgb * 2.5 * step(1.0 - 0.25 * pf_s, h1) * fade * few * steep;
     }
     var contact_foam = 0.0;
-    if (has_bg && contact_h < 0.42) {
+    if (has_bg && contact_h < select(0.42, 1.2, is_sea())) {
       let ft = fr.water.x;
       let fp = p * 3.4 + nW.xy * 1.6;
       let fn0 = vnoise(fp + vec2<f32>(ft * 0.32, -ft * 0.24));
@@ -1633,8 +1757,18 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
       let rim = (1.0 - smoothstep(0.005, 0.065, contact_h)) * (0.28 + 0.72 * lacy);
       let lap = (1.0 - smoothstep(0.03, 0.36, contact_h)) * smoothstep(0.46, 0.78, fmask + 0.18 * sin(contact_h * 18.0 - ft * 2.1));
       contact_foam = clamp(max(rim * 0.80, lap * 0.65) * smoothstep(0.0, 0.008, contact_h), 0.0, 0.72);
+      if (is_sea()) {
+        // Waves washing up: a wider band whose edge follows the noise and runs in and out
+        let run = 0.5 + 0.5 * sin(contact_h * 5.0 + ft * 1.3 + 4.0 * vnoise(p * 0.11));
+        let band = (1.0 - smoothstep(0.35, 1.2, contact_h)) * smoothstep(0.30, 0.62, fmask * (0.7 + 0.6 * run));
+        contact_foam = max(contact_foam * 0.8, 0.8 * bed * band * smoothstep(0.0, 0.03, contact_h));
+      }
       let foam_col = vec3<f32>(0.86, 0.89, 0.92) * (fr.sun_col.rgb * max(Ls.z, 0.0) * sh + fr.hemi_sky.rgb + dl.diff) * 0.31830988618 * 0.95;
       c = mix(c, foam_col, contact_foam);
+    }
+    if (foam > 0.0) {
+      let k = 0.8 * clamp(foam, 0.0, 1.0) * smoothstep(0.0, 0.3, contact_h);
+      c = mix(c, vec3<f32>(0.86, 0.89, 0.92) * (fr.sun_col.rgb * max(Ls.z, 0.0) * sh + fr.hemi_sky.rgb + dl.diff) * 0.31830988618 * 0.95, k);
     }
     let body = 1.0 - exp(-max(contact_h, 0.0) * (0.5 + 2.5 * mat.imp.w));
     if (has_bg) {

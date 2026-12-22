@@ -50,7 +50,7 @@ pub fn args() -> Args {
             "--size" => if let Some((w, h)) = it.next().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))) { a.size = (w, h) },
             other if !other.starts_with("--") && a.file.is_none() => a.file = Some(PathBuf::from(other)),
             "--bench" => a.bench = it.next().and_then(|v| v.parse().ok()),
-            "--scale" | "--sun" => { it.next(); } // read by the examples that use them
+            "--scale" | "--sun" | "--view" => { it.next(); } // read by the examples that use them
             "--no-feed" => {} // live_screens
             other => eprintln!("unknown argument: {other}"),
         }

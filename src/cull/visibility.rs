@@ -317,7 +317,7 @@ mod tests {
         let buf = dev.create_buffer(&wgpu::BufferDescriptor { label: None, size: 80, usage: wgpu::BufferUsages::VERTEX, mapped_at_creation: false });
         let cl = Clusters::new(&sph, &scl);
         PartGpu { water: Vec::new(), gen: 1, name: String::new(), lsph: [0.0, 0.0, 6.0, 7.0], half: glam::Vec3::splat(4.0), buf, data, sph, scl, base: vec![], lod_tris: vec![100; nlev], lod_err, lod_shape: 0b100,
-            lv: vec![0; n], keys: Vec::with_capacity(n), blend, moving: false, far: 0.0, dith: [0.0, 1.0], show: true, vis: vec![[(0, 0, false); VIEWS]; nlev], skin: None, cl, cast: true }
+            lv: vec![0; n], keys: Vec::with_capacity(n), blend, moving: false, sea: false, far: 0.0, dith: [0.0, 1.0], show: true, vis: vec![[(0, 0, false); VIEWS]; nlev], skin: None, cl, cast: true }
     }
 
     fn params(eye: Vec3, look: Vec3, shape_lod: bool) -> Params {

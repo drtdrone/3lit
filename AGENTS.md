@@ -78,6 +78,7 @@ For interactive windowed demos with built-in `--shot`, `--bench`, `--size`, and 
 | Box-projected reflection probes | `r.set_probes(&[Probe { pos, min, max, margin }], 256)` | `examples/dusk_hangar.rs`, `tests/reflections.rs` |
 | 3-cascade sun shadows | `Env { shadow: true, shadow_half: 35.0, shadow_half2: 140.0, shadow_half3: 450.0, .. }` | `examples/dusk_hangar.rs`, `tests/shadows3.rs` |
 | Lake / river water with contact foam & Beer-Lambert absorption | `Material { mode: 5, blend: true, swap: [1.0, 0.0], imp: [shallow_r, g, b, turbidity], .. }` + `opt.tune.scene_copy = true` + `r.water = [t, wind_x, wind_y]` | `examples/water_grass.rs`, `examples/dusk_hangar.rs` |
+| Open sea with waves from your own formula | `r.set_sea(Some(&Sea { level, waves: vec![SeaWave::at(dir, k, omega, amp, phase, t, origin)], whitecaps, holes, .. }))` every frame + `opt.tune.scene_copy = true` + `r.water = [t, wind_x, wind_y]`; `Sea::height(x, y)` for things that float | `examples/open_sea.rs`, `tests/open_sea.rs` |
 | Shoreline / piling wetness band | `r.set_wetness_level(Some(water_z))` | `examples/dusk_hangar.rs` |
 | Volumetric clouds | `r.set_clouds(Some(&CloudNoise { weather, shape, threshold }))` | `examples/dusk_hangar.rs` |
 | Near-camera wind-animated grass | `r.set_grass(Some(&GrassField { .. }))` | `examples/water_grass.rs`, `examples/dusk_hangar.rs` |

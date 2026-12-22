@@ -142,10 +142,10 @@ pub(crate) enum Mirror { Level(f32), Auto }
 /// Flat piece of a water part in part space: height, box (x0, y0, x1, y1)
 pub(crate) type Patch = [f32; 5];
 
-/// Flat pieces of a part's water surfaces (`mode: 5`), one per 128 m square and 0.25 m of height
+/// Flat pieces of a part's water surfaces (`mode: 5`, not the open sea with its waves), one per 128 m square and 0.25 m of height
 pub(crate) fn patches(part: &crate::scene::Part) -> Vec<Patch> {
     let mut m: std::collections::BTreeMap<[i32; 3], (Patch, f32)> = Default::default();
-    for p in part.prims.iter().filter(|p| p.mat.mode == 5) {
+    for p in part.prims.iter().filter(|p| p.mat.mode == 5 && !p.mat.ground) {
         for t in p.idx.chunks_exact(3) {
             let v = [0, 1, 2].map(|k| Vec3::from(p.verts[t[k] as usize].pos));
             let c = (v[0] + v[1] + v[2]) / 3.0;
