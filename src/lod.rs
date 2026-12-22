@@ -1,4 +1,4 @@
-//! LOD meshes (meshopt). Built when the renderer uploads a part, or prebuilt by the caller with build on a loader thread (cell groups: so the upload frame does no simplification).
+//! LOD meshes (meshopt), and thinning of leaf cards with distance (`card_lods`). Built when the renderer uploads a part, or prebuilt by the caller with build on a loader thread (cell groups: so the upload frame does no simplification).
 use crate::scene::{Part, Vertex};
 
 /// Parts that get LOD levels: when the piece triangle total exceeds this and instance count x triangles exceeds this
@@ -120,4 +120,96 @@ fn make_lods(p: &crate::scene::Prim, errs: &[f32], nw: f32) -> (Vec<Vertex>, Vec
         (out, err, shape)
     }).collect();
     (verts, idx, lv)
+}
+
+/// Share of the cards that is growing or shrinking at any distance (`card_lods`; the shader has the same value)
+const CARD_BAND: f32 = 0.15;
+/// Shape error [pixels] allowed for trunk and branches in those levels. They switch at once, unlike the cards: at 0.7 twigs seen against
+/// the sky vanished in one frame (up to 57 pixels of a tree), at 0.1 a few pixels change
+const WOOD_PX: f32 = 0.1;
+
+/// Far levels for a part made of leaf cards (tree crowns, bushes: pieces with material mode 1) without visible switching. From `from` \[part m / pixel\]
+/// on, cards shrink to nothing one after another in an evenly spread order while the remaining ones grow so that the crown keeps its density;
+/// at `from / min` and beyond, the share `min` of the cards is left. The shader moves the vertices (`Vertex::ext` = offset from the card centre
+/// and place in the order, `Material::imp` = `from`, `min`); the levels made here only leave out what has already shrunk away. Pieces of
+/// other modes (trunk and branches) are simplified within a tenth of a pixel, too little to see the switch. `lod_px` = the renderer's `Tune::lod_px`.
+/// The levels go before those already in `part.lods`. Ribbon cards (over 3 times as long as wide) keep their length.
+pub fn card_lods(part: &mut Part, from: f32, min: f32, lod_px: f32) {
+    let min = min.clamp(0.05, 1.0);
+    if !(from > 0.0) || min >= 1.0 || !part.prims.iter().any(|p| p.mat.mode == 1 && !p.idx.is_empty()) { return; }
+    let last = min * (1.0 + CARD_BAND);
+    // (share of cards in the level, size of a pixel [part m] from which the others are gone)
+    let steps: Vec<(f32, f32)> = [0.75f32, 0.55, 0.4].into_iter().filter(|f| *f > last * 1.15).map(|f| (f, from * (1.0 + CARD_BAND) / f)).chain([(last, from / min)]).collect();
+    let mut levels: Vec<(f32, Vec<Vec<u32>>)> = steps.iter().map(|s| (s.1 * lod_px, vec![])).collect();
+    for p in &mut part.prims {
+        if p.mat.mode == 1 {
+            let ends = spread_cards(&mut p.verts, &mut p.idx);
+            p.mat.imp = [from, min, 0.0, 0.0];
+            for (l, s) in levels.iter_mut().zip(&steps) { let n = ends.partition_point(|e| e.0 <= s.0); l.1.push(p.idx[..if n == 0 { 0 } else { ends[n - 1].1 }].to_vec()); }
+        } else {
+            for (l, s) in levels.iter_mut().zip(&steps) { l.1.push(simplify_far(p, s.1 * WOOD_PX)); }
+        }
+    }
+    levels.append(&mut part.lods);
+    part.lods = levels;
+    part.lod_shape <<= steps.len();
+}
+
+/// Order the cards (connected pieces) evenly spread over the list, sort the indices by that order and write offset and place into `ext`.
+/// Returns (place in the order 0..1, end in the index list) per card
+fn spread_cards(verts: &mut [Vertex], idx: &mut Vec<u32>) -> Vec<(f32, usize)> {
+    // Connected pieces: union of the vertices of each triangle, corners at the same place and in the same texture spot counting as one
+    let mut root: Vec<u32> = (0..verts.len() as u32).collect();
+    fn find(r: &mut [u32], mut i: u32) -> u32 { while r[i as usize] != i { r[i as usize] = r[r[i as usize] as usize]; i = r[i as usize]; } i }
+    let mut same = std::collections::HashMap::new();
+    for (i, v) in verts.iter().enumerate() {
+        let k = (v.pos.map(f32::to_bits), v.uv.map(f32::to_bits));
+        let j = *same.entry(k).or_insert(i as u32);
+        root[i] = j;
+    }
+    for t in idx.chunks_exact(3) { for w in [t[1], t[2]] { let (a, b) = (find(&mut root, t[0]), find(&mut root, w)); if a != b { root[a.max(b) as usize] = a.min(b); } } }
+    // Cards in the order they first appear (along the branches), then spread by the golden ratio
+    let mut cards: Vec<(u32, Vec<u32>)> = vec![];
+    let mut at = std::collections::HashMap::new();
+    for t in idx.chunks_exact(3) {
+        let r = find(&mut root, t[0]);
+        let k = *at.entry(r).or_insert_with(|| { cards.push((r, vec![])); cards.len() - 1 });
+        cards[k].1.extend_from_slice(t);
+    }
+    let n = cards.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    let key = |k: usize| (k as f64 * 0.618_033_988_749_895).fract();
+    order.sort_by(|&a, &b| key(a).total_cmp(&key(b)));
+    let mut ends = Vec::with_capacity(n);
+    idx.clear();
+    for (o, &k) in order.iter().enumerate() {
+        let place = (o as f32 + 0.5) / n as f32;
+        let c = &cards[k].1;
+        let mut own: Vec<u32> = c.clone(); own.sort_unstable(); own.dedup();
+        let pos = |i: &u32| glam::Vec3::from(verts[*i as usize].pos);
+        let mid = own.iter().map(pos).sum::<glam::Vec3>() / own.len() as f32;
+        // Longest direction: farthest vertex from the middle, twice
+        let far = |f: glam::Vec3| own.iter().map(pos).max_by(|a, b| a.distance_squared(f).total_cmp(&b.distance_squared(f))).unwrap_or(f);
+        let (a, len) = { let p = far(mid); let q = far(p); ((q - p).normalize_or_zero(), q.distance(p)) };
+        let wide = 2.0 * own.iter().map(|i| { let d = pos(i) - mid; (d - a * d.dot(a)).length() }).fold(0.0, f32::max);
+        let ribbon = len > 3.0 * wide;
+        let off: Vec<(u32, glam::Vec3)> = own.iter().map(|i| { let d = pos(i) - mid; (*i, if ribbon { d - a * d.dot(a) } else { d }) }).collect();
+        for (i, d) in off { verts[i as usize].ext = [d.x, d.y, d.z, place]; }
+        idx.extend_from_slice(c);
+        ends.push((place, idx.len()));
+    }
+    ends
+}
+
+/// Shape within `err` \[part m\]; separate small pieces (twigs) below that size go away
+fn simplify_far(p: &crate::scene::Prim, err: f32) -> Vec<u32> {
+    if p.idx.is_empty() { return vec![]; }
+    let (n, remap) = meshopt::generate_vertex_remap(&p.verts.iter().map(|v| v.pos).collect::<Vec<_>>(), Some(&p.idx));
+    // First vertex at each place, so that texture seams do not hold the shape
+    let mut first = vec![u32::MAX; n];
+    for &i in &p.idx { let r = remap[i as usize] as usize; if first[r] == u32::MAX { first[r] = i; } }
+    let idx: Vec<u32> = p.idx.iter().map(|&i| first[remap[i as usize] as usize]).collect();
+    let Ok(ad) = meshopt::VertexDataAdapter::new(bytemuck::cast_slice(&p.verts), std::mem::size_of::<Vertex>(), 0) else { return p.idx.clone() };
+    let out = meshopt::simplify(&idx, &ad, 3, err, meshopt::SimplifyOptions::ErrorAbsolute | meshopt::SimplifyOptions::Prune, None);
+    if out.len() < p.idx.len() { out } else { p.idx.clone() }
 }

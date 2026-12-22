@@ -173,6 +173,24 @@ fn vary(m3: vec4<f32>) -> vec3<f32> {
 // Billboards (standard materials, imp.z bits 1-2): 1 = faces the viewer (quad axes = view right and up), 2 = turns about the part's own Z axis only.
 // The quad is authored in the part's XZ plane: x -> right, z -> up (or the Z axis), y -> away from the viewer. Instance scale applies per axis.
 // eye.w = 1: eye is the viewer position (axis lock turns toward it); 0: viewer direction comes from vp (shadow passes)
+// Leaf cards thinned with distance (lod.rs card_lods): imp.x = part length per pixel from which cards go, imp.y = share left in the end,
+// ext = offset from the card centre and the card's place in the order. The size of the rest makes up for the area gone. The sun's shadow
+// passes use the same size (distance from the viewer); spot light shadow maps are shared or kept between
+// views and draw the cards of the level at their plain size
+fn thinned(v: VIn) -> VIn {
+  var o = v;
+  if (mmode() > 0.5 && mmode() < 1.5 && mat.imp.x > 0.0) { o.pos += v.ext.xyz * (card_size(v) - 1.0); }
+  return o;
+}
+fn card_size(v: VIn) -> f32 {
+  let scl = max(length(v.m0.xyz), max(length(v.m1.xyz), length(v.m2.xyz)));
+  let keep = clamp(mat.imp.x * fr.shadow_px.w * scl / max(distance(fr.cam.xyz, v.m3.xyz), 1e-3), mat.imp.y, 1.0);
+  // Cards up to `full` in the order have their whole size, the next 0.15 are on their way out; area = sum of the squared sizes over all cards
+  let full = keep * 1.15 - 0.15;
+  let gone = 1.0 - clamp((1.0 - full) / 0.15, 0.0, 1.0);
+  let area = full + 0.05 * (1.0 - gone * gone * gone);
+  return clamp((full - v.ext.w) / 0.15 + 1.0, 0.0, 1.0) / sqrt(area);
+}
 struct Placed { w: vec4<f32>, n: vec3<f32> };
 fn bb_mode() -> u32 { if (mmode() > 0.5) { return 0u; } return (u32(mat.imp.z) >> 1u) & 3u; }
 fn place(v: VIn, vp: mat4x4<f32>, eye: vec4<f32>) -> Placed {
@@ -212,7 +230,8 @@ fn place(v: VIn, vp: mat4x4<f32>, eye: vec4<f32>) -> Placed {
 fn pull(z: f32) -> f32 { return select(z * (1.0 + mat.extra.x), z + mat.extra.x * fr.cam_fwd.w, fr.cam_fwd.w > 0.0); }
 
 @vertex
-fn vs_in(v: VIn) -> VOutI {
+fn vs_in(v0: VIn) -> VOutI {
+  let v = thinned(v0);
   let pl = place(v, fr.view_proj, vec4<f32>(fr.cam.xyz, 1.0));
   let w = pl.w;
   var o: VOutI;
@@ -337,8 +356,9 @@ fn imp_frag(i: VOut) -> vec4<f32> {
 }
 
 @vertex
-fn vs(v: VIn) -> VOut {
-  if (mmode() > 3.5 && mmode() < 4.5) { return imp_vs(v); }
+fn vs(v0: VIn) -> VOut {
+  if (mmode() > 3.5 && mmode() < 4.5) { return imp_vs(v0); }
+  let v = thinned(v0);
   let pl = place(v, fr.view_proj, vec4<f32>(fr.cam.xyz, 1.0));
   let w = pl.w;
   var o: VOut;
@@ -1203,7 +1223,8 @@ fn vs_spot_shadow(v: VIn) -> ShOut {
 // Instances faded below half alpha stop casting shadows (a shadow map has no partial cover)
 fn faded_out(v: VIn) -> bool { return mmode() < 0.5 && v.icol.a < 0.5; }
 @vertex
-fn vs_shadow(v: VIn) -> ShOut {
+fn vs_shadow(v0: VIn) -> ShOut {
+  let v = thinned(v0);
   var o: ShOut; o.clip = fr.shadow_vp * place(v, fr.shadow_vp, vec4<f32>(0.0)).w; o.uv = v.uv;
   if (faded_out(v)) { o.clip = vec4<f32>(0.0, 0.0, -2.0, 1.0); }
   return o;
