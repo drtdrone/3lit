@@ -13,6 +13,7 @@ pub(super) struct Geo { pub(super) bufs: Vec<(wgpu::Buffer, Vec<wgpu::Buffer>)>,
     at: (u8, usize, usize, usize) }
 impl Geo {
     pub(super) fn center(&self) -> Vec3 { (self.lo + self.hi) * 0.5 }
+    pub(super) fn half(&self) -> Vec3 { (self.hi - self.lo) * 0.5 }
     /// Empty buffers for a part whose LOD levels are final. None = small enough for one job, or its levels are still to be built
     fn start(device: &wgpu::Device, p: &crate::scene::Part, auto_lod: bool) -> Option<Geo> {
         if part_bytes(p) <= BAND || p.instances.is_empty() || (auto_lod && p.lod_auto && p.lods.is_empty()) { return None; }

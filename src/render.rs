@@ -95,6 +95,8 @@ pub(crate) struct PartGpu {
     pub(crate) name: String,
     /// Bounding sphere in part space (recomputed when instances change)
     pub(crate) lsph: [f32; 4],
+    /// Half size of the part's box around that centre
+    pub(crate) half: Vec3,
     pub(crate) buf: wgpu::Buffer,
     pub(crate) data: Vec<[f32; 20]>,
     /// Per-instance world bounding sphere (center, radius)
@@ -129,6 +131,13 @@ pub(crate) struct PartGpu {
     pub(crate) cl: crate::cull::visibility::Clusters,
     /// Some piece casts shadows (otherwise shadow views are skipped)
     pub(crate) cast: bool,
+}
+impl PartGpu {
+    /// Whether every instance lies below height z \[m\] (its box, so wide flat parts such as water count by their surface)
+    pub(crate) fn below(&self, z: f32) -> bool {
+        let h = self.half;
+        self.data.iter().zip(&self.sph).all(|(d, s)| s[2] + d[2].abs() * h.x + d[6].abs() * h.y + d[10].abs() * h.z < z)
+    }
 }
 
 /// Parts that get LOD meshes: high triangle count per part and high in total across the scene (e.g. many repeated loads, barrels, boxes).
@@ -1146,13 +1155,13 @@ impl Renderer {
             let c = part.icol.as_ref().map(|c| c[i]).unwrap_or([1.0; 3]); a[16] = c[0]; a[17] = c[1]; a[18] = c[2]; a[19] = 1.0; a
         }).collect();
         // Bounding sphere in part space (center of the vertex box of all pieces, out to the farthest vertex)
-        let (c, r) = match &geo {
-            Some(g) => (g.center(), g.r),
+        let (c, half, r) = match &geo {
+            Some(g) => (g.center(), g.half(), g.r),
             None => {
                 let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
                 for p in &part.prims { for v in &p.verts { let q = Vec3::from(v.pos); lo = lo.min(q); hi = hi.max(q); } }
                 let c = (lo + hi) * 0.5;
-                (c, part.prims.iter().flat_map(|p| p.verts.iter()).map(|v| Vec3::from(v.pos).distance(c)).fold(0.0f32, f32::max))
+                (c, (hi - lo) * 0.5, part.prims.iter().flat_map(|p| p.verts.iter()).map(|v| Vec3::from(v.pos).distance(c)).fold(0.0f32, f32::max))
             }
         };
         let scl: Vec<f32> = part.instances.iter().map(|m| m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length())).collect();
@@ -1173,7 +1182,7 @@ impl Renderer {
         let nlev = lod_err.len();
         let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(&part.name), contents: bytemuck::cast_slice(&data), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST });
         let n = data.len() as u32;
-        let mut pg = PartGpu { moving: false, gen: self.next_gen(), name: part.name.clone(), lsph: [c.x, c.y, c.z, r], buf, data, sph, scl, base: part.instances.clone(), lod_err, lod_shape, lod_tris, lv: vec![0; n as usize], keys: Vec::with_capacity(n as usize), blend: false, far: 0.0, dith: DITH_ALL, show: false, vis: vec![[(0, n, true); VIEWS]; nlev], skin: None, cl: crate::cull::visibility::Clusters::default(), cast: true };
+        let mut pg = PartGpu { moving: false, gen: self.next_gen(), name: part.name.clone(), lsph: [c.x, c.y, c.z, r], half, buf, data, sph, scl, base: part.instances.clone(), lod_err, lod_shape, lod_tris, lv: vec![0; n as usize], keys: Vec::with_capacity(n as usize), blend: false, far: 0.0, dith: DITH_ALL, show: false, vis: vec![[(0, n, true); VIEWS]; nlev], skin: None, cl: crate::cull::visibility::Clusters::default(), cast: true };
         let mut draws = Vec::new();
         for p in &part.prims {
             let pk = part.prims.iter().position(|q| std::ptr::eq(q, p)).unwrap();
@@ -2296,8 +2305,9 @@ fn light_u(fu: &mut FrameU, e: &Env, shadow: bool) {
     let up = e.sun_above();
     fu.sun_dir = v4(e.sun_dir, 1.0); fu.sun_col = v4(e.sun.map(|c| c * up), if shadow && up > 0.0 { 1.0 } else { 0.0 });
     fu.hemi_sky = v4(e.hemi_sky, 0.0); fu.hemi_gnd = v4(e.hemi_ground, 0.0);
-    fu.fog = [e.fog_mode as f32, e.fog_a, e.fog_b, 0.0]; fu.fog_col = v4(e.fog, 0.0);
-    fu.zenith = v4(e.zenith, 0.0); fu.horizon = v4(e.horizon, 0.0); fu.sun_disc = v4(e.sun_disc, e.sun_visible * up); fu.cloud = v4(e.cloud, e.veil);
+    let hz = e.haze.unwrap_or_default();
+    fu.fog = [e.fog_mode as f32, e.fog_a, e.fog_b, hz.end.max(0.0)]; fu.fog_col = v4(e.fog, hz.sky.clamp(0.0, 1.0));
+    fu.zenith = v4(e.zenith, if hz.height > 0.0 { 1.0 / hz.height } else { 0.0 }); fu.horizon = v4(e.horizon, hz.base); fu.sun_disc = v4(e.sun_disc, e.sun_visible * up); fu.cloud = v4(e.cloud, e.veil);
     fu.night = match &e.night {
         Some(n) => {
             let c = Vec3::from(n.moon_pos);

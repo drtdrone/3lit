@@ -11,12 +11,7 @@ struct LOut { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32>, @l
 
 fn lp_gain() -> f32 { let c = u32(lpu.ch.x); return select(fr.glow[c / 4u][c % 4u], 1.0, c == 0u); }
 // Share of light that reaches the camera through the fog (the fog colour itself is not added: the sprite is additive)
-fn lp_fog(p: vec3<f32>) -> f32 {
-  let v = p - fr.cam.xyz;
-  if (fr.fog.x > 1.5) { return exp(-fr.fog.y * length(v)); }
-  if (fr.fog.x > 0.5) { return 1.0 - smoothstep(fr.fog.y, fr.fog.z, dot(v, fr.cam_fwd.xyz)); }
-  return 1.0;
-}
+fn lp_fog(p: vec3<f32>) -> f32 { return 1.0 - fog_amount(p); }
 
 @vertex
 fn vs_point(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> LOut {

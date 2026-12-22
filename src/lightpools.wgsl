@@ -19,7 +19,7 @@ fn vs_pool(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
   let dist = length(v);
   // Fog transmittance (the fog colour is not added: the pool is additive) and a fade from 1.2 to 2 km
   var f = 1.0 - smoothstep(1200.0, 2000.0, dist);
-  if (fr.fog.x > 1.5) { f *= exp(-fr.fog.y * dist); } else if (fr.fog.x > 0.5) { f *= 1.0 - smoothstep(fr.fog.y, fr.fog.z, dot(v, fr.cam_fwd.xyz)); }
+  f *= 1.0 - fog_amount(q.p.xyz);
   let col = q.c.rgb * pl_i[ii] * pl_gain() * f;
   if (max(col.r, max(col.g, col.b)) < 1e-5 || q.p.w <= 0.0) { return o; }
   let n = q.n.xyz;

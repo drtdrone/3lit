@@ -1,4 +1,4 @@
-//! Scene pass: sky -> opaque (pipelines in material-kind order) -> alpha-cut materials (depth pre-pass -> equal depth only) -> grass and cloud composite -> light pools -> blended and additive materials (far to near) -> GPU particles.
+//! Scene pass: sky -> opaque (pipelines in material-kind order) -> alpha-cut materials (depth pre-pass -> equal depth only) -> grass and cloud composite -> light pools (from above the clouds: composite after what is below them) -> blended and additive materials (far to near) -> GPU particles.
 //! With scene copy (grab) on, the pass is split after the grass and cloud composite, color and depth are copied, then drawing continues:
 //! blended materials (water refraction and thickness, heat haze) read the copy in group(2). With it off, a single pass is kept (depth is not stored out of tile memory).
 use crate::render::{Draw, SceneGpu, P_BLEND, P_CUT};
@@ -124,9 +124,11 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
     } else {
         for di in 0..nopaque { draw(&mut rp, di, &mut cur); }
     }
-    // Cloud composite: after opaque, before translucent 
+    // Cloud composite: after opaque, before translucent. From above the cloud base the clouds lie in front of what is below it, so light
+    // pools and translucent parts down there (water) come first; the scene copy then has no clouds in it
+    let over = r.clouds.is_some() && sc.frame_u.cam[2] > crate::clouds::Clouds::BASE;
     if let Some(g) = r.grass { g.draw(&mut rp); cur = usize::MAX; }
-    if let Some(cl) = r.clouds { cl.composite(&mut rp); cur = usize::MAX; }
+    if let (Some(cl), false) = (r.clouds, over) { cl.composite(&mut rp); cur = usize::MAX; }
     rp.set_bind_group(0, &sc.frame_bg, &[]);
     if let Some((p, glow)) = r.pools { p.draw(&mut rp, glow); cur = usize::MAX; }
     rp.set_bind_group(2, r.scene_bg, &[]);
@@ -148,7 +150,16 @@ pub(crate) fn record(enc: &mut wgpu::CommandEncoder, sc: &mut SceneGpu, r: &Res,
         rp.set_bind_group(2, r.scene_bg, &[]);
         cur = usize::MAX;
     }
-    for i in 0..sc.blend_order.len() { let di = sc.blend_order[i]; draw(&mut rp, di, &mut cur); }
+    if let (Some(cl), true) = (r.clouds, over) {
+        let low = |di: usize| sc.parts[sc.draws[di].inst].below(crate::clouds::Clouds::BASE);
+        for &di in &sc.blend_order { if low(di) { draw(&mut rp, di, &mut cur); } }
+        cl.composite(&mut rp); cur = usize::MAX;
+        rp.set_bind_group(0, &sc.frame_bg, &[]);
+        rp.set_bind_group(2, r.scene_bg, &[]);
+        for &di in &sc.blend_order { if !low(di) { draw(&mut rp, di, &mut cur); } }
+    } else {
+        for &di in &sc.blend_order { draw(&mut rp, di, &mut cur); }
+    }
     if let Some(p) = r.particles { p.draw_filtered(&mut rp, r.scene_bg, if r.half_res_mist { Some(false) } else { None }); }
     if let Some(p) = r.points { rp.set_bind_group(0, &sc.frame_bg, &[]); p.draw(&mut rp); }
     // Display pass: same images through non-sRGB views, so blending works on the stored display values (as WebGL does)

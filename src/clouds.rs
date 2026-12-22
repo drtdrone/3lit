@@ -138,6 +138,8 @@ impl Clouds {
     }
 
     /// Composite inside the scene pass (changes group 0, so the caller must rebind the scene group)
+    /// Height of the cloud base \[m\]: seen from above it the clouds lie in front of everything below
+    pub const BASE: f32 = BASE;
     pub fn composite(&self, rp: &mut wgpu::RenderPass) {
         let Some((_, _, _, cbg)) = self.tg.get(self.cur) else { return };
         rp.set_pipeline(&self.comp); rp.set_bind_group(0, cbg, &[]); rp.draw(0..3, 0..1);

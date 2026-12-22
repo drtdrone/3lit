@@ -313,7 +313,7 @@ mod tests {
         let lod_err: Vec<f32> = [0.0, 0.05, 0.25, 1.0, 4.0][..nlev].to_vec();
         let buf = dev.create_buffer(&wgpu::BufferDescriptor { label: None, size: 80, usage: wgpu::BufferUsages::VERTEX, mapped_at_creation: false });
         let cl = Clusters::new(&sph, &scl);
-        PartGpu { gen: 1, name: String::new(), lsph: [0.0, 0.0, 6.0, 7.0], buf, data, sph, scl, base: vec![], lod_tris: vec![100; nlev], lod_err, lod_shape: 0b100,
+        PartGpu { gen: 1, name: String::new(), lsph: [0.0, 0.0, 6.0, 7.0], half: glam::Vec3::splat(4.0), buf, data, sph, scl, base: vec![], lod_tris: vec![100; nlev], lod_err, lod_shape: 0b100,
             lv: vec![0; n], keys: Vec::with_capacity(n), blend, moving: false, far: 0.0, dith: [0.0, 1.0], show: true, vis: vec![[(0, 0, false); VIEWS]; nlev], skin: None, cl, cast: true }
     }
 

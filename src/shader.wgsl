@@ -16,12 +16,12 @@ struct Frame {
   sun_col: vec4<f32>,  // sun color x intensity, w = shadows on
   hemi_sky: vec4<f32>,
   hemi_gnd: vec4<f32>,
-  fog: vec4<f32>,      // x mode (0 none, 1 linear, 2 exponential), y near or σ, z far
-  fog_col: vec4<f32>,
+  fog: vec4<f32>,      // x mode (0 none, 1 linear, 2 exponential), y near or σ, z far, w = distance of complete fog (Env::haze, 0 = off)
+  fog_col: vec4<f32>,  // w = share of the colour taken from the sky behind
   cam: vec4<f32>,      // camera position
   cam_fwd: vec4<f32>,
-  zenith: vec4<f32>,
-  horizon: vec4<f32>,
+  zenith: vec4<f32>,   // w = 1 / fog scale height [1/m] (0 = uniform)
+  horizon: vec4<f32>,  // w = height of the full fog density [m]
   sun_disc: vec4<f32>, // w = sun visible
   cloud: vec4<f32>,    // w = overcast layer
   macro_lo: vec4<f32>,
@@ -444,13 +444,15 @@ fn shadow_at(p: vec3<f32>, n: vec3<f32>) -> f32 {
   return mix(s0, s1, w);
 }
 
-fn sky_color(d: vec3<f32>) -> vec3<f32> {
+fn sky_color(d: vec3<f32>) -> vec3<f32> { return sky_at(d, 1.0); }
+// disc_k = strength of the sun disc (fog takes the sky without it)
+fn sky_at(d: vec3<f32>, disc_k: f32) -> vec3<f32> {
   let sd = fr.sun_dir.xyz;
   let s = max(dot(d, sd), 0.0);
   var col = mix(fr.horizon.rgb, fr.zenith.rgb, pow(max(d.z, 0.0), 0.55));
   col += fr.sun_disc.rgb * (pow(s, 48.0) * 0.32 + pow(s, 6.0) * 0.07) * fr.sun_disc.w;
   col = mix(col, fr.cloud.rgb * mix(0.85, 1.0, max(d.z, 0.0)), fr.cloud.w * 0.6 * smoothstep(0.0, 0.2, d.z));
-  let disc = smoothstep(0.99935, 0.9997, s);
+  let disc = smoothstep(0.99935, 0.9997, s) * disc_k;
   col = mix(col, fr.sun_disc.rgb, disc * sqrt(fr.sun_disc.w) * (1.0 - 0.6 * fr.cloud.w));
   let nw = fr.night[0].x;
   if (nw > 0.0) {
@@ -625,12 +627,33 @@ fn refl_ground(p: vec3<f32>, R: vec3<f32>, rough: f32, sky: vec3<f32>) -> vec3<f
   return mix(sky, g, smoothstep(0.0, 0.02, -R.z));
 }
 
-fn fog_mix(c: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
+// Share of the fog colour between the camera and p. Density falling with height is integrated exactly along the ray
+fn fog_amount(p: vec3<f32>) -> f32 {
   let v = p - fr.cam.xyz;
   var f = 0.0;
-  if (fr.fog.x > 1.5) { f = 1.0 - exp(-fr.fog.y * length(v)); }
+  if (fr.fog.x > 1.5) {
+    var k = fr.fog.y;
+    if (fr.zenith.w > 0.0) {
+      let a = clamp((fr.cam.z - fr.horizon.w) * fr.zenith.w, -10.0, 60.0);
+      let b = clamp(v.z * fr.zenith.w, -60.0, 60.0);
+      // mean of exp(-h) from h = a to a + b
+      k *= select((exp(-a) - exp(-a - b)) / b, exp(-a) * (1.0 - 0.5 * b), abs(b) < 1e-2);
+    }
+    f = 1.0 - exp(-k * length(v));
+  }
   else if (fr.fog.x > 0.5) { f = smoothstep(fr.fog.y, fr.fog.z, dot(v, fr.cam_fwd.xyz)); }
-  return mix(c, fr.fog_col.rgb, f);
+  // closes from half the distance on, evenly over the screen (ground rows below the horizon go with 1 / distance)
+  if (fr.fog.w > 0.0) { f = 1.0 - (1.0 - f) * smoothstep(1.0, 2.0, fr.fog.w / max(length(v.xy), 1e-3)); }
+  return f;
+}
+fn fog_mix(c: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
+  let f = fog_amount(p);
+  var col = fr.fog_col.rgb;
+  if (fr.fog_col.w > 0.0 && f > 0.002) {
+    let v = p - fr.cam.xyz;
+    col = mix(col, sky_at(normalize(vec3<f32>(v.xy, max(v.z, 0.0)) + vec3<f32>(1e-4, 0.0, 0.0)), 0.0), fr.fog_col.w);
+  }
+  return mix(c, col, f);
 }
 
 // Opaque faces use the entry point without discard (fs): any discard in a shader prevents Apple GPU hidden surface removal (HSR),

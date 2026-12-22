@@ -163,6 +163,24 @@ pub struct Env {
     pub macro_lo: [f32; 3], pub macro_hi: [f32; 3],
     /// Night and twilight sky terms (None = day sky only, unchanged). See [`NightSky`]
     pub night: Option<NightSky>,
+    /// How fog meets the sky and thins with height (None = one flat fog colour and density everywhere). See [`Haze`]
+    pub haze: Option<Haze>,
+}
+
+/// Fog over long views (`Env::haze`), on top of `Env::fog_mode`. For everything that takes fog: solid and see-through surfaces, water,
+/// grass, particles, shader extensions; light points and pools dim by the same amount. The default changes nothing
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Haze {
+    /// Share of the fog colour taken from the sky behind the point (its bearing; its height above the horizon, or the horizon below it)
+    /// instead of `Env::fog`. At 1 far things melt into the sky: brighter toward a low sun, with the twilight and city glow
+    pub sky: f32,
+    /// Horizontal distance \[m\] by which fog is complete whatever its density, closing from half of it on (0 = never).
+    /// Set it to the draw distance and the edge of the drawn world does not show
+    pub end: f32,
+    /// Height \[m\] over which the density falls to 1/e (0 = the same at every height). Exponential fog only (`fog_mode` 2)
+    pub height: f32,
+    /// Height z \[m\] where the density is `Env::fog_a`, usually ground or sea level
+    pub base: f32,
 }
 
 /// Night and twilight additions to the sky (`Env::night`). The base colours (`Env::zenith`, `horizon`) and the lights stay the
@@ -277,7 +295,7 @@ impl Default for Env {
         Env { sun_dir: d.into(), sun: [3.0, 2.9, 2.7], hemi_sky: [0.55, 0.65, 0.85], hemi_ground: [0.3, 0.27, 0.22], shadow: true, shadow_half: 60.0, shadow_far: 400.0, shadow_size: 2048, shadow_half2: 0.0, shadow_half3: 0.0,
             fog_mode: 0, fog: [0.7, 0.8, 0.9], fog_a: 0.0, fog_b: 0.0,
             zenith: [0.12, 0.3, 0.7], horizon: [0.55, 0.7, 0.88], sun_disc: [12.0, 11.0, 10.0], sun_visible: 1.0, cloud: [1.0; 3], veil: 0.0,
-            cover: 0.0, macro_lo: [1.0; 3], macro_hi: [1.0; 3], night: None }
+            cover: 0.0, macro_lo: [1.0; 3], macro_hi: [1.0; 3], night: None, haze: None }
     }
 }
 
