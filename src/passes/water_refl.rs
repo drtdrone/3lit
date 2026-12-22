@@ -145,6 +145,7 @@ pub(crate) fn record(
     f.cam = [eye_m.x, eye_m.y, eye_m.z, 1.0];
     f.cam_fwd = [fwd_m.x, fwd_m.y, fwd_m.z, 0.0];
     f.nlight[0] = f.nlight[0].min(24.0);
+    f.hist = [0.0; 4]; // the scene copy is not bound here
     f.nlight[3] = 0.0; // clusters belong to the main camera; iterate capped brightest lights
     f.probe = [0.0, 0.0, 1.0, plane_z]; // signal planar reflection pass (skip probe reads, impostors & LOD cross-fade dither)
     queue.write_buffer(&wr.frame_buf, 0, bytemuck::bytes_of(&f));

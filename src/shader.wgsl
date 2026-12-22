@@ -45,6 +45,8 @@ struct Frame {
   probe: vec4<f32>,  // (probes usable, highest roughness mip, 0, capture face pixels per screen pixel; 0 outside a capture)
   glow: array<vec4<f32>, 4>, // glow channel gains (channel c at [c / 4][c % 4]; channel 0 = 1)
   night: array<vec4<f32>, 12>, // Env::night: (night_w, stars, mag_limit, milky_way), (glow, star_grid), (city_glow, star_density), (mag_min, mag_max, 0, 0), sky_rot rows, (moon_pos, moon_k), (moon_color, radius m), (sun dir for the moon, lit fraction), (moon x axis, in air), (moon z axis, 0)
+  hist_vp: mat4x4<f32>, // camera of the frame held in the scene copy while opaque parts are drawn (the previous frame)
+  hist: vec4<f32>,      // (glossy reflection steps or 0, 0, 0, 0)
 };
 // pos.w = range [m]; dir = unit spot direction, w = cos(outer) (-2 for a point light); col = colour x intensity, w = cos(inner)
 struct LightU { pos: vec4<f32>, dir: vec4<f32>, col: vec4<f32>, sh: vec4<f32> }; // sh = (shadow tile or -1, texel world size at 1 m, 0, 0)
@@ -577,7 +579,7 @@ fn night_moon(c: vec3<f32>, d: vec3<f32>, px: f32) -> vec3<f32> {
 // Reflection from the probes around p: the ray p + R t is cut by each probe's box and the cube is read toward that point
 // from the capture point (box projection); rays leaving through the box top read the sky by direction. Weight 1 inside a box, fading to 0 at `margin` outside; where the weights add
 // to less than 1 the rest is `other` (ground plane or sky)
-fn probe_refl(p: vec3<f32>, R: vec3<f32>, rough: f32, other: vec3<f32>) -> vec3<f32> {
+fn probe_only(p: vec3<f32>, R: vec3<f32>, rough: f32, other: vec3<f32>) -> vec3<f32> {
   let n = u32(fr.probe.x);
   if (n == 0u) { return other; }
   var acc = vec3<f32>(0.0);
@@ -598,6 +600,13 @@ fn probe_refl(p: vec3<f32>, R: vec3<f32>, rough: f32, other: vec3<f32>) -> vec3<
   }
   if (wsum > 1.0) { return acc / wsum; }
   return acc + other * (1.0 - wsum);
+}
+// What a surface at p mirrors along unit R: things on screen by their picture in the previous frame (Renderer::set_glossy_ssr), the rest
+// from the probes, then `other`. For shader extensions too (facade glass)
+fn probe_refl(p: vec3<f32>, R: vec3<f32>, rough: f32, other: vec3<f32>) -> vec3<f32> {
+  let s = glossy_ssr(p, R, rough);
+  if (s.a > 0.995) { return s.rgb; }
+  return mix(probe_only(p, R, rough, other), s.rgb, s.a);
 }
 
 fn refl_ground(p: vec3<f32>, R: vec3<f32>, rough: f32, sky: vec3<f32>) -> vec3<f32> {
@@ -750,7 +759,10 @@ fn shade_in(i: VOutI, ff: bool) -> vec4<f32> {
     // Ambient specular reads the baked light arriving from the mirror direction (6-direction light volume), and the light
     // it reflects is taken out of the diffuse part, so a dielectric under uniform light keeps its brightness
     let ks = F_env * (1.0 - r * 0.5);
-    let amb_r = indoor_irr(i.wpos, reflect(-V, n)) * fr.lamp.rgb * ao;
+    let R = reflect(-V, n);
+    var amb_r = indoor_irr(i.wpos, R) * fr.lamp.rgb * ao;
+    let ss = glossy_ssr(i.wpos, R, r);
+    amb_r = mix(amb_r, ss.rgb * 3.14159265359, ss.a);
     col = base.rgb * (1.0 - metal) * (amb * (1.0 - ks) + dl.diff) * 0.31830988618 + dl.spec + amb_r * ks * 0.31830988618 + emi;
   }
   return vec4<f32>(col, base.a);
@@ -1268,13 +1280,17 @@ fn ssr_end(a: vec3<f32>, b: vec3<f32>, R: vec3<f32>, za: f32, dim: vec2<f32>) ->
   if (k <= 0.0 || textureLoad(t_sdepth, min(vec2<i32>(uv * dim), vec2<i32>(dim) - 1), 0) > dmax) { return vec4<f32>(0.0); }
   return vec4<f32>(ssr_smear(uv, min(0.5 * length(b.xy) * SSR_SMEAR, SSR_SMEAR_MAX), dmax, dim), k);
 }
-fn water_ssr(p: vec3<f32>, R: vec3<f32>, steps: u32) -> vec4<f32> {
-  let none = vec4<f32>(0.0);
-  let c0 = fr.view_proj * vec4<f32>(p, 1.0);
-  let d = fr.view_proj * vec4<f32>(R, 0.0);
+// Result of ssr_march: state 0 = no ray, 1 = missed (ends at a + b), 2 = hit at q, whose depth in the picture is dh; za as in the depth formula
+struct SsrHit { state: u32, a: vec3<f32>, b: vec3<f32>, q: vec3<f32>, dh: f32, za: f32 };
+// Follows the ray from p along R through the depth picture (group 2) taken with camera `vp`. n = normal of the surface the ray starts on when that
+// surface is in the picture itself (else 0): the ray then never hits it, and may start behind something that has moved away since
+fn ssr_march(p: vec3<f32>, R: vec3<f32>, steps: u32, vp: mat4x4<f32>, n: vec3<f32>) -> SsrHit {
+  var o: SsrHit;
+  let c0 = vp * vec4<f32>(p, 1.0);
+  let d = vp * vec4<f32>(R, 0.0);
   var t = 4000.0;
   if (d.w < 0.0) { t = min(t, (c0.w - 0.1) / -d.w); }
-  if (t <= 0.0 || c0.w <= 0.1) { return none; }
+  if (t <= 0.0 || c0.w <= 0.1) { return o; }
   let c1 = c0 + d * t;
   let a = c0.xyz / c0.w;
   var b = c1.xyz / c1.w - a;
@@ -1282,19 +1298,39 @@ fn water_ssr(p: vec3<f32>, R: vec3<f32>, steps: u32) -> vec4<f32> {
   let e = (sign(b.xy) - a.xy) / select(b.xy, vec2<f32>(1e-6), abs(b.xy) < vec2<f32>(1e-6));
   b *= clamp(min(select(1.0, e.x, abs(b.x) > 1e-6), select(1.0, e.y, abs(b.y) > 1e-6)), 0.0, 1.0);
   // view distance from depth: w = zb / (depth - za), from the projection's own rows
-  let m = transpose(fr.view_proj);
+  let m = transpose(vp);
   let za = dot(m[2].xyz, m[3].xyz);
   let zb = m[2].w - za * m[3].w;
   let dim = vec2<f32>(textureDimensions(t_sdepth));
   let hi_px = vec2<i32>(dim) - vec2<i32>(1);
+  o.state = 1u; o.a = a; o.b = b; o.za = za;
   let inv = 1.0 / f32(steps);
   var s0 = 0.0;
   var front = true;
+  // Depth of the start surface over the screen (a plane is linear there), raised by what a pixel and a half and rounding make: only
+  // things nearer than that are something else
+  let own = dot(n, n) > 0.5;
+  var g = vec2<f32>(0.0);
+  var lift = 0.0;
+  if (own) {
+    let l = 0.02 * c0.w;
+    let t1 = normalize(cross(n, select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.z) > 0.9)));
+    let u1 = c0 + vp * vec4<f32>(t1 * l, 0.0);
+    let u2 = c0 + vp * vec4<f32>(cross(n, t1) * l, 0.0);
+    let e1 = u1.xyz / u1.w - a;
+    let e2 = u2.xyz / u2.w - a;
+    let det = e1.x * e2.y - e1.y * e2.x;
+    if (abs(det) < 1e-12) { o.state = 0u; return o; }
+    g = vec2<f32>(e1.z * e2.y - e2.z * e1.y, e2.z * e1.x - e1.z * e2.x) / det;
+    lift = 3.0 * (abs(g.x) / dim.x + abs(g.y) / dim.y) + 0.003 * a.z;
+    let ds = textureLoad(t_sdepth, clamp(vec2<i32>((a.xy * vec2<f32>(0.5, -0.5) + 0.5) * dim), vec2<i32>(0), hi_px), 0);
+    front = ds <= a.z + 2.0 * lift + 0.02 * a.z;
+  }
   for (var k = 1u; k <= steps; k++) {
     let s1 = f32(k) * inv;
     let q = a + b * s1;
     let ds = textureLoad(t_sdepth, clamp(vec2<i32>((q.xy * vec2<f32>(0.5, -0.5) + 0.5) * dim), vec2<i32>(0), hi_px), 0);
-    let behind = ds > q.z;
+    let behind = ds > q.z && (!own || ds > a.z + dot(g, q.xy - a.xy) + lift);
     if (behind) {
       var lo = s0;
       var hi = s1;
@@ -1304,24 +1340,50 @@ fn water_ssr(p: vec3<f32>, R: vec3<f32>, steps: u32) -> vec4<f32> {
         let mid = 0.5 * (lo + hi);
         let qm = a + b * mid;
         let dm = textureLoad(t_sdepth, clamp(vec2<i32>((qm.xy * vec2<f32>(0.5, -0.5) + 0.5) * dim), vec2<i32>(0), hi_px), 0);
-        if (dm > qm.z) { hi = mid; dh = dm; } else { lo = mid; }
+        if (dm > qm.z && (!own || dm > a.z + dot(g, qm.xy - a.xy) + lift)) { hi = mid; dh = dm; } else { lo = mid; }
       }
       let qh = a + b * hi;
       let wr = zb / max(qh.z - za, 1e-9);
       let wl = zb / max(a.z + b.z * lo - za, 1e-9);
       let ws = zb / max(dh - za, 1e-9);
-      if (wr - ws < 0.3 + select(0.1, 0.01, front) * wr + 1.5 * abs(wr - wl)) {
-        // fade for rays coming back at the camera (it sees the far side of what they hit)
-        let back = 1.0 - smoothstep(0.3, 0.8, -dot(R, fr.cam_fwd.xyz));
-        let rad = min(0.5 * length(qh.xy - a.xy) * SSR_SMEAR, SSR_SMEAR_MAX);
-        let c = ssr_smear(qh.xy * vec2<f32>(0.5, -0.5) + 0.5, rad, za + 2.0 * (dh - za), dim);
-        return vec4<f32>(c, back);
+      if (wr - ws < 0.3 + select(0.1, 0.01, front) * wr + select(1.5 * abs(wr - wl), min(1.5 * abs(wr - wl), 0.03 * wr) * f32(front), own)) {
+        o.state = 2u; o.q = qh; o.dh = dh;
+        return o;
       }
     }
     front = !behind;
     s0 = s1;
   }
-  return ssr_end(a, b, R, za, dim);
+  return o;
+}
+// Fade for rays coming back at the camera (it sees the far side of what they hit)
+fn ssr_back(R: vec3<f32>) -> f32 { return 1.0 - smoothstep(0.3, 0.8, -dot(R, fr.cam_fwd.xyz)); }
+fn water_ssr(p: vec3<f32>, R: vec3<f32>, steps: u32) -> vec4<f32> {
+  let h = ssr_march(p, R, steps, fr.view_proj, vec3<f32>(0.0));
+  if (h.state == 0u) { return vec4<f32>(0.0); }
+  let dim = vec2<f32>(textureDimensions(t_sdepth));
+  if (h.state == 1u) { return ssr_end(h.a, h.b, R, h.za, dim); }
+  let rad = min(0.5 * length(h.q.xy - h.a.xy) * SSR_SMEAR, SSR_SMEAR_MAX);
+  return vec4<f32>(ssr_smear(h.q.xy * vec2<f32>(0.5, -0.5) + 0.5, rad, h.za + 2.0 * (h.dh - h.za), dim), ssr_back(R));
+}
+// Roughness up to which glossy surfaces follow rays on screen, and from which they no longer do (blurrier than the picture can be smeared)
+const SSR_ROUGH: vec2<f32> = vec2<f32>(0.3, 0.5);
+// Glossy opaque surfaces (wet or polished floors, glass): the scene copy still holds the previous frame while opaque parts are drawn, so the
+// ray is followed with that frame's camera. rgb = its colour there, a = trust; a misses, fading toward the screen edge, goes to the probes
+fn glossy_ssr(p: vec3<f32>, R: vec3<f32>, rough: f32) -> vec4<f32> {
+  if (fr.hist.x < 0.5 || rough >= SSR_ROUGH.y) { return vec4<f32>(0.0); }
+  let back = ssr_back(R);
+  if (back <= 0.0) { return vec4<f32>(0.0); }
+  // the normal that mirrors the view into R
+  let n = normalize(R + normalize(fr.cam.xyz - p));
+  let h = ssr_march(p, R, u32(fr.hist.x), fr.hist_vp, n);
+  if (h.state != 2u) { return vec4<f32>(0.0); }
+  let dim = vec2<f32>(textureDimensions(t_sdepth));
+  let e = 1.0 - abs(h.q.xy);
+  let edge = smoothstep(0.0, 0.12, min(e.x, e.y));
+  let rad = min(0.5 * length(h.q.xy - h.a.xy) * rough * rough, 0.04);
+  let c = ssr_smear(h.q.xy * vec2<f32>(0.5, -0.5) + 0.5, rad, h.za + 2.0 * (h.dh - h.za), dim);
+  return vec4<f32>(c, back * edge * (1.0 - smoothstep(SSR_ROUGH.x, SSR_ROUGH.y, rough)));
 }
 fn water(i: VOut, ff: bool) -> vec4<f32> {
   let kind = mat.extra.z;

@@ -1,16 +1,69 @@
-// Cell group streaming: groups (images + parts) are queued and uploaded to the GPU one image or one part at a time within a per-frame time budget;
+// Cell group streaming: groups (images + parts) are queued and uploaded to the GPU in small jobs (one image or part, large ones in 1 MB bands) within a per-frame time budget;
 // when a group is fully uploaded it joins the draw list at once (a cell is never half visible). The caller decides which cells to upload.
 use super::*;
 use crate::world::{GroupDesc, GroupId, GroupState};
 use std::collections::VecDeque;
 
 /// Group being uploaded. Large images are split into row bands (BAND bytes) uploaded as several jobs; mipmaps are built after the last band
-pub(super) struct Pending { desc: GroupDesc, dith: [f32; 2], imgs: Vec<ImgView>, img: Option<(wgpu::Texture, u32)>, next_part: usize, done: Vec<(PartGpu, Vec<Draw>)> }
-/// Image bytes per upload job (split on row boundaries)
+pub(super) struct Pending { desc: GroupDesc, dith: [f32; 2], imgs: Vec<ImgView>, img: Option<(wgpu::Texture, u32)>, next_part: usize, geo: Option<Geo>, done: Vec<(PartGpu, Vec<Draw>)> }
+/// Buffers of a large part, filled BAND bytes per job before `upload_part` takes them: per piece the vertex buffer and one index buffer per LOD
+/// level, and the part's bounds (box in a first pass over the vertices, radius while they are written)
+pub(super) struct Geo { pub(super) bufs: Vec<(wgpu::Buffer, Vec<wgpu::Buffer>)>, lo: Vec3, hi: Vec3, pub(super) r: f32,
+    /// Position: pass (0 = box, 1 = write), piece, buffer in it (0 = vertices, 1.. = LOD levels), item in it
+    at: (u8, usize, usize, usize) }
+impl Geo {
+    pub(super) fn center(&self) -> Vec3 { (self.lo + self.hi) * 0.5 }
+    /// Empty buffers for a part whose LOD levels are final. None = small enough for one job, or its levels are still to be built
+    fn start(device: &wgpu::Device, p: &crate::scene::Part, auto_lod: bool) -> Option<Geo> {
+        if part_bytes(p) <= BAND || p.instances.is_empty() || (auto_lod && p.lod_auto && p.lods.is_empty()) { return None; }
+        let mk = |n: usize, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(&p.name), size: n as u64, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let bufs = p.prims.iter().enumerate().map(|(k, q)| {
+            let ib = |i: &[u32]| mk(i.len() * 4, wgpu::BufferUsages::INDEX);
+            (mk(std::mem::size_of_val(&q.verts[..]), wgpu::BufferUsages::VERTEX), std::iter::once(ib(&q.idx)).chain(p.lods.iter().map(|(_, l)| ib(&l[k]))).collect())
+        }).collect();
+        Some(Geo { bufs, lo: Vec3::splat(f32::MAX), hi: Vec3::splat(f32::MIN), r: 0.0, at: (0, 0, 0, 0) })
+    }
+    /// Bytes the next job handles, 0 when everything is written
+    fn left(&self, p: &crate::scene::Part) -> usize {
+        let (pass, k, b, i) = self.at;
+        let Some(q) = p.prims.get(k) else { return 0 };
+        let vs = std::mem::size_of::<crate::scene::Vertex>();
+        match (pass, b) { (0, _) | (1, 0) => (q.verts.len() - i) * vs, (_, 1) => (q.idx.len() - i) * 4, _ => (p.lods[b - 2].1[k].len() - i) * 4 }.clamp(1, BAND)
+    }
+    /// One job: up to BAND bytes of the current piece
+    fn step(&mut self, queue: &wgpu::Queue, p: &crate::scene::Part) {
+        let (pass, k, b, i) = self.at;
+        let Some(q) = p.prims.get(k) else { return };
+        let vs = std::mem::size_of::<crate::scene::Vertex>();
+        let (len, nbuf) = if pass == 0 || b == 0 {
+            let v = &q.verts[i..(i + BAND / vs).min(q.verts.len())];
+            if pass == 0 { for x in v { let c = Vec3::from(x.pos); self.lo = self.lo.min(c); self.hi = self.hi.max(c); } }
+            else {
+                let c = self.center();
+                self.r = v.iter().map(|x| Vec3::from(x.pos).distance(c)).fold(self.r, f32::max);
+                if !v.is_empty() { queue.write_buffer(&self.bufs[k].0, (i * vs) as u64, bytemuck::cast_slice(v)); }
+            }
+            (v.len(), q.verts.len())
+        } else {
+            let ix = if b == 1 { &q.idx } else { &p.lods[b - 2].1[k] };
+            let v = &ix[i..(i + BAND / 4).min(ix.len())];
+            if !v.is_empty() { queue.write_buffer(&self.bufs[k].1[b - 1], (i * 4) as u64, bytemuck::cast_slice(v)); }
+            (v.len(), ix.len())
+        };
+        self.at.3 += len;
+        if self.at.3 < nbuf { return; }
+        self.at.3 = 0;
+        if pass == 1 && b < self.bufs[k].1.len() { self.at.2 += 1; return; }
+        self.at.2 = 0;
+        self.at.1 += 1;
+        if pass == 0 && self.at.1 == p.prims.len() { self.at = (1, 0, 0, 0); }
+    }
+}
+/// Bytes per upload job of images (split on row boundaries) and of large parts' geometry
 const BAND: usize = 1 << 20;
-/// Measures time per byte \[ms\] for each job kind (image band, part, group insert) to predict the next job's time
+/// Measures time per byte \[ms\] for each job kind (image band, part, group insert, geometry band) to predict the next job's time
 #[derive(Default)]
-pub(super) struct Cost { rate: [f64; 3], seen: [bool; 3] }
+pub(super) struct Cost { rate: [f64; 4], seen: [bool; 4] }
 impl Cost {
     /// Predicted time for this job (None for a kind not yet seen: run it only as the first job of a frame)
     fn guess(&self, k: usize, bytes: usize) -> Option<f64> { self.seen[k].then(|| self.rate[k] * bytes.max(1) as f64) }
@@ -46,7 +99,7 @@ impl Renderer {
         self.scene.as_ref()?;
         let g = &mut self.groups;
         g.gen_n = g.gen_n.wrapping_add(1).max(1);
-        let p = Slot::Pending(Box::new(Pending { dith: [0.0, 1.0], imgs: Vec::with_capacity(d.images.len()), img: None, next_part: 0, done: Vec::with_capacity(d.parts.len()), desc: d }));
+        let p = Slot::Pending(Box::new(Pending { dith: [0.0, 1.0], imgs: Vec::with_capacity(d.images.len()), img: None, next_part: 0, geo: None, done: Vec::with_capacity(d.parts.len()), desc: d }));
         let idx = match g.slots.iter().position(|s| matches!(s.1, Slot::Free)) { Some(i) => { g.slots[i] = (g.gen_n, p); i } None => { g.slots.push((g.gen_n, p)); g.slots.len() - 1 } };
         // The front group may already have some pieces uploaded, so insert after it (urgent groups keep insertion order)
         if urgent {
@@ -115,7 +168,14 @@ impl Renderer {
                     let im = &p.desc.images[p.imgs.len()];
                     let done = p.img.as_ref().map_or(0, |x| x.1);
                     (0, ((im.h - done) as usize * im.w as usize * 4).min(BAND))
-                } else if p.next_part < p.desc.parts.len() { (1, part_bytes(&p.desc.parts[p.next_part])) }
+                } else if let Some(part) = p.desc.parts.get(p.next_part) {
+                    if p.geo.is_none() { p.geo = Geo::start(&self.device, part, self.tune.lod); }
+                    match p.geo.as_ref().map(|g| g.left(part)) {
+                        Some(n) if n > 0 => (3, n),
+                        Some(_) => (1, part.instances.len() * 80 + 4096), // geometry is already in place
+                        None => (1, part_bytes(part)),
+                    }
+                }
                 else { (2, p.done.iter().map(|d| d.1.len()).sum::<usize>() + self.scene.as_ref().map_or(0, |s| s.draws.len())) };
                 let el = t0.elapsed().as_secs_f64() * 1e3;
                 if !first && self.groups.cost.guess(kind, bytes).is_none_or(|g| el + g > budget) {
@@ -141,9 +201,10 @@ impl Renderer {
                         }
                     }
                     1 => {
-                        if let Some(x) = self.upload_part(&p.desc.parts[p.next_part], &p.imgs, outdoor) { p.done.push(x); }
+                        if let Some(x) = self.upload_part_with(&p.desc.parts[p.next_part], &p.imgs, outdoor, p.geo.take()) { p.done.push(x); }
                         p.next_part += 1;
                     }
+                    3 => { if let Some(g) = &mut p.geo { g.step(&self.queue, &p.desc.parts[p.next_part]); } }
                     _ => {
                         let ids = self.insert_parts(std::mem::take(&mut p.done));
                         if p.dith != [0.0, 1.0] { self.set_parts_dither(&ids, p.dith); }

@@ -38,7 +38,7 @@ fn vs_point(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
   let px = q.p.w * fr.shadow_px.w / depth;
   var mn = q.c.w;
   var cap = 1.0;
-  if (fr.probe.w > 0.0) {
+  if (fr.probe.w > 0.0 && fr.probe.z < 0.5) {
     // Probe capture: the smallest radius covers the angle it has on screen, but at least 1.25 px of the coarser face, dimmed to
     // the same total light. Flashers are left out (a capture would freeze them)
     if (q.k.w > 0.0) { return o; }

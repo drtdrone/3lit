@@ -38,6 +38,8 @@ pub(crate) struct FrameU {
     /// Night sky (`Env::night`): (night_w, stars, mag_limit, milky_way), (glow, star_grid), (city_glow, star_density), (mag_min, mag_max, 0, 0), sky_rot rows,
     /// (moon_pos, moon_k), (moon_color, radius m), (direction toward the sun lighting the moon, lit fraction), (moon x axis, in air), (moon z axis, map scale or 0)
     pub(crate) night: [[f32; 4]; 12],
+    /// Glossy screen-space reflections: camera of the frame held in the scene copy, (steps or 0, 0, 0, 0)
+    pub(crate) hist_vp: [[f32; 4]; 4], pub(crate) hist: [f32; 4],
 }
 /// Shadowed spot lights per frame (tiles in the second row of the shadow atlas)
 pub const SPOT_SHADOWS: usize = 4;
@@ -291,6 +293,8 @@ pub struct Renderer {
     pools: crate::lightpools::LightPools,
     /// Previous frame's main camera view-projection (for particle scene depth-buffer collision)
     prev_vp: Option<Mat4>,
+    /// Camera of the picture the scene copy holds from the last frame (None = nothing usable: first frame, new targets or scene)
+    hist_vp: Option<Mat4>,
     /// Water shader values: (time s, wind x, wind y \[m/s, ENU\]) — set by the caller every frame
     pub water: [f32; 3],
     /// Cloud drift \[m\]: mean wind x 2 accumulated over frame time. (accumulated drift, smoothed wind, previous time)
@@ -799,7 +803,7 @@ impl Renderer {
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.half_res_scene_copy, opt.tune.post.active(), &mut post, &refl_dummy_v);
         Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, shadow_opaque_pipe, shadow_clear_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, probe_auto: false, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, moon_tex, moon_view, moon_scale, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, sh_clock: None, sh_dt: 0.0, sh_age: [0; 2], inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, screens: Default::default(), scale, dpr, rsize })
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, probe_auto: false, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, moon_tex, moon_view, moon_scale, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, sh_clock: None, sh_dt: 0.0, sh_age: [0; 2], inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, hist_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, screens: Default::default(), scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -1063,6 +1067,7 @@ impl Renderer {
         self.fix.rev = u64::MAX;
         self.probes.rev = u64::MAX;
         self.probes.reset();
+        self.hist_vp = None;
         self.scene = Some(SceneGpu { frame_res, rev: 0, shadow_init: false, frame_u: fu, frame_buf, frame_bg, cull_bg, shadow_bg, frame_buf2, shadow_bg2, frame_buf3, shadow_bg3, parts, vis_buf, scratch, draws, opaque_order, blend_order, disp_order, outdoor: scene.env.is_some(), atlas, spot_t, spot_y: sh_size, spots: 0, shadow, bundles: None });
         self.rebuild_frame_bgs();
         for (si, sk) in &scene.skins {
@@ -1131,7 +1136,9 @@ impl Renderer {
         for (k, p) in keys.into_iter().zip(made) { self.spec.push(p); self.spec_of.insert(k, self.spec.len() - 1); }
         for (k, p) in base.into_iter().zip(made_base) { self.pipes[k] = Some(p); }
     }
-    fn upload_part(&mut self, part: &crate::scene::Part, img_views: &[ImgView], outdoor: bool) -> Option<(PartGpu, Vec<Draw>)> {
+    fn upload_part(&mut self, part: &crate::scene::Part, img_views: &[ImgView], outdoor: bool) -> Option<(PartGpu, Vec<Draw>)> { self.upload_part_with(part, img_views, outdoor, None) }
+    /// `geo` = buffers and bounds filled beforehand (groups.rs)
+    fn upload_part_with(&mut self, part: &crate::scene::Part, img_views: &[ImgView], outdoor: bool, mut geo: Option<groups::Geo>) -> Option<(PartGpu, Vec<Draw>)> {
         if part.instances.is_empty() { return None; }
         let lod_on = self.tune.lod;
         let data: Vec<[f32; 20]> = part.instances.iter().enumerate().map(|(i, m)| {
@@ -1139,10 +1146,15 @@ impl Renderer {
             let c = part.icol.as_ref().map(|c| c[i]).unwrap_or([1.0; 3]); a[16] = c[0]; a[17] = c[1]; a[18] = c[2]; a[19] = 1.0; a
         }).collect();
         // Bounding sphere in part space (center of the vertex box of all pieces, out to the farthest vertex)
-        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-        for p in &part.prims { for v in &p.verts { let q = Vec3::from(v.pos); lo = lo.min(q); hi = hi.max(q); } }
-        let c = (lo + hi) * 0.5;
-        let r = part.prims.iter().flat_map(|p| p.verts.iter()).map(|v| Vec3::from(v.pos).distance(c)).fold(0.0f32, f32::max);
+        let (c, r) = match &geo {
+            Some(g) => (g.center(), g.r),
+            None => {
+                let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+                for p in &part.prims { for v in &p.verts { let q = Vec3::from(v.pos); lo = lo.min(q); hi = hi.max(q); } }
+                let c = (lo + hi) * 0.5;
+                (c, part.prims.iter().flat_map(|p| p.verts.iter()).map(|v| Vec3::from(v.pos).distance(c)).fold(0.0f32, f32::max))
+            }
+        };
         let scl: Vec<f32> = part.instances.iter().map(|m| m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length())).collect();
         let sph: Vec<[f32; 4]> = part.instances.iter().zip(&scl).map(|(m, s)| { let w = m.transform_point3(c); [w.x, w.y, w.z, r * s] }).collect();
         let tris: u64 = part.prims.iter().map(|p| p.idx.len() as u64 / 3).sum();
@@ -1168,10 +1180,17 @@ impl Renderer {
             if p.idx.is_empty() && prim_lods[pk].iter().all(|i| i.is_empty()) { continue; }
             // With LOD levels, merged vertices and indices (same shape as the original)
             let (vs, i0): (&[Vertex], &[u32]) = match (&welded[pk], nlev > 1) { (Some((v, i)), true) => (v, i), _ => (&p.verts, &p.idx) };
+            let (vb, lods) = if let Some(g) = &mut geo {
+                let (vb, ibs) = g.bufs[pk].clone();
+                let n = std::iter::once(p.idx.len()).chain(prim_lods[pk].iter().map(|i| i.len()));
+                (vb, ibs.into_iter().zip(n).map(|(b, n)| (b, n as u32)).collect())
+            } else {
             let vb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(vs), usage: wgpu::BufferUsages::VERTEX });
             let mk_ib = |idx: &[u32]| (self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(idx), usage: wgpu::BufferUsages::INDEX }), idx.len() as u32);
             let mut lods = vec![mk_ib(i0)];
             for ix in &prim_lods[pk] { lods.push(mk_ib(ix)); }
+            (vb, lods)
+            };
             let m = &p.mat;
             // Live screen: colour image of an unlit material, emissive map of a lit one
             let scr = m.screen.and_then(|id| self.screens.get(id)).map(|s| &s.view);
@@ -1525,6 +1544,7 @@ impl Renderer {
         let refl_v = self.water_refl_tex.as_ref().map(|w| &w.view).unwrap_or(&self.refl_dummy_v);
         self.tg = make_targets(&self.device, self.target.format(), self.scene_fmt, (w, h), self.rsize, msaa, &self.blit_bgl, &self.s_lin, self.target.late(), &self.grab_bgl, self.grab, self.tune.half_res_scene_copy, self.tune.post.active(), &mut self.post, refl_v);
         if let Some(hr) = &mut self.half_res { hr.invalidate_bg(); }
+        self.hist_vp = None;
         self.post.invalidate_bgs();
         self.particles.invalidate_sim_bg();
         if let Some(sc) = &mut self.scene { sc.bundles = None; } // scene copy bind group (group 2) changes
@@ -1621,6 +1641,7 @@ impl Renderer {
         f.cam_fwd = [v.fwd.x, v.fwd.y, v.fwd.z, 0.0];
         let kpx = h as f32 / (2.0 * (v.fov_y * 0.5).tan());
         f.shadow_px[3] = kpx;
+        f.hist = [0.0; 4]; // the scene copy belongs to the main camera
         f.water2[2] = 1.0 / w as f32; f.water2[3] = 1.0 / h as f32;
         self.queue.write_buffer(&sc.frame_buf, 0, bytemuck::bytes_of(&f));
         let mut planes = [[glam::Vec4::ZERO; 6]; VIEWS];
@@ -1844,6 +1865,11 @@ impl Renderer {
     /// `set_water_reflection` mirrors one level only; water within 0.25 m of that level keeps the planar reflection. Reflects opaque
     /// objects that are on screen; elsewhere the sky colour. Needs `set_scene_copy(true)`. Takes effect on the next frame
     pub fn set_water_ssr(&mut self, steps: u32) { self.tune.water_ssr = steps; }
+    /// Screen-space reflections on glossy opaque surfaces (`roughness` below 0.5: wet or polished floors, glass, painted metal): each such
+    /// pixel follows its reflected ray through the previous frame's scene copy for up to `steps` steps (0 = off, 16 = low, 32 = good; at most
+    /// 64). Shows what is on screen, moving things included (one frame late); rays that leave the screen or meet nothing fall back to probes,
+    /// ground and sky. Needs `set_scene_copy(true)`, costs no memory beyond it. Not used in live screens, probe captures and planar water reflections
+    pub fn set_glossy_ssr(&mut self, steps: u32) { self.tune.glossy_ssr = steps; }
     /// Update post-processing settings (tone mapping, exposure, bloom, FXAA) at runtime.
     /// The HDR scene target is chosen in `Renderer::new`: if `Options::tune.post` was inactive then, the scene stays in the
     /// display format and later post settings work on clipped 8-bit values. To change exposure at runtime with full HDR range,
@@ -1914,6 +1940,9 @@ impl Renderer {
                 sc.frame_u.refl = rg.map(|g| [g.albedo[0], g.albedo[1], g.albedo[2], g.z]).unwrap_or([0.0; 4]);
                 sc.frame_u.probe = [self.probes.ready as f32, (self.probes.mips() - 1) as f32, 0.0, 0.0];
                 sc.frame_u.shadow_px2[3] = if self.tg.grab.is_some() { self.tune.water_ssr.min(WATER_SSR_MAX) as f32 } else { 0.0 };
+                let hist = self.hist_vp.filter(|_| self.tg.grab.is_some());
+                sc.frame_u.hist = [hist.map_or(0.0, |_| self.tune.glossy_ssr.min(WATER_SSR_MAX) as f32), 0.0, 0.0, 0.0];
+                sc.frame_u.hist_vp = hist.unwrap_or(v.view_proj).to_cols_array_2d();
                 sc.frame_u.atlas2[3] = self.water_refl.unwrap_or(-1e9);
                 sc.frame_u.refl2 = match (rg, ro) { (None, _) => [0.0; 4], (Some(_), None) => [0.0, 0.0, 0.0, 1.0], (Some(_), Some(o)) => [o[0], o[1], o[2], 2.0] };
                 sc.spots = pick_lights(&mut sc.frame_u, &self.lights, self.n_dyn, self.n_fix, self.fix.size, &mut self.light_pick, v.eye, sc.spot_t, self.tune.shadows && self.spot_req, self.tune.light_clusters);
@@ -2142,6 +2171,7 @@ impl Renderer {
                     }
                 } }
                 self.prev_vp = Some(v.view_proj);
+                self.hist_vp = self.tg.grab.is_some().then_some(v.view_proj);
             }
             _ => {
                 let _rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor { multiview_mask: None, label: None,
