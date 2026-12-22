@@ -28,5 +28,6 @@ pub mod passes;
 pub mod cull;
 mod latency;
 mod materials;
+mod uploads;
 mod clouds;
 mod grass;

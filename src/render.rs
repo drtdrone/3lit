@@ -219,6 +219,7 @@ pub struct Renderer {
     ext_bind: Vec<crate::ext::ExtBinding>, ext_blend: Vec<u8>, shader_src: String,
     mat_bgl: wgpu::BindGroupLayout,
     mats: crate::materials::Materials,
+    uploads: crate::uploads::Uploads,
     /// Shared pipelines (14: kind × outdoor/indoor, then the two alpha-cut depth pre-pass ones), built on first use: under DX12 FXC
     /// each takes seconds, and with per-material pipelines on most maps need only the alpha-cut ones
     pipes: Vec<Option<wgpu::RenderPipeline>>,
@@ -828,7 +829,7 @@ impl Renderer {
         let mut post = crate::passes::post::PostPass::new(&device, &queue, format, DEPTH);
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.half_res_scene_copy, opt.tune.post.active(), &mut post, &refl_dummy_v);
-        Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, mats: Default::default(), pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, shadow_opaque_pipe, shadow_clear_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
+        Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, mats: Default::default(), uploads: Default::default(), pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, shadow_opaque_pipe, shadow_clear_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
             clear: [0.01, 0.01, 0.012], shadow_ground: None, shadow_detail: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, probe_auto: false, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, moon_tex, moon_view, moon_scale, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, sh_clock: None, sh_dt: 0.0, sh_age: [0; 2], inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, hist_vp: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, screens: Default::default(), scale, dpr, rsize })
     }
 
@@ -1983,7 +1984,7 @@ impl Renderer {
                 sc.frame_u.hist_vp = hist.unwrap_or(v.view_proj).to_cols_array_2d();
                 sc.frame_u.refl2 = match (rg, ro) { (None, _) => [0.0; 4], (Some(_), None) => [0.0, 0.0, 0.0, 1.0], (Some(_), Some(o)) => [o[0], o[1], o[2], 2.0] };
                 sc.spots = pick_lights(&mut sc.frame_u, &self.lights, self.n_dyn, self.n_fix, self.fix.size, &mut self.light_pick, v.eye, sc.spot_t, self.tune.shadows && self.spot_req, self.tune.light_clusters);
-                for k in 0..sc.spots as usize { self.queue.write_buffer(&self.spot_buf, 256 * k as u64, bytemuck::cast_slice(&sc.frame_u.spot_vp[k])); }
+                for k in 0..sc.spots as usize { self.uploads.write(&self.device, &self.spot_buf, 256 * k as u64, bytemuck::cast_slice(&sc.frame_u.spot_vp[k])); }
                 let kpx = self.rsize.1 as f32 / (2.0 * (v.fov_y * 0.5).tan());
                 // Time-sliced far shadow cascades: cascade 0 every frame, cascades 1 and 2 every 2nd and 4th frame, or less often when frames come
                 // faster than Tune::shadow_far_hz needs (all on the first frame and after a sun change). Never both far cascades in one frame
@@ -2039,7 +2040,7 @@ impl Renderer {
                     let vp = Mat4::orthographic_rh(-half, half, -half, half, 0.0, *far) * Mat4::look_to_rh(center + l * (far * 0.5), -l, up);
                     sc.frame_u.detail_vp = vp.to_cols_array_2d();
                     sc.frame_u.detail = [texel, -0.5 * texel / far, 1.0, 0.0];
-                    self.queue.write_buffer(&self.spot_buf, 256 * DETAIL_TILE as u64, bytemuck::cast_slice(&sc.frame_u.detail_vp));
+                    self.uploads.write(&self.device, &self.spot_buf, 256 * DETAIL_TILE as u64, bytemuck::cast_slice(&sc.frame_u.detail_vp));
                 }
                 // Screen height in pixels / (2 tan(fov/2)): same value for tree leaf thinning (shader) and LOD selection
                 sc.frame_u.shadow_px[3] = kpx;
@@ -2052,16 +2053,16 @@ impl Renderer {
                 sc.frame_u.water_plane = crate::passes::water_refl::OFF;
                 if let (Some(m), Some(wr)) = (self.water_refl, &mut self.water_refl_tex) {
                     let pick = crate::passes::water_refl::Pick { kpx, lod_px: self.lod_px, px_cull: if self.px_cull { self.quality.px_cull } else { 0.0 }, shape_lod: self.quality.shape_lod, cull: self.cull };
-                    wr.prepare(&self.device, &self.queue, sc, v, m, &pick, self.frame_n.into());
+                    wr.prepare(&self.device, &mut self.uploads, sc, v, m, &pick, self.frame_n.into());
                 }
-                self.queue.write_buffer(&sc.frame_buf, 0, bytemuck::bytes_of(&sc.frame_u));
+                self.uploads.write(&self.device, &sc.frame_buf, 0, bytemuck::bytes_of(&sc.frame_u));
                 // Frustum culling: main view uses the view frustum (four sides + near plane), shadow uses a sun-aligned box
                 let shadow_vp = sc.shadow.as_ref().map(|_| Mat4::from_cols_array_2d(&sc.frame_u.shadow_vp));
                 let shadow_vp2 = sc.shadow.as_ref().filter(|s| s.4 > 0.0 && upd_c1).map(|_| Mat4::from_cols_array_2d(&sc.frame_u.shadow_vp2));
                 let shadow_vp3 = sc.shadow.as_ref().filter(|s| s.5 > 0.0 && upd_c2).map(|_| Mat4::from_cols_array_2d(&sc.frame_u.shadow_vp3));
                 // Only shadow_vp (64 bytes) is read by vs_shadow, avoiding two full ~10 KB FrameU copies per frame
-                if shadow_vp2.is_some() { self.queue.write_buffer(&sc.frame_buf2, SHADOW_VP_OFF, bytemuck::cast_slice(&sc.frame_u.shadow_vp2)); }
-                if shadow_vp3.is_some() { self.queue.write_buffer(&sc.frame_buf3, SHADOW_VP_OFF, bytemuck::cast_slice(&sc.frame_u.shadow_vp3)); }
+                if shadow_vp2.is_some() { self.uploads.write(&self.device, &sc.frame_buf2, SHADOW_VP_OFF, bytemuck::cast_slice(&sc.frame_u.shadow_vp2)); }
+                if shadow_vp3.is_some() { self.uploads.write(&self.device, &sc.frame_buf3, SHADOW_VP_OFF, bytemuck::cast_slice(&sc.frame_u.shadow_vp3)); }
                 let mut planes = [[glam::Vec4::ZERO; 6]; VIEWS];
                 planes[0] = crate::cull::visibility::frustum(&v.view_proj, false);
                 if let Some(m) = shadow_vp { planes[1] = crate::cull::visibility::frustum(&m, true); }
@@ -2088,7 +2089,7 @@ impl Renderer {
                     v.sort_unstable_by(|a, b| b.1.cmp(&a.1)); eprintln!("parts: {:?}", &v[..v.len().min(12)]);
                 }
                 t2 = std::time::Instant::now();
-                if !sc.scratch.is_empty() { self.queue.write_buffer(&sc.vis_buf, 0, bytemuck::cast_slice(&sc.scratch)); }
+                if !sc.scratch.is_empty() { self.uploads.write(&self.device, &sc.vis_buf, 0, bytemuck::cast_slice(&sc.scratch)); }
                 if self.tune.bundles && self.device.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE) {
                     if sc.bundles.is_none() {
                         let s = crate::passes::bundle::Spec { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, sky: &self.sky_pipe, cut_pre: self.cut_pre, scene_bg: &self.tg.scene_bg,
@@ -2213,7 +2214,7 @@ impl Renderer {
                         if let (Some((off_v, bg)), true) = (&self.tg.off, present) {
                             if tex.is_none() {
                                 let done = std::mem::replace(&mut enc, self.device.create_command_encoder(&Default::default()));
-                                self.queue.submit(Some(done.finish()));
+                                self.uploads.submit(&self.queue, done.finish());
                                 let ta = std::time::Instant::now();
                                 let Some(t) = self.target.get(&self.device)? else { return Ok(()) };
                                 self.prof[0] += ta.elapsed().as_secs_f64() * 1e3;
@@ -2254,7 +2255,7 @@ impl Renderer {
         } _ => None };
         if let (Some(t), Some(k), true) = (&self.timer, ts_slot, view.is_some() && self.scene.is_some()) { t.resolve(&mut enc, k); }
         let t3 = std::time::Instant::now();
-        self.queue.submit(Some(enc.finish()));
+        self.uploads.submit(&self.queue, enc.finish());
         if uncap {
             let n = self.inflight.clone(); n.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             self.queue.on_submitted_work_done(move || { n.fetch_sub(1, std::sync::atomic::Ordering::AcqRel); });

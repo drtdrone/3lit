@@ -289,7 +289,7 @@ impl WaterRefl {
     pub(crate) fn due(&self) -> bool { self.go }
     /// Before the main view picks its instances: choose the water, and when the picture is due pick what the mirrored
     /// camera sees. Sets the plane and matrix the water shader reads this frame
-    pub(crate) fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, sc: &mut SceneGpu, v: &View, mirror_what: Mirror, pick: &Pick, frame_n: u64) {
+    pub(crate) fn prepare(&mut self, device: &wgpu::Device, uploads: &mut crate::uploads::Uploads, sc: &mut SceneGpu, v: &View, mirror_what: Mirror, pick: &Pick, frame_n: u64) {
         self.go = false;
         let plane = match mirror_what {
             Mirror::Level(z) => Some(Vec4::new(0.0, 0.0, 1.0, z)),
@@ -355,7 +355,7 @@ impl WaterRefl {
             if need > self.inst.size() {
                 self.inst = Self::inst_buf(device, need.next_power_of_two());
             }
-            if need > 0 { queue.write_buffer(&self.inst, 0, bytemuck::cast_slice(&self.scratch)); }
+            if need > 0 { uploads.write(device, &self.inst, 0, bytemuck::cast_slice(&self.scratch)); }
         }
         sc.frame_u.water_plane = plane.into();
         sc.frame_u.refl_vp = self.look_vp;
