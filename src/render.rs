@@ -373,6 +373,43 @@ struct PipeKit { shader: wgpu::ShaderModule, layout: wgpu::PipelineLayout, forma
 fn spec_consts(key: (usize, i32, i32)) -> [(&'static str, f64); 2] {
     [("MODE", key.1 as f64), ("GROUND", key.2 as f64)]
 }
+/// A scene pipeline built on demand. Key = (kind, MODE, GROUND) as in Renderer::spec_key. Spec sorts before FadeSpec, which needs its index
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PipeId {
+    /// Compiled per material kind, or shared (the k of make_pipe)
+    Spec((usize, i32, i32)), Base(usize),
+    /// Draws in display space (blended, added; indoors + 6)
+    Display(usize),
+    /// Screen-door variants of Spec and Base (set_group_dither)
+    FadeSpec((usize, i32, i32)), FadeBase(usize),
+}
+impl PipeId {
+    fn make(self, device: &wgpu::Device, kit: &PipeKit) -> wgpu::RenderPipeline {
+        const ON: (&str, f64) = ("DITHER", 1.0);
+        match self {
+            PipeId::Spec(k) => make_pipe(device, kit, k.0, &spec_consts(k)),
+            PipeId::Base(k) => make_pipe(device, kit, k, &[]),
+            PipeId::Display(k) => make_pipe(device, &PipeKit { format: kit.format.remove_srgb_suffix(), ..kit.clone() }, k, &[("DISPLAY", 1.0)]),
+            PipeId::FadeSpec(k) => { let c = spec_consts(k); make_pipe(device, kit, k.0, &[c[0], c[1], ON]) }
+            PipeId::FadeBase(k) => make_pipe(device, kit, k, &[ON]),
+        }
+    }
+    /// Build all at once, a thread each. `step` is called after each one
+    fn make_all(ids: &[PipeId], device: &wgpu::Device, kit: &PipeKit, step: &(dyn Fn() + Sync)) -> Vec<(PipeId, wgpu::RenderPipeline)> {
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = ids.iter().map(|&id| sc.spawn(move || { let p = id.make(device, kit); step(); (id, p) })).collect();
+            hs.into_iter().map(|h| h.join().expect("pipeline build")).collect()
+        })
+    }
+}
+/// What will be drawn beyond the scene itself, so that Renderer::warm_with can build the pipelines for it too
+#[derive(Clone, Copy, Default)]
+pub struct WarmExtra<'a> {
+    /// Parts (only their materials count) that will fade by [`Renderer::set_group_dither`]: these need a second pipeline each
+    pub fades: &'a [crate::scene::Part],
+    /// An open sea will be set ([`Renderer::set_sea`])
+    pub sea: bool,
+}
 fn make_pipe(device: &wgpu::Device, kit: &PipeKit, k: usize, consts: &[(&str, f64)]) -> wgpu::RenderPipeline {
     let vbl = [
             Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 7 => Float32x4, 9 => Float32x4] }),
@@ -585,32 +622,27 @@ impl Starting {
     pub fn resize(&mut self, w: u32, h: u32) { if let StartState::Building(sp, _) = &mut self.state { sp.wt.resize(&sp.device, w, h); } }
 }
 
-/// GPU work prebuilt on another thread before scene upload (material pipelines, volumetric clouds, grass). With DX12 FXC this alone takes seconds, so
-/// doing it on the draw thread freezes the window. Create with Renderer::warm, call run on another thread, then pass the result to set_scene_warmed
+/// GPU work prebuilt on another thread before scene upload (material, display-space and fade pipelines, volumetric clouds, grass). With DX12 FXC this alone takes seconds, so
+/// doing it on the draw thread freezes the window. Create with Renderer::warm or warm_with, call run on another thread, then pass the result to set_scene_warmed
 pub struct Warm {
-    device: wgpu::Device, queue: wgpu::Queue, kit: PipeKit, keys: Vec<(usize, i32, i32)>, base: Vec<usize>, outdoor: bool,
+    device: wgpu::Device, queue: wgpu::Queue, kit: PipeKit, ids: Vec<PipeId>, outdoor: bool,
     frame_bgl: wgpu::BindGroupLayout, quality: &'static str, shader_src: String, cloud_taa: bool,
 }
 /// Result of Warm::run
-pub struct Warmed { spec: Vec<((usize, i32, i32), wgpu::RenderPipeline)>, base: Vec<(usize, wgpu::RenderPipeline)>, clouds: Option<crate::clouds::Clouds>, grass: Option<crate::grass::Grass>, outdoor: bool }
+pub struct Warmed { pipes: Vec<(PipeId, wgpu::RenderPipeline)>, clouds: Option<crate::clouds::Clouds>, grass: Option<crate::grass::Grass>, outdoor: bool }
 impl Warm {
     /// Number of pipelines to build (for progress display: materials + clouds/grass)
-    pub fn count(&self) -> u32 { (self.keys.len() + self.base.len()) as u32 + if self.outdoor { 2 } else { 0 } }
+    pub fn count(&self) -> u32 { self.ids.len() as u32 + if self.outdoor { 2 } else { 0 } }
     /// Build the pipelines (slow). step is called after each one finishes (may be from another thread)
     pub fn run(self, clouds: Option<&crate::scene::CloudNoise>, grass: Option<&crate::scene::GrassField>, step: &(dyn Fn() + Sync)) -> Warmed {
         let msaa = self.kit.msaa;
-        let (device, kit) = (&self.device, &self.kit);
-        let (spec, base) = std::thread::scope(|sc| {
-            let hs: Vec<_> = self.keys.iter().map(|&k| sc.spawn(move || { let p = make_pipe(device, kit, k.0, &spec_consts(k)); step(); (k, p) })).collect();
-            let hb: Vec<_> = self.base.iter().map(|&k| sc.spawn(move || { let p = make_pipe(device, kit, k, &[]); step(); (k, p) })).collect();
-            (hs.into_iter().map(|h| h.join().expect("pipeline build")).collect(), hb.into_iter().map(|h| h.join().expect("pipeline build")).collect())
-        });
+        let pipes = PipeId::make_all(&self.ids, &self.device, &self.kit, step);
         let (clouds, grass) = if self.outdoor {
             let c = clouds.and_then(|n| crate::clouds::Clouds::new(&self.device, &self.queue, n, self.quality, self.kit.format, msaa, DEPTH, self.cloud_taa)); step();
             let g = grass.and_then(|f| crate::grass::Grass::new(&self.device, &self.queue, f, self.quality, &self.frame_bgl, self.kit.format, msaa, DEPTH, &self.shader_src)); step();
             (c, g)
         } else { (None, None) };
-        Warmed { spec, base, clouds, grass, outdoor: self.outdoor }
+        Warmed { pipes, clouds, grass, outdoor: self.outdoor }
     }
 }
 
@@ -1128,45 +1160,67 @@ impl Renderer {
         let cut = pipe == P_CUT;
         [pipe + if outdoor { 0 } else { 6 }, if cut { 12 } else { usize::MAX }, if cut { 13 } else { usize::MAX }]
     }
-    fn missing_base(&self, parts: &[crate::scene::Part], outdoor: bool) -> Vec<usize> {
-        let mut ks: Vec<usize> = parts.iter().flat_map(|p| p.prims.iter()).flat_map(|q| self.base_keys(&q.mat, outdoor)).filter(|&k| k < self.pipes.len() && self.pipes[k].is_none()).collect();
-        ks.sort_unstable(); ks.dedup(); ks
+    /// Pipelines not built yet that these parts draw with (`fades`: their screen-door variants as well)
+    fn missing<'a>(&self, parts: impl Iterator<Item = &'a crate::scene::Part>, fades: &[crate::scene::Part], sea: bool, outdoor: bool) -> Vec<PipeId> {
+        let mut ids = vec![];
+        let mut add = |m: &crate::scene::Material, fade: bool| {
+            if let Some(k) = self.spec_key(m, outdoor) { ids.push(PipeId::Spec(k)); if fade { ids.push(PipeId::FadeSpec(k)); } }
+            for k in self.base_keys(m, outdoor) { if k < self.pipes.len() { ids.push(PipeId::Base(k)); if fade { ids.push(PipeId::FadeBase(k)); } } }
+            let pipe = self.pipe_of(m);
+            if m.display && pipe >= P_BLEND { ids.push(PipeId::Display(pipe + if outdoor { 0 } else { 6 })); }
+        };
+        for q in parts.flat_map(|p| &p.prims) { add(&q.mat, false); }
+        for q in fades.iter().flat_map(|p| &p.prims) { add(&q.mat, true); }
+        if sea { add(&crate::sea::material(&crate::sea::Sea::default()), false); }
+        ids.sort_unstable(); ids.dedup();
+        ids.retain(|&id| !self.built(id)); ids
     }
-    /// Builds shared pipeline `k` if it is not built yet
-    fn ensure_base(&mut self, k: usize) {
-        if k < self.pipes.len() && self.pipes[k].is_none() { self.pipes[k] = Some(make_pipe(&self.device, &self.kit, k, &[])); }
+    /// Place of a display-space pipeline in disp_pipes
+    fn disp_slot(k: usize) -> usize { if k >= 6 { k - 6 - P_BLEND + 2 } else { k - P_BLEND } }
+    fn built(&self, id: PipeId) -> bool {
+        match id {
+            PipeId::Spec(k) => self.spec_of.contains_key(&k),
+            PipeId::Base(k) => self.pipes[k].is_some(),
+            PipeId::Display(k) => self.disp_pipes[Self::disp_slot(k)].is_some(),
+            PipeId::FadeSpec(k) => self.spec_of.get(&k).and_then(|&i| self.dspec.get(i)).is_some_and(|p| p.is_some()),
+            PipeId::FadeBase(k) => self.dpipes[k].is_some(),
+        }
     }
-    /// Build all material pipelines the scene needs concurrently before upload (DX12 FXC takes seconds each, so building one at a time while uploading parts makes scene upload long)
+    fn store(&mut self, id: PipeId, p: wgpu::RenderPipeline) {
+        if self.built(id) { return; }
+        match id {
+            PipeId::Spec(k) => { self.spec.push(p); self.spec_of.insert(k, self.spec.len() - 1); }
+            PipeId::Base(k) => self.pipes[k] = Some(p),
+            PipeId::Display(k) => self.disp_pipes[Self::disp_slot(k)] = Some(p),
+            PipeId::FadeSpec(k) => if let Some(&i) = self.spec_of.get(&k) {
+                if self.dspec.len() <= i { self.dspec.resize_with(i + 1, || None); }
+                self.dspec[i] = Some(p);
+            },
+            PipeId::FadeBase(k) => self.dpipes[k] = Some(p),
+        }
+    }
+    /// Build a pipeline here and now if it is not there yet
+    fn ensure(&mut self, id: PipeId) { if !self.built(id) { let p = id.make(&self.device, &self.kit); self.store(id, p); } }
     /// Prebuild work this scene needs (material pipelines not yet built + clouds/grass if outdoor)
-    pub fn warm(&self, scene: &Scene) -> Warm {
+    pub fn warm(&self, scene: &Scene) -> Warm { self.warm_with(scene, WarmExtra::default()) }
+    /// [`Renderer::warm`], also for what comes after the scene: groups that will fade, an open sea
+    pub fn warm_with(&self, scene: &Scene, extra: WarmExtra) -> Warm {
         let outdoor = scene.env.is_some();
-        let mut keys: Vec<(usize, i32, i32)> = scene.parts.iter().flat_map(|p| p.prims.iter()).filter_map(|q| self.spec_key(&q.mat, outdoor)).filter(|k| !self.spec_of.contains_key(k)).collect();
-        keys.sort_unstable(); keys.dedup();
-        Warm { device: self.device.clone(), queue: self.queue.clone(), kit: self.kit.clone(), keys, base: self.missing_base(&scene.parts, outdoor), outdoor, frame_bgl: self.frame_bgl.clone(), quality: self.quality.name, shader_src: self.shader_src.clone(), cloud_taa: self.tune.cloud_taa }
+        Warm { device: self.device.clone(), queue: self.queue.clone(), kit: self.kit.clone(), ids: self.missing(scene.parts.iter(), extra.fades, extra.sea, outdoor), outdoor, frame_bgl: self.frame_bgl.clone(), quality: self.quality.name, shader_src: self.shader_src.clone(), cloud_taa: self.tune.cloud_taa }
     }
     /// Upload the scene with prebuilt results (set_scene + clouds/grass). Elapsed time \[ms\]
     pub fn set_scene_warmed(&mut self, scene: &Scene, w: Warmed) -> f64 {
-        for (k, p) in w.spec { if !self.spec_of.contains_key(&k) { self.spec.push(p); self.spec_of.insert(k, self.spec.len() - 1); } }
-        for (k, p) in w.base { if self.pipes[k].is_none() { self.pipes[k] = Some(p); } }
+        for (id, p) in w.pipes { self.store(id, p); }
         let ms = self.set_scene(scene);
         self.clouds = w.clouds.filter(|_| w.outdoor);
         self.grass = w.grass.filter(|_| w.outdoor);
         if self.diag.verbose { println!("volumetric clouds: {}, grass: {}", if self.clouds.is_some() { "on" } else { "off" }, if self.grass.is_some() { "on" } else { "off" }); }
         ms
     }
+    /// Build all pipelines the parts need at once before upload (DX12 FXC takes seconds each, so one at a time while uploading makes a scene load long)
     fn warm_spec(&mut self, parts: &[crate::scene::Part], outdoor: bool) {
-        let mut keys: Vec<(usize, i32, i32)> = parts.iter().flat_map(|p| p.prims.iter()).filter_map(|q| self.spec_key(&q.mat, outdoor)).filter(|k| !self.spec_of.contains_key(k)).collect();
-        keys.sort_unstable(); keys.dedup();
-        let base = self.missing_base(parts, outdoor);
-        if keys.is_empty() && base.is_empty() { return; }
-        let (device, kit) = (&self.device, &self.kit);
-        let (made, made_base): (Vec<wgpu::RenderPipeline>, Vec<wgpu::RenderPipeline>) = std::thread::scope(|sc| {
-            let hs: Vec<_> = keys.iter().map(|&k| sc.spawn(move || make_pipe(device, kit, k.0, &spec_consts(k)))).collect();
-            let hb: Vec<_> = base.iter().map(|&k| sc.spawn(move || make_pipe(device, kit, k, &[]))).collect();
-            (hs.into_iter().map(|h| h.join().expect("pipeline build")).collect(), hb.into_iter().map(|h| h.join().expect("pipeline build")).collect())
-        });
-        for (k, p) in keys.into_iter().zip(made) { self.spec.push(p); self.spec_of.insert(k, self.spec.len() - 1); }
-        for (k, p) in base.into_iter().zip(made_base) { self.pipes[k] = Some(p); }
+        let ids = self.missing(parts.iter(), &[], false, outdoor);
+        for (id, p) in PipeId::make_all(&ids, &self.device, &self.kit, &|| {}) { self.store(id, p); }
     }
     fn upload_part(&mut self, part: &crate::scene::Part, img_views: &[ImgView], outdoor: bool) -> Option<(PartGpu, Vec<Draw>)> { self.upload_part_with(part, img_views, outdoor, None) }
     /// `geo` = buffers and bounds filled beforehand (groups.rs)
@@ -1263,15 +1317,11 @@ impl Renderer {
             };
             let pipe = self.pipe_of(m);
             let disp = m.display && pipe >= P_BLEND;
-            if disp { self.ensure_display(pipe, outdoor); }
+            if disp { self.ensure(PipeId::Display(pipe + if outdoor { 0 } else { 6 })); }
             let cast = !m.blend && !m.add && !m.ground && !m.unlit && !m.no_cast;
             // Alpha-cut materials share the two depth pre-pass pipelines. Others use pipelines compiled per material kind (disabled with NATIVE_NOSPEC)
-            let pso = self.spec_key(m, outdoor).map(|key| {
-                if let Some(&i) = self.spec_of.get(&key) { return i; }
-                self.spec.push(make_pipe(&self.device, &self.kit, key.0, &spec_consts(key)));
-                self.spec_of.insert(key, self.spec.len() - 1); self.spec.len() - 1
-            });
-            for k in self.base_keys(m, outdoor) { self.ensure_base(k); }
+            let pso = self.spec_key(m, outdoor).map(|key| { self.ensure(PipeId::Spec(key)); self.spec_of[&key] });
+            for k in self.base_keys(m, outdoor) { if k < self.pipes.len() { self.ensure(PipeId::Base(k)); } }
             draws.push(Draw { vb, lods, inst: usize::MAX, mat, pipe, cast, show: !m.shadow_only, pso, dr: DITH_ALL, dith: false, disp });
         }
         pg.cast = draws.iter().any(|d| d.cast);
@@ -1425,26 +1475,14 @@ impl Renderer {
         for &(pipe, pso) in &need { self.ensure_dither(pipe, pso, outdoor); }
         self.dith_need = need;
     }
-    /// Build the display-space variant of a blended or additive pipeline
-    fn ensure_display(&mut self, pipe: usize, outdoor: bool) {
-        let i = (pipe - P_BLEND) + if outdoor { 0 } else { 2 };
-        if self.disp_pipes[i].is_some() { return; }
-        let kit = PipeKit { format: self.kit.format.remove_srgb_suffix(), ..self.kit.clone() };
-        self.disp_pipes[i] = Some(make_pipe(&self.device, &kit, pipe + if outdoor { 0 } else { 6 }, &[("DISPLAY", 1.0)]));
-    }
     /// Build the dithered variant a draw needs (alpha-cut materials also need the depth pre-pass pair)
     fn ensure_dither(&mut self, pipe: usize, pso: Option<usize>, outdoor: bool) {
-        const ON: [(&str, f64); 1] = [("DITHER", 1.0)];
         if let Some(i) = pso {
-            if self.dspec.len() <= i { self.dspec.resize_with(i + 1, || None); }
-            if self.dspec[i].is_some() { return; }
             let Some((&key, _)) = self.spec_of.iter().find(|(_, &v)| v == i) else { return };
-            let c = spec_consts(key);
-            self.dspec[i] = Some(make_pipe(&self.device, &self.kit, key.0, &[c[0], c[1], ON[0]]));
-            return;
+            return self.ensure(PipeId::FadeSpec(key));
         }
         let ks = [pipe + if outdoor { 0 } else { 6 }, if pipe == P_CUT { 12 } else { usize::MAX }, if pipe == P_CUT { 13 } else { usize::MAX }];
-        for k in ks { if k < self.dpipes.len() && self.dpipes[k].is_none() { self.dpipes[k] = Some(make_pipe(&self.device, &self.kit, k, &ON)); } }
+        for k in ks { if k < self.dpipes.len() { self.ensure(PipeId::FadeBase(k)); } }
     }
     fn reorder(sc: &mut SceneGpu) {
         sc.bundles = None;
@@ -1515,13 +1553,13 @@ impl Renderer {
         for (k, a) in alpha.iter().enumerate() { if let Some(d) = p.data.get_mut(o + k) { d[19] = a.clamp(0.0, 1.0); } }
         if !p.moving { p.moving = true; sc.rev += 1; }
     }
-    /// Change the instance count (parts that borrow instances per cell on a shared mesh: cell forests). Added instances are hidden (zero-scale matrix). Mesh and material are unchanged;
+    /// Change the instance count (parts that borrow instances per cell on a shared mesh: cell forests). Added instances are hidden (zero-scale matrix), white and opaque. Mesh and material are unchanged;
     /// only the instance array and visible-instance buffer are reallocated, so call it rarely and outside a frame (allocates)
     pub fn set_instance_count(&mut self, id: PartId, n: u32) {
         let Some(sc) = &mut self.scene else { return };
         let Some(p) = sc.parts.get_mut(id.idx as usize).filter(|p| p.gen == id.gen && id.gen != 0) else { return };
         let n = n as usize;
-        p.data.resize(n, [0.0; 20]); p.sph.resize(n, [0.0, 0.0, 0.0, f32::NEG_INFINITY]); p.scl.resize(n, 1e-6); p.base.resize(n, Mat4::ZERO); p.lv.resize(n, 0);
+        p.data.resize(n, std::array::from_fn(|k| if k < 16 { 0.0 } else { 1.0 })); p.sph.resize(n, [0.0, 0.0, 0.0, f32::NEG_INFINITY]); p.scl.resize(n, 1e-6); p.base.resize(n, Mat4::ZERO); p.lv.resize(n, 0);
         if p.keys.capacity() < n { p.keys.reserve(n - p.keys.len()); }
         p.cl.reserve(n);
         p.buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(&p.name), size: (n.max(1) * 80) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
@@ -2447,5 +2485,51 @@ mod light_tests {
         pick_lights(&mut fu, &[Light::default()], usize::MAX, 0, 1, &mut pick, Vec3::ZERO, 1, false, false);
         assert_eq!(fu.lights[0][1][3], -2.0);
         assert_eq!(fu.nlight[3], 0.0);
+    }
+}
+#[cfg(test)]
+mod warm_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// What warm_with builds on another thread is all that a scene, its fading groups and an open sea draw with: nothing is left to build on
+    /// the draw thread, and the picture is the same as without warming
+    #[test]
+    fn warming_leaves_nothing_to_the_draw_thread() {
+        use crate::scene::{Env, Material, Part};
+        let quad = |x: f32, mat: Material| {
+            let v = |a: f32, b: f32| Vertex { pos: [x + a, 6.0, b + 1.0], nrm: [0.0, -1.0, 0.0], uv: [a, b], col: [1.0; 4], ext: [0.0; 4] };
+            Part::new("quad", vec![v(-0.8, -0.8), v(0.8, -0.8), v(0.8, 0.8), v(-0.8, 0.8)], vec![0, 1, 2, 0, 2, 3], mat, vec![Mat4::IDENTITY])
+        };
+        let solid = Material { base: [0.2, 0.5, 0.3, 1.0], ..Default::default() };
+        let cut = Material { base: [0.6, 0.5, 0.3, 1.0], cut: 0.5, double: true, ..Default::default() };
+        let glow = Material { base: [0.2, 0.3, 0.9, 0.5], blend: true, unlit: true, display: true, ..Default::default() };
+        let add = Material { add: true, blend: false, ..glow.clone() };
+        let scene = Scene { env: Some(Env { shadow: false, ..Default::default() }), parts: vec![quad(0.0, glow), quad(1.8, add)], ..Default::default() };
+        let fades = || vec![quad(-1.8, solid.clone()), quad(-3.6, cut.clone())];
+        let view = View { view_proj: Mat4::perspective_infinite_reverse_rh(1.1, 1.5, 0.1) * Mat4::look_to_rh(Vec3::new(0.0, 0.0, 1.0), Vec3::Y, Vec3::Z), eye: Vec3::new(0.0, 0.0, 1.0), fwd: Vec3::Y, focus: Vec3::Y, fov_y: 1.1 };
+        let shot = |r: &mut Renderer, warm: bool| {
+            if warm {
+                let w = r.warm_with(&scene, WarmExtra { fades: &fades(), sea: true });
+                let (n, done) = (w.count(), std::sync::atomic::AtomicU32::new(0));
+                let made = std::thread::scope(|sc| sc.spawn(|| w.run(None, None, &|| { done.fetch_add(1, Ordering::Relaxed); })).join().unwrap());
+                assert_eq!(done.load(Ordering::Relaxed), n, "steps told");
+                r.set_scene_warmed(&scene, made);
+                assert_eq!(r.missing(scene.parts.iter(), &fades(), true, true), vec![], "left to build after warming");
+            } else { r.set_scene(&scene); }
+            let have = r.spec.len();
+            let g = r.add_group(crate::world::GroupDesc { name: "g".into(), parts: fades(), images: vec![] }).unwrap();
+            for _ in 0..50 { r.pump_uploads(); r.frame(Some(&view), None, None).unwrap(); }
+            r.set_group_dither(g, 0.0, 0.5);
+            r.set_sea(Some(&crate::sea::Sea { level: -3.0, ..Default::default() }));
+            let out = std::env::temp_dir().join(format!("trilit_warm_{warm}.png"));
+            for _ in 0..3 { r.frame(Some(&view), None, None).unwrap(); }
+            r.frame(Some(&view), None, Some(&out)).unwrap();
+            if warm { assert_eq!(r.spec.len(), have, "a material pipeline was built after warming"); } else { assert!(r.spec.len() > have, "the check sees pipelines built late"); }
+            image::open(&out).unwrap().to_rgba8()
+        };
+        let new = || Renderer::new_headless((300, 200), &Options::default()).unwrap();
+        let (a, b) = (shot(&mut new(), false), shot(&mut new(), true));
+        assert!(a == b, "warming changes the picture");
     }
 }

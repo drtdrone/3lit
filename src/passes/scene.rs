@@ -32,7 +32,7 @@ pub(crate) struct Res<'a> {
 }
 
 /// Pipeline for a draw: its dithered variant while a group fade asks for one, else the shared or per-kind pipeline
-/// Shared pipeline `k`; built by the renderer before any draw that uses it is uploaded (`Renderer::ensure_base`)
+/// Shared pipeline `k`; built by the renderer before any draw that uses it is uploaded (`Renderer::ensure`)
 pub(crate) fn base(pipes: &[Option<wgpu::RenderPipeline>], k: usize) -> &wgpu::RenderPipeline { pipes[k].as_ref().expect("shared pipeline built before upload") }
 pub(crate) fn pick<'a>(pipes: &'a [Option<wgpu::RenderPipeline>], spec: &'a [wgpu::RenderPipeline], dpipes: &'a [Option<wgpu::RenderPipeline>], dspec: &'a [Option<wgpu::RenderPipeline>], d: &Draw, poff: usize) -> &'a wgpu::RenderPipeline {
     let dv = if d.dith { match d.pso { Some(i) => dspec.get(i).and_then(|p| p.as_ref()), None => dpipes[d.pipe + poff].as_ref() } } else { None };

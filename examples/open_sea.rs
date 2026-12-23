@@ -1,7 +1,7 @@
 //! Open sea: large waves lift the water surface (`Renderer::set_sea`), and things float on the very same formula (`Sea::height`):
 //! a barge (its inside kept dry by a `SeaHole`) and a line of buoys. Shallow water and foam appear by themselves along the beach.
 //!   cargo run --release --example open_sea
-//!   cargo run --release --example open_sea -- --shot open_sea.png [--view barge|beach|near|sun|high]
+//!   cargo run --release --example open_sea -- --shot open_sea.png [--view barge|beach|shore|near|sun|high]
 mod common;
 use common::*;
 use glam::{Mat4, Vec3};
@@ -102,6 +102,7 @@ impl Demo for OpenSea {
         match self.view.as_str() {
             "beach" => camera(r, Vec3::new(-165.0, -60.0 + sway * 4.0, 7.0), Vec3::new(-120.0, 10.0, -1.0), 60.0),
             "near" => camera(r, Vec3::new(0.0, 0.0, 6.0), Vec3::new(-9.0, 12.0, 0.0), 60.0),
+            "shore" => camera(r, Vec3::new(-165.0, -40.0, 45.0), Vec3::new(-135.0, 25.0, 0.0), 60.0),
             "high" => camera(r, Vec3::new(-260.0, -160.0, 90.0), Vec3::new(0.0, 60.0, 0.0), 60.0),
             "sun" => camera(r, Vec3::new(0.0, 0.0, 3.5), Vec3::new(75.0, 50.0, 0.0), 60.0),
             _ => camera(r, Vec3::new(2.0 + sway * 2.0, 2.0, 3.2), Vec3::new(26.0, 50.0, 1.0), 60.0),

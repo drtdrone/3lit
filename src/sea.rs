@@ -200,6 +200,13 @@ fn rings(radius: f32) -> Vec<(f32, u32, f32)> {
         r = if r + step * 1.5 >= radius { radius } else { r + step };
     }
 }
+/// Water material of the surface
+pub(crate) fn material(s: &Sea) -> Material {
+    Material {
+        base: [s.deep[0], s.deep[1], s.deep[2], 1.0], blend: true, double: true, mode: 5, ground: true, swap: [3.0, 0.0], normal_map: Some(0),
+        imp: [s.shallow[0], s.shallow[1], s.shallow[2], s.turbidity], no_cast: true, ..Default::default()
+    }
+}
 fn mesh(s: &Sea) -> Part {
     let rs = rings(s.radius.max(200.0));
     let (mut verts, mut idx) = (vec![vert(0.0, 0, 1, rs[0].2)], vec![]);
@@ -220,11 +227,7 @@ fn mesh(s: &Sea) -> Part {
         }
         prev = Some((first, n));
     }
-    let mat = Material {
-        base: [s.deep[0], s.deep[1], s.deep[2], 1.0], blend: true, double: true, mode: 5, ground: true, swap: [3.0, 0.0], normal_map: Some(0),
-        imp: [s.shallow[0], s.shallow[1], s.shallow[2], s.turbidity], no_cast: true, ..Default::default()
-    };
-    let mut p = Part::new("sea", verts, idx, mat, (0..4).map(|k| turned(k, [0.0; 3])).collect());
+    let mut p = Part::new("sea", verts, idx, material(s), (0..4).map(|k| turned(k, [0.0; 3])).collect());
     p.lod_auto = false;
     p
 }

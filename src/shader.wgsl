@@ -1367,6 +1367,25 @@ fn sea_ripples(p0: vec2<f32>, v: f32, dist: f32) -> vec2<f32> {
   let g = a.xy + vec2<f32>(0.7986 * b.x - 0.6018 * b.y, 0.6018 * b.x + 0.7986 * b.y) + vec2<f32>(-0.4161 * c.x - 0.9093 * c.y, 0.9093 * c.x - 0.4161 * c.y);
   return g * sqrt(v / 3.0) * gust;
 }
+// Foam of waves washing up a shore at p0, whose pixel spans dx, dy: threads that close up into sheets as `thick` goes 0 to 1.
+// b = sea_foam_broad, the soft broad layer. Three layers of the ripple tile, each turned and of its own size and pushed about by the broad one, so no grid
+// and no repeat shows. A pixel wider than the threads gets their mean
+fn sea_foam_broad(p: vec2<f32>) -> vec4<f32> {
+  return textureSampleLevel(t_nrm, s_rep, vec2<f32>(0.9211 * p.x + 0.3894 * p.y, -0.3894 * p.x + 0.9211 * p.y) / 97.0 + vec2<f32>(0.004, -0.003) * fr.water.x, 2.0);
+}
+fn sea_foam(p0: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, b: vec4<f32>, thick: f32) -> f32 {
+  let t = fr.water.x;
+  let p = p0 + (b.xy - 0.5) * 6.0;
+  let r1 = mat2x2<f32>(0.8253, -0.5646, 0.5646, 0.8253); let r2 = mat2x2<f32>(-0.2675, 0.9636, -0.9636, -0.2675);
+  let n1 = textureSampleGrad(t_nrm, s_rep, r1 * p / 8.9 + vec2<f32>(0.013, -0.009) * t, r1 * dx / 8.9, r1 * dy / 8.9).a;
+  let n2 = textureSampleGrad(t_nrm, s_rep, r2 * p / 3.7 - vec2<f32>(0.021, 0.017) * t, r2 * dx / 3.7, r2 * dy / 3.7).a;
+  let web = max(1.0 - smoothstep(0.02, 0.11, abs(n1 - 0.5)), 0.8 - 0.8 * smoothstep(0.02, 0.13, abs(n2 - 0.5)));
+  let n = 0.6 * n1 + 0.4 * n2;
+  let sheet = smoothstep(0.72 - 0.5 * thick, 0.9 - 0.5 * thick, n);
+  let f = max(web * smoothstep(0.0, 0.5, thick) * 0.75, sheet);
+  let wide = smoothstep(0.25, 1.0, max(length(dx), length(dy)));
+  return mix(f, 0.15 + 0.6 * thick, wide);
+}
 // Holes in the sea (hulls, docks): x = 1 inside one, y = foam around them
 fn sea_holes(q: vec2<f32>) -> vec2<f32> {
   var o = vec2<f32>(0.0);
@@ -1640,6 +1659,7 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
   var bg_col = vec3<f32>(0.0);
   var has_bg = false;
   var bed = 1.0; // how level the ground behind the surface lies
+  var bed_slope = 0.05; // its rise over run
   if (has_copy) {
     let px = clamp(vec2<i32>(uv_sc * vec2<f32>(sdim)), vec2<i32>(0), vec2<i32>(sdim) - vec2<i32>(1));
     let d_bg = textureLoad(t_sdepth, px, 0);
@@ -1647,7 +1667,7 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
       let ndc_bg = vec2<f32>(uv_sc.x * 2.0 - 1.0, 1.0 - uv_sc.y * 2.0);
       let bg_q = fr.inv_vp * vec4<f32>(ndc_bg, d_bg, 1.0);
       let bg_rel = bg_q.xyz / max(bg_q.w, 1e-6);
-      if (is_sea()) { let bn = cross(dpdx(bg_rel), dpdy(bg_rel)); bed = smoothstep(0.55, 0.85, abs(bn.z) / max(length(bn), 1e-9)); }
+      if (is_sea()) { let bn = cross(dpdx(bg_rel), dpdy(bg_rel)); bed = smoothstep(0.55, 0.85, abs(bn.z) / max(length(bn), 1e-9)); bed_slope = length(bn.xy) / max(abs(bn.z), 1e-9); }
       let w_rel = i.wpos - fr.cam.xyz;
       dz_view = max(length(bg_rel) - length(w_rel), 0.0);
       let dh_vert = max(w_rel.z - bg_rel.z, 0.0);
@@ -1746,6 +1766,7 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
       c += fr.sun_col.rgb * 2.5 * step(1.0 - 0.25 * pf_s, h1) * fade * few * steep;
     }
     var contact_foam = 0.0;
+    let foam_dx = dpdx(p); let foam_dy = dpdy(p);
     if (has_bg && contact_h < select(0.42, 1.2, is_sea())) {
       let ft = fr.water.x;
       let fp = p * 3.4 + nW.xy * 1.6;
@@ -1759,9 +1780,17 @@ fn water(i: VOut, ff: bool) -> vec4<f32> {
       contact_foam = clamp(max(rim * 0.80, lap * 0.65) * smoothstep(0.0, 0.008, contact_h), 0.0, 0.72);
       if (is_sea()) {
         // Waves washing up: a wider band whose edge follows the noise and runs in and out
-        let run = 0.5 + 0.5 * sin(contact_h * 5.0 + ft * 1.3 + 4.0 * vnoise(p * 0.11));
-        let band = (1.0 - smoothstep(0.35, 1.2, contact_h)) * smoothstep(0.30, 0.62, fmask * (0.7 + 0.6 * run));
-        contact_foam = max(contact_foam * 0.8, 0.8 * bed * band * smoothstep(0.0, 0.03, contact_h));
+        // The band is as deep as the bed falls in 25 m, so on a tidal flat it stays at the water's edge
+        var shore = 0.0;
+        let edge = 1.0 - contact_h / clamp(bed_slope * 25.0, 0.12, 1.2);
+        if (edge > 0.0) {
+          let broad = sea_foam_broad(p);
+          let run = 0.5 + 0.5 * sin(edge * 5.0 + ft * 1.3 + 9.0 * broad.a);
+          let f = sea_foam(p, foam_dx, foam_dy, broad, clamp(edge * (0.55 + 0.6 * run), 0.0, 1.0));
+          shore = 0.85 * bed * f * smoothstep(0.0, 0.25, edge) * smoothstep(0.0, 0.03, contact_h);
+        }
+        // The thin collar stays on hulls and piles; its noise lies on a grid that would show on a wide shallow
+        contact_foam = max(contact_foam * 0.8 * (1.0 - bed), shore);
       }
       let foam_col = vec3<f32>(0.86, 0.89, 0.92) * (fr.sun_col.rgb * max(Ls.z, 0.0) * sh + fr.hemi_sky.rgb + dl.diff) * 0.31830988618 * 0.95;
       c = mix(c, foam_col, contact_foam);

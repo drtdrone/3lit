@@ -87,7 +87,7 @@ All scenes are built in code; no asset files are needed.
 | `streaming` | Tiles uploaded nearest first and dropped out of range (`add_group`, `remove_group`) |
 | `lod_impostor` | 6000 trees that switch to baked impostors in the distance |
 | `water_grass` | A lake and a river, with grass near the camera (`set_grass`) |
-| `open_sea` | A beach, an island, a barge in its dry hole and buoys riding the drawn waves (`set_sea`); `--view barge\|beach\|near\|sun\|high` |
+| `open_sea` | A beach, an island, a barge in its dry hole and buoys riding the drawn waves (`set_sea`); `--view barge\|beach\|shore\|near\|sun\|high` |
 | `moon` | The moon at real size and distance from the ground and up close, with a surface map you supply (`set_moon_map`; for example the public NASA SVS CGI Moon Kit maps). Headless: writes four PNGs, no `--shot` |
 | `glass_heat` | Extension shader reading the scene copy: glass refraction and heat haze |
 | `reflection_cost` | Frame time of screen-space reflections (glossy floor, water) and of the planar water mirror on one scene, against none. Headless: prints a table, `--shots <dir>` writes PNGs, no `--shot` |
