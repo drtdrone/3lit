@@ -220,6 +220,9 @@ fn vote(parts: &[crate::render::PartGpu], v: &View, now: Option<Vec4>, cand: &mu
 /// Room around the water for what its ripples read next to it, and for a camera that moved since the picture was drawn (share of the picture)
 const RIM: f32 = 0.08;
 
+/// How far off the mirrored plane water may lie and still show the picture \[m\], `far` metres from an eye `h` over the plane (`w_tol` in shader.wgsl)
+fn slack(h: f32, far: f32) -> f32 { (0.15 * h).clamp(0.05, 1.0).max((0.01 * far).min(4.0)) }
+
 /// Part of the mirrored picture (NDC x0, y0, x1, y1) that water lying in `plane` can read, `vp` being the look-up matrix. None = none in view
 fn reach(parts: &[crate::render::PartGpu], v: &View, plane: Vec4, vp: &Mat4) -> Option<[f32; 4]> {
     let frustum = crate::cull::visibility::frustum(&v.view_proj, false);
@@ -231,7 +234,8 @@ fn reach(parts: &[crate::render::PartGpu], v: &View, plane: Vec4, vp: &Mat4) -> 
             for w in &p.water {
                 let c = [(w[1], w[2]), (w[3], w[2]), (w[3], w[4]), (w[1], w[4])].map(|(x, y)| m.transform_point3(Vec3::new(x, y, w[0])));
                 // as far off the plane as the shader still mirrors, plus the rounding of the pieces' heights
-                if c.iter().all(|q| off(plane, *q).abs() > 1.25) { continue; }
+                let far = c.iter().map(|q| q.distance(v.eye)).fold(0.0, f32::max);
+                if c.iter().all(|q| off(plane, *q).abs() > slack(off(plane, v.eye), far) + 0.25) { continue; }
                 // cut by the sides of the picture and the eye plane, then take the box
                 let mut poly = [Vec4::ZERO; 12];
                 let mut n = 4;

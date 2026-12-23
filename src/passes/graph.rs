@@ -12,14 +12,22 @@ impl Pass {
 }
 
 /// Slot count: reading back GPU timestamps takes a few frames, so slots are rotated
-const TS_SLOTS: usize = 3;
+const TS_SLOTS: usize = 5;
+/// Slot states: written by a submitted frame, that frame is finished on the GPU, copy to the readback buffer recorded, waiting for the map, readable
+const FREE: u8 = 0;
+const SUBMITTED: u8 = 1;
+const DONE: u8 = 2;
+const COPIED: u8 = 3;
+const MAPPING: u8 = 4;
+const READY: u8 = 5;
 
-/// GPU timing: write two timestamps per pass boundary into three rotating slots, read them once the readback buffer is mapped (no waiting)
+/// GPU timing: write two timestamps per pass boundary into rotating slots, read them once the readback buffer is mapped (no waiting).
+/// A slot is resolved in a later frame, after the GPU has finished the one that wrote it: nothing orders a resolve in the same command
+/// buffer after the fragment work of the last passes, and on Metal it then reads their timestamps before they exist
 pub(crate) struct GpuTimer {
     qs: wgpu::QuerySet,
     resolve: wgpu::Buffer,
     read: Vec<wgpu::Buffer>,
-    /// Slot state: 0 empty, 1 waiting for map, 2 readable
     state: Vec<Arc<AtomicU8>>,
     period_ns: f32,
     /// Per slot, the passes that wrote timestamps this time (bits): unwritten entries hold stale values, so they are not read
@@ -41,7 +49,7 @@ impl GpuTimer {
     pub fn begin(&self, device: &wgpu::Device, pass: &mut [f32; NPASS], total: &mut f32) -> Option<usize> {
         let _ = device.poll(wgpu::PollType::Poll);
         for k in 0..TS_SLOTS {
-            if self.state[k].load(Ordering::Acquire) != 2 { continue; }
+            if self.state[k].load(Ordering::Acquire) != READY { continue; }
             {
                 let d = self.read[k].slice(..).get_mapped_range().expect("map readback buffer");
                 let v: &[u64] = bytemuck::cast_slice(&d);
@@ -53,9 +61,9 @@ impl GpuTimer {
                 }
                 if hi > lo { *total = (hi - lo) as f32 * self.period_ns * 1e-6; }
             }
-            self.read[k].unmap(); self.state[k].store(0, Ordering::Release);
+            self.read[k].unmap(); self.state[k].store(FREE, Ordering::Release);
         }
-        let slot = (0..TS_SLOTS).find(|&k| self.state[k].load(Ordering::Acquire) == 0);
+        let slot = (0..TS_SLOTS).find(|&k| self.state[k].load(Ordering::Acquire) == FREE);
         if let Some(k) = slot { self.ran[k].set(0); }
         slot
     }
@@ -70,23 +78,35 @@ impl GpuTimer {
         let w = self.writes(slot, p);
         wgpu::ComputePassTimestampWrites { query_set: w.query_set, beginning_of_pass_write_index: w.beginning_of_pass_write_index, end_of_pass_write_index: w.end_of_pass_write_index }
     }
-    /// Commands that copy this frame's timestamps to the readback buffer (before submit)
-    pub fn resolve(&self, enc: &mut wgpu::CommandEncoder, slot: usize) {
-        let q0 = (slot * 2 * NPASS) as u32;
-        // Resolve only passes that ran this frame: resolving unwritten queries makes Vulkan wait until values exist, which stalls the GPU (DX12 and Metal give 0)
-        // The resolve destination needs 256-byte alignment, so one entry per pass
-        let ran = self.ran[slot].get();
-        for i in 0..NPASS {
-            if ran & (1 << i) == 0 { continue; }
-            let off = ((slot * NPASS + i) * 256) as u64;
-            enc.resolve_query_set(&self.qs, q0 + 2 * i as u32..q0 + 2 * i as u32 + 2, &self.resolve, off);
-            enc.copy_buffer_to_buffer(&self.resolve, off, &self.read[slot], (i * 16) as u64, 16);
+    /// Commands that copy the timestamps of finished frames to their readback buffers (before submit)
+    pub fn resolve(&self, enc: &mut wgpu::CommandEncoder) {
+        for slot in 0..TS_SLOTS {
+            if self.state[slot].load(Ordering::Acquire) != DONE { continue; }
+            let q0 = (slot * 2 * NPASS) as u32;
+            // Resolve only passes that ran in that frame: resolving unwritten queries makes Vulkan wait until values exist, which stalls the GPU (DX12 and Metal give 0)
+            // The resolve destination needs 256-byte alignment, so one entry per pass
+            let ran = self.ran[slot].get();
+            for i in 0..NPASS {
+                if ran & (1 << i) == 0 { continue; }
+                let off = ((slot * NPASS + i) * 256) as u64;
+                enc.resolve_query_set(&self.qs, q0 + 2 * i as u32..q0 + 2 * i as u32 + 2, &self.resolve, off);
+                enc.copy_buffer_to_buffer(&self.resolve, off, &self.read[slot], (i * 16) as u64, 16);
+            }
+            self.state[slot].store(COPIED, Ordering::Release);
         }
     }
-    /// After submit: request the readback buffer map (later frames' begin reads it)
-    pub fn map(&self, slot: usize) {
-        let st = self.state[slot].clone();
-        st.store(1, Ordering::Release);
-        self.read[slot].slice(..).map_async(wgpu::MapMode::Read, move |r| st.store(if r.is_ok() { 2 } else { 0 }, Ordering::Release));
+    /// After submit: `slot` (written by the frame just submitted) waits for the GPU, and the buffers copied by it are mapped (later frames' begin reads them)
+    pub fn submitted(&self, queue: &wgpu::Queue, slot: Option<usize>) {
+        for k in 0..TS_SLOTS {
+            if self.state[k].load(Ordering::Acquire) != COPIED { continue; }
+            let st = self.state[k].clone();
+            st.store(MAPPING, Ordering::Release);
+            self.read[k].slice(..).map_async(wgpu::MapMode::Read, move |r| st.store(if r.is_ok() { READY } else { FREE }, Ordering::Release));
+        }
+        if let Some(k) = slot {
+            let st = self.state[k].clone();
+            st.store(SUBMITTED, Ordering::Release);
+            queue.on_submitted_work_done(move || st.store(DONE, Ordering::Release));
+        }
     }
 }

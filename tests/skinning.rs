@@ -3,6 +3,7 @@
 use glam::{Mat4, Quat, Vec3};
 use trilit::render::{Options, Renderer, View};
 use trilit::scene::{Env, Material, Part, Scene, Vertex};
+use trilit::world::PartDesc;
 use trilit::skin::{pack_skin_ext, Channel, ChannelPath, Clip, Interp, JointNode, Skin};
 
 const W: u32 = 160;
@@ -96,4 +97,49 @@ fn gpu_skinning_deforms_mesh_and_respects_tune_switch() {
     assert!(top_bind > 150 && top_bent < 20, "top should move away when bent");
     assert!(right_bind < 20 && right_bent > 150, "right side should fill when bent");
     assert!(top_dis > 150 && right_dis < 20, "tune.skinning=false should stay in bind pose");
+}
+
+/// Parts that come and go do not use up the joint buffer, and a range used again starts at the bind pose and follows its new owner only
+#[test]
+fn removed_parts_give_their_joints_back() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (v, i, skin, clip) = skinned_quad();
+    let bar = |x: f32| PartDesc { part: Part::new("bar", v.clone(), i.clone(), Material { base: [1.0, 0.1, 0.1, 1.0], unlit: true, double: true, ..Default::default() }, vec![Mat4::from_translation(Vec3::X * x)]), images: vec![] };
+    let mut sc = Scene::default();
+    sc.env = Some(Env { zenith: [0.0; 3], horizon: [0.0; 3], sun_disc: [0.0; 3], shadow: false, ..Env::default() });
+    let mut r = Renderer::new_headless((W, H), &Options { max_joints: 5, ..Default::default() }).expect("renderer");
+    r.set_scene(&sc);
+    assert_eq!(r.joint_stats(), (0, 5));
+    let mut bent = Vec::new();
+    skin.pose(Some(&clip), 1.0, false, &mut bent);
+    // The one that stays is bent and stands to the left
+    let stays = r.add_part(bar(-1.2)).expect("part");
+    assert!(r.set_part_skin(stays, 2));
+    r.update_joints(stays, &bent);
+    let shot = |r: &mut Renderer, tag: &str| {
+        let out = std::env::temp_dir().join(format!("trilit_skin_{tag}.png"));
+        for k in 0..3 { r.frame(Some(&view()), None, (k == 2).then_some(out.as_path())).expect("frame"); }
+        image::open(&out).expect("read shot").to_rgba8()
+    };
+    let alone = shot(&mut r, "alone");
+    let mut last = None;
+    for round in 0..20 {
+        let p = r.add_part(bar(1.2)).expect("part");
+        assert!(r.set_part_skin(p, 2), "no room in round {round}");
+        assert!(r.set_part_skin(p, 2) && r.joint_stats().0 == 4, "skinning again must not take more");
+        assert!(!r.set_part_skin(p, 4), "5 joints cannot hold 2 + 4");
+        assert_eq!(r.joint_stats().0, 4, "a refused palette must leave the old one");
+        // Bind pose at first, although the owner before bent it
+        if round == 0 || round == 19 {
+            let im = shot(&mut r, "again");
+            if let Some(f) = last.replace(im.clone()) { assert!(f == im, "the range used again does not start at the bind pose"); }
+        }
+        r.update_joints(p, &bent);
+        r.remove_part(p);
+        assert_eq!(r.joint_stats().0, 2);
+        assert!(!r.set_part_skin(p, 2), "a stale handle");
+    }
+    assert!(shot(&mut r, "after") == alone, "the part that stayed changed");
+    r.set_scene(&sc);
+    assert_eq!(r.joint_stats().0, 0);
 }

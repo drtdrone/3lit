@@ -182,3 +182,20 @@ fn a_small_pond_reflects_like_part_of_a_large_water() {
     assert!(n > 1000 && mirrored > 300);
     assert!(worst <= 2, "the pond changes by {worst} when more of the picture is drawn");
 }
+
+/// A river whose far part lies 0.3 m lower than the mirrored near part keeps the image of a wall behind it whole
+#[test]
+fn a_small_step_far_off_does_not_cut_the_image() {
+    // Wall 3 m high, 100 m off: seen from 1.5 m up its image begins 33 m off. The water from 32 m on lies `step` lower
+    let shot = |step: f32, how: How, tag: &str| {
+        let mut w = block("wall", RED, Vec3::new(-12.0, 99.0, -1.0), Vec3::new(12.0, 100.0, 3.0));
+        w.prims[0].mat.double = true;
+        let mut r = renderer(how, vec![water(Mat4::IDENTITY, [-5.0, 32.0]), water(Mat4::from_translation(Vec3::new(0.0, 0.0, -step)), [32.0, 99.0]), w]);
+        shoot(&mut r, &view(Mat4::IDENTITY, 0.0), tag)
+    };
+    let red_px = |img: &image::RgbaImage| img.pixels().filter(|p| red(p)).count();
+    let (none, flat, stepped) = (red_px(&shot(0.0, How::Off, "step_off")), red_px(&shot(0.0, How::At(0.0), "step_flat")), red_px(&shot(0.3, How::At(0.0), "step")));
+    assert!(flat > none + 200, "no image to look at: {flat} {none}");
+    let (whole, left) = ((flat - none) as f32, stepped as f32 - none as f32);
+    assert!(left > 0.8 * whole, "the image shrank from {whole} to {left} pixels");
+}

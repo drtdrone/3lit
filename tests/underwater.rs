@@ -102,3 +102,17 @@ fn nothing_changes_above_or_in_a_hull() {
     let hull = shoot(&mut r, &deep, "hull");
     assert!(mean(&dry, 200, 600, 8)[1] == mean(&hull, 200, 600, 8)[1], "water inside the hull");
 }
+
+/// The surface ends some kilometres off, a hair above the horizon: no sky shows in the gap
+#[test]
+fn no_sky_at_the_horizon() {
+    let mut r = renderer(&scene(500.0));
+    for depth in [3.0f32, 7.0, 25.0] {
+        r.set_sea(Some(&Sea { turbidity: 0.05, ..Default::default() }));
+        let img = shoot(&mut r, &look(Vec3::new(0.0, 0.0, -depth), Vec3::new(0.0, 1.0, 0.01).normalize(), Vec3::Z, 40.0), "horizon");
+        for x in [40u32, 400, 760] {
+            let lum = |y: u32| mean(&img, x, y, 0).iter().sum::<f32>();
+            for y in 300..500 { assert!(lum(y) < 1.5 * lum(y - 4).min(lum(y + 4)) + 0.02, "bright row {y} at {x}, {depth} m down"); }
+        }
+    }
+}

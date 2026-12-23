@@ -26,6 +26,7 @@ struct POut { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32>, @l
 // Sunlight reaching the particle: one tap of the near shadow cascade (a particle is small; the 3x3 filter adds nothing)
 fn sun_at(p: vec3<f32>) -> f32 {
   if (fr.sun_col.w < 0.5) { return 1.0; }
+  if (fr.rays.x > 0.5 && sun_ray(p, vec3<f32>(0.0)) <= 0.0) { return 0.0; }
   let q = fr.shadow_vp * vec4<f32>(p, 1.0);
   let uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
   if (any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) || q.z > 1.0) { return 1.0; }

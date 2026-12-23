@@ -47,9 +47,12 @@ pub(crate) struct FrameU {
     pub(crate) water_plane: [f32; 4], pub(crate) refl_vp: [[f32; 4]; 4],
     /// Open sea (`Renderer::set_sea`)
     pub(crate) sea: crate::sea::SeaU,
+    /// Mud in rivers (`Renderer::set_river_mud`): colour, how much
+    pub(crate) river_mud: [f32; 4],
     /// Camera below the water (`Renderer::set_underwater`): (light lost per metre of depth, 1 + shafts; 0 = off), (light scattered at the
     /// surface, its height), (light lost along the line of sight, height of the waves)
     pub(crate) under: [[f32; 4]; 3],
+    pub(crate) rays: [f32; 4],
 }
 /// Shadowed spot lights per frame (layers of the spot shadow maps)
 pub const SPOT_SHADOWS: usize = 4;
@@ -71,10 +74,18 @@ pub(crate) struct FrameRes { views: Vec<(u32, wgpu::TextureView)>, ext: Vec<ExtR
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct MatU { base: [f32; 4], emissive: [f32; 4], flags: [f32; 4], photo: [f32; 4], extra: [f32; 4], imp: [f32; 4], ext: [[f32; 4]; 22], dith: [f32; 4], pbr: [f32; 4], pbr_uv: [f32; 4], skin: [u32; 4], pane: [f32; 4], wire: [f32; 4] }
+/// Joint palettes of one part: `palettes` poses of `joints` matrices each from `off` on
+#[derive(Clone, Copy)]
+pub(crate) struct SkinGpu { off: u32, joints: u32, palettes: u32 }
+impl SkinGpu { fn range(&self) -> (u32, u32) { (self.off, self.joints * self.palettes) } }
+/// Places in the instance record (`PartGpu::data`) that the matrix leaves free, its bottom row being 0: the joint palette number (`m0.w`) and two
+/// values for shader extensions (`m1.w`, `m2.w`)
+const INST_PALETTE: usize = 3;
+const INST_VALUES: [usize; 2] = [7, 11];
+/// Write a matrix into an instance record and leave those values alone
+fn put_mat(d: &mut [f32; 20], m: &Mat4) { for (k, x) in m.to_cols_array().iter().enumerate() { if k != INST_PALETTE && !INST_VALUES.contains(&k) { d[k] = *x; } } }
 /// Byte offset of FrameU::shadow_vp (used to update cascade 2/3 shadow uniforms with 64 bytes instead of ~10 KB)
 const SHADOW_VP_OFF: u64 = std::mem::offset_of!(FrameU, shadow_vp) as u64;
-/// Maximum joint matrices stored in the GPU skinning palette buffer (4096 × 64 B = 256 KB)
-const MAX_JOINTS: u32 = 4096;
 
 /// sRGB and linear views of one uploaded mipmapped RGBA8 texture (zero extra GPU memory).
 #[derive(Clone)]
@@ -139,12 +150,14 @@ pub(crate) struct PartGpu {
     pub(crate) show: bool,
     /// This frame, per LOD level (main view, shadow, far shadow): (start in vis buffer, count, original buffer as is)
     pub(crate) vis: Vec<[(u32, u32, bool); VIEWS]>,
-    /// Skeletal skinning joint palette slice `(offset, count)` in `Renderer::joint_buf`, if skinned
-    pub(crate) skin: Option<(u32, u32)>,
+    /// Joint palettes in `Renderer::joint_buf`, if skinned
+    pub(crate) skin: Option<SkinGpu>,
     /// Instances grouped into grid cells for per-view culling
     pub(crate) cl: crate::cull::visibility::Clusters,
     /// Some piece casts shadows (otherwise shadow views are skipped)
     pub(crate) cast: bool,
+    /// Sun shadows by rays (rays.rs): has pieces fit for it, all its casting pieces are; its built mesh; traced now, so the sun maps leave those pieces out
+    pub(crate) ray: bool, pub(crate) ray_all: bool, pub(crate) blas: Option<wgpu::Blas>, pub(crate) rayed: bool,
     /// Flat pieces of its water surfaces (empty for other parts)
     pub(crate) water: Vec<crate::passes::water_refl::Patch>,
 }
@@ -160,7 +173,7 @@ impl PartGpu {
 /// Including small parts makes stacked layered surfaces (a guard's black band is a tube 2 mm thicker than the yellow tube) thinner than the LOD error, so the pattern changes
 
 
-pub(crate) struct Draw { pub(crate) vb: wgpu::Buffer, pub(crate) lods: Vec<(wgpu::Buffer, u32)>, pub(crate) inst: usize, pub(crate) mat: std::sync::Arc<crate::materials::Mat>, pub(crate) pipe: usize, pub(crate) cast: bool, pub(crate) show: bool, /** Per-material-kind pipeline (index in spec); if None, the shared one in pipes */ pub(crate) pso: Option<usize>,
+pub(crate) struct Draw { pub(crate) vb: wgpu::Buffer, pub(crate) lods: Vec<(wgpu::Buffer, u32)>, pub(crate) inst: usize, pub(crate) mat: std::sync::Arc<crate::materials::Mat>, pub(crate) pipe: usize, pub(crate) cast: bool, /** Casts and is solid (no holes, not turned to the viewer): may go to the rays */ pub(crate) ray: bool, pub(crate) show: bool, /** Per-material-kind pipeline (index in spec); if None, the shared one in pipes */ pub(crate) pso: Option<usize>,
     /// Screen-door range written to the material, and whether the dithered pipeline variant is used (then `mat` belongs to this draw alone)
     pub(crate) dr: [f32; 2], pub(crate) dith: bool,
     /// Blends in display space (Material::display): drawn in the display pass, not in blend_order
@@ -221,6 +234,8 @@ pub struct Renderer {
     frame_bgl: wgpu::BindGroupLayout,
     /// Cell group streaming (groups.rs), fallback 1×1 textures (sRGB white, linear white, flat tangent normal)
     groups: groups::Groups, white: wgpu::TextureView, white_lin: wgpu::TextureView, flat_nrm: wgpu::TextureView,
+    /// Tile of wind ripples (`sea::ripples`), made with the first lake
+    ripples: Option<wgpu::TextureView>,
     mipgen: crate::passes::mip::MipGen,
     /// Shader extension: resource layout, how blend passes draw, renderer + extension WGSL (grass shader is appended too)
     ext_bind: Vec<crate::ext::ExtBinding>, ext_blend: Vec<u8>, shader_src: String,
@@ -229,7 +244,7 @@ pub struct Renderer {
     uploads: crate::uploads::Uploads,
     /// Shared pipelines (14: kind × outdoor/indoor, then the two alpha-cut depth pre-pass ones), built on first use: under DX12 FXC
     /// each takes seconds, and with per-material pipelines on most maps need only the alpha-cut ones
-    /// `spec`: per-material-kind pipelines (MODE and GROUND fixed), `spec_of`: (pipe index, kind, ground) → index in it.
+    /// `spec`: per-material-kind pipelines (MODE and GROUND fixed), `spec_of`: key → index in it.
     /// `dpipes`, `dspec`: dithered variants (DITHER = 1) of both, built on first use by set_group_dither.
     /// `disp_pipes`: display-space variants (DISPLAY = 1, non-sRGB target) of blended and additive pipelines: [blend, add] outdoor, then indoor; built on first use
     dry: crate::wet::PipeSet,
@@ -237,6 +252,8 @@ pub struct Renderer {
     wet: crate::wet::Wet, pipe_ids: Vec<PipeId>,
     kit: PipeKit,
     spec_of: crate::wet::SpecOf,
+    /// The extension leaves the part coordinates of standard materials alone (ext::lean)
+    ext_lean: bool,
     /// (pipe, pso) pairs that newly need a dithered variant (scratch, kept to avoid allocation)
     dith_need: Vec<(usize, Option<usize>)>,
     shadow_pipe: wgpu::RenderPipeline,
@@ -250,6 +267,8 @@ pub struct Renderer {
     /// Scene copy bind group layout (group 2 of the scene pipeline), copy enabled (set_scene_copy, NATIVE_GRAB)
     grab_bgl: wgpu::BindGroupLayout,
     grab: bool,
+    /// Ray-traced sun shadows, if the device was opened for them
+    rays: Option<crate::rays::Rays>,
     scene: Option<SceneGpu>,
     ov: crate::overlay::Painter,
     detail: bool,
@@ -273,6 +292,8 @@ pub struct Renderer {
     probe_auto: bool,
     /// Glow channel gains (set_glow_gain), kept across scenes
     glow: [[f32; 4]; 4],
+    /// Mud in rivers (`set_river_mud`)
+    river_mud: [f32; 4],
     refl: crate::scene::Reflections,
     /// Optional water surface height [m] for shoreline/piling/rock wetness darkening & gloss (`set_wetness_level`)
     wetness: Option<f32>,
@@ -282,13 +303,15 @@ pub struct Renderer {
     refl_dummy_v: wgpu::TextureView,
     /// Moon surface map (`set_moon_map`): texture, view (binding 30) and 1 / mean brightness (0 = none)
     moon_tex: wgpu::Texture, moon_view: wgpu::TextureView, moon_scale: f32,
+    /// Still water next to the sea (`Sea::mask`, binding 32)
+    sea_grids: crate::sea::Grids,
     dummy_scene_bg: wgpu::BindGroup,
     /// Spot shadow pass: pipeline, per-tile camera buffer (256-byte slots, dynamic offset) and its bind group; spot_req = some light asks for shadows
     spot_pipe: wgpu::RenderPipeline, spot_opaque_pipe: wgpu::RenderPipeline, spot_buf: wgpu::Buffer, spot_bg: wgpu::BindGroup, spot_req: bool,
     /// Clustered Forward+ compute light culling pass and cluster tables (bound at group 0 bindings 21-22)
     light_culler: crate::passes::lights::LightCuller,
     /// Skeletal skinning joint matrix palette (bound at group 0 binding 23 in vertex stage)
-    joint_buf: wgpu::Buffer, joint_used: u32,
+    joint_buf: wgpu::Buffer, joints: crate::joints::JointPool,
     /// Alpha-cut material depth pre-pass
     cut_pre: bool,
     px_cull: bool,
@@ -374,28 +397,30 @@ impl PipeKit { pub(crate) fn wet(&self) -> Self { Self { wet: true, ..self.clone
 
 /// k: 0..6 outdoor variants, 6..12 indoor variants (same order), 12 = alpha-cut material depth pre-pass (no color), 13 = color only for pixels equal to that depth (outdoor).
 /// consts: shader pipeline constants (MODE and GROUND = fixed material kind; empty reads material values at runtime)
-fn spec_consts(key: (usize, i32, i32)) -> [(&'static str, f64); 2] {
+/// (pipe index, MODE, GROUND, lean: the vertex shader hands over no part coordinates and image offset)
+pub(crate) type SpecKey = (usize, i32, i32, bool);
+fn spec_consts(key: SpecKey) -> [(&'static str, f64); 2] {
     [("MODE", key.1 as f64), ("GROUND", key.2 as f64)]
 }
-/// A scene pipeline built on demand. Key = (kind, MODE, GROUND) as in Renderer::spec_key. Spec sorts before FadeSpec, which needs its index
+/// A scene pipeline built on demand. Key as in Renderer::spec_key. Spec sorts before FadeSpec, which needs its index
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum PipeId {
     /// Compiled per material kind, or shared (the k of make_pipe)
-    Spec((usize, i32, i32)), Base(usize),
+    Spec(SpecKey), Base(usize),
     /// Draws in display space (blended, added; indoors + 6)
     Display(usize),
     /// Screen-door variants of Spec and Base (set_group_dither)
-    FadeSpec((usize, i32, i32)), FadeBase(usize),
+    FadeSpec(SpecKey), FadeBase(usize),
 }
 impl PipeId {
     pub(crate) fn make(self, device: &wgpu::Device, kit: &PipeKit) -> wgpu::RenderPipeline {
         const ON: (&str, f64) = ("DITHER", 1.0);
         match self {
-            PipeId::Spec(k) => make_pipe(device, kit, k.0, &spec_consts(k)),
-            PipeId::Base(k) => make_pipe(device, kit, k, &[]),
-            PipeId::Display(k) => make_pipe(device, &PipeKit { format: kit.format.remove_srgb_suffix(), ..kit.clone() }, k, &[("DISPLAY", 1.0)]),
-            PipeId::FadeSpec(k) => { let c = spec_consts(k); make_pipe(device, kit, k.0, &[c[0], c[1], ON]) }
-            PipeId::FadeBase(k) => make_pipe(device, kit, k, &[ON]),
+            PipeId::Spec(k) => make_pipe(device, kit, k.0, k.3, &spec_consts(k)),
+            PipeId::Base(k) => make_pipe(device, kit, k, false, &[]),
+            PipeId::Display(k) => make_pipe(device, &PipeKit { format: kit.format.remove_srgb_suffix(), ..kit.clone() }, k, false, &[("DISPLAY", 1.0)]),
+            PipeId::FadeSpec(k) => { let c = spec_consts(k); make_pipe(device, kit, k.0, k.3, &[c[0], c[1], ON]) }
+            PipeId::FadeBase(k) => make_pipe(device, kit, k, false, &[ON]),
         }
     }
     /// Build all at once, a thread each. `step` is called after each one
@@ -433,7 +458,7 @@ pub(crate) fn make_sky(device: &wgpu::Device, kit: &PipeKit) -> wgpu::RenderPipe
         multisample: wgpu::MultisampleState { count: kit.msaa, ..Default::default() }, multiview_mask: None, cache: None,
     })
 }
-fn make_pipe(device: &wgpu::Device, kit: &PipeKit, k: usize, consts: &[(&str, f64)]) -> wgpu::RenderPipeline {
+fn make_pipe(device: &wgpu::Device, kit: &PipeKit, k: usize, lean: bool, consts: &[(&str, f64)]) -> wgpu::RenderPipeline {
     let consts = &[consts, &[("WET", kit.wet as i32 as f64)]].concat()[..];
     let vbl = [
             Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 7 => Float32x4, 9 => Float32x4] }),
@@ -459,8 +484,8 @@ fn make_pipe(device: &wgpu::Device, kit: &PipeKit, k: usize, consts: &[(&str, f6
             let blend = match kind { P_BLEND => Some(wgpu::BlendState::ALPHA_BLENDING), P_ADD => Some(wgpu::BlendState { color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add }, alpha: wgpu::BlendComponent::OVER }), _ => None };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(["opaque", "double", "cut", "decal", "blend", "add"][kind]), layout: Some(&kit.layout),
-                vertex: wgpu::VertexState { module: &kit.shader, entry_point: Some(if indoor { "vs_in" } else { "vs" }), compilation_options: wgpu::PipelineCompilationOptions { constants: consts, zero_initialize_workgroup_memory: true }, buffers: &vbl },
-                fragment: Some(wgpu::FragmentState { module: &kit.shader, entry_point: Some(match (indoor, kind == P_CUT, a2c) { (false, false, _) => "fs", (false, true, false) => "fs_cut", (false, true, true) => "fs_a2c", (true, false, _) => "fs_in", (true, true, false) => "fs_in_cut", (true, true, true) => "fs_in_a2c" }), compilation_options: wgpu::PipelineCompilationOptions { constants: consts, zero_initialize_workgroup_memory: true },
+                vertex: wgpu::VertexState { module: &kit.shader, entry_point: Some(match (indoor, lean) { (false, false) => "vs", (false, true) => "vs_lean", (true, false) => "vs_in", (true, true) => "vs_in_lean" }), compilation_options: wgpu::PipelineCompilationOptions { constants: consts, zero_initialize_workgroup_memory: true }, buffers: &vbl },
+                fragment: Some(wgpu::FragmentState { module: &kit.shader, entry_point: Some(match (indoor, kind == P_CUT, a2c) { (false, false, _) if lean => "fs_lean", (true, false, _) if lean => "fs_in_lean", (false, false, _) => "fs", (false, true, false) => "fs_cut", (false, true, true) => "fs_a2c", (true, false, _) => "fs_in", (true, true, false) => "fs_in_cut", (true, true, true) => "fs_in_a2c" }), compilation_options: wgpu::PipelineCompilationOptions { constants: consts, zero_initialize_workgroup_memory: true },
                     targets: &[Some(wgpu::ColorTargetState { format: kit.format, blend, write_mask: wgpu::ColorWrites::ALL })] }),
                 primitive: wgpu::PrimitiveState { cull_mode: if kind == P_OPAQUE || kind == P_DECAL { Some(wgpu::Face::Back) } else { None }, ..Default::default() },
                 // Reverse-Z (near 1, infinity 0). Decal: biased forward like polygon offset (+ direction because of reverse-Z)
@@ -681,7 +706,7 @@ impl Renderer {
     pub fn new_window(window: Arc<Window>, opt: &Options) -> Result<Self, crate::Error> {
         let instance = crate::backend::gpu::instance(opt.backends);
         let surface = instance.create_surface(window.clone()).map_err(|source| crate::Error::Surface { backends: opt.backends, source })?;
-        let (adapter, device, queue) = crate::backend::gpu::open(&instance, Some(&surface), opt.exit_on_gpu_error)?;
+        let (adapter, device, queue) = crate::backend::gpu::open(&instance, Some(&surface), opt.exit_on_gpu_error, opt.tune.ray_shadows)?;
         let (wt, tinfo) = WindowTarget::new(surface, window, &adapter, &device, opt.vsync, opt.max_latency, opt.tune.uncapped, opt.tune.late_acquire);
         Self::build(adapter, device, queue, Target::Window(wt), tinfo, opt, None, None)
     }
@@ -696,7 +721,7 @@ impl Renderer {
         let o2 = opt.clone();
         std::thread::Builder::new().name("renderer-open".into()).spawn(move || {
             let r = (|| {
-                let (adapter, device, queue) = crate::backend::gpu::open(&instance, Some(&surface), opt.exit_on_gpu_error)?;
+                let (adapter, device, queue) = crate::backend::gpu::open(&instance, Some(&surface), opt.exit_on_gpu_error, opt.tune.ray_shadows)?;
                 let (wt, tinfo) = WindowTarget::new(surface, window, &adapter, &device, o2.vsync, o2.max_latency, o2.tune.uncapped, o2.tune.late_acquire);
                 let ov = crate::overlay::Painter::new(&device, wt.format());
                 Ok(Opened { adapter, device, queue, wt, tinfo, ov })
@@ -708,7 +733,7 @@ impl Renderer {
     /// Windowless renderer (regression tests, sensor images). Size = pixels, device scale 1. Capture via frame's shot
     pub fn new_headless(size: (u32, u32), opt: &Options) -> Result<Self, crate::Error> {
         let instance = crate::backend::gpu::instance(opt.backends);
-        let (adapter, device, queue) = crate::backend::gpu::open(&instance, None, opt.exit_on_gpu_error)?;
+        let (adapter, device, queue) = crate::backend::gpu::open(&instance, None, opt.exit_on_gpu_error, opt.tune.ray_shadows)?;
         let ht = HeadlessTarget::new(&device, size);
         Self::build(adapter, device, queue, Target::Headless(ht), "headless".into(), opt, None, None)
     }
@@ -732,7 +757,9 @@ impl Renderer {
         let info = format!("{} ({:?}), {tinfo}, quality {} (MSAA {msaa}, shadow {}){}", ai.name, ai.backend, quality.name, quality.shadow,
             if ai.backend == wgpu::Backend::Dx12 { format!(", shaders {}", crate::backend::gpu::dx12_compiler_hint()) } else { String::new() });
 
+        let rays = crate::rays::Rays::new(&device, &queue);
         let shader_src = crate::ext::source(opt.ext.as_ref());
+        let shader_src = if rays.is_some() { crate::rays::source(shader_src) } else { shader_src };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("shader"), source: wgpu::ShaderSource::Wgsl({ let mut w = shader_src.clone(); for (a, b) in &opt.diag.wgsl_patches { assert!(w.contains(a.as_str()), "wgsl patch target not found: {a}"); w = w.replacen(a.as_str(), b, 1); } w.into() }) });
         let fv = wgpu::ShaderStages::FRAGMENT;
         let tex_entry = |b, dim| wgpu::BindGroupLayoutEntry { binding: b, visibility: fv, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: dim, multisampled: false }, count: None };
@@ -758,9 +785,17 @@ impl Renderer {
             wgpu::BindGroupLayoutEntry { binding: 29, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
             // Moon surface map: colour and slope layers
             tex_entry(30, wgpu::TextureViewDimension::D2Array),
+            // Distances to the open sea (Sea::mask), also read by the waves in the vertex stage
+            wgpu::BindGroupLayoutEntry { binding: 32, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+            // Wave height from place to place and the bent swell (Sea::field, Sea::bend)
+            wgpu::BindGroupLayoutEntry { binding: 33, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+            wgpu::BindGroupLayoutEntry { binding: 34, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+            wgpu::BindGroupLayoutEntry { binding: 37, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+            // Net of foam (Sea::trails)
+            tex_entry(36, wgpu::TextureViewDimension::D2),
             // Spot light shadow maps and the detail map
             wgpu::BindGroupLayoutEntry { binding: 31, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }, count: None },
-            ].into_iter().chain(ext_bind.iter().enumerate().map(|(k, b)| { let n = crate::ext::EXT_BINDING0 + k as u32; match b {
+            ].into_iter().chain(rays.is_some().then_some(wgpu::BindGroupLayoutEntry { binding: crate::rays::BINDING, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::AccelerationStructure { vertex_return: false }, count: None })).chain(ext_bind.iter().enumerate().map(|(k, b)| { let n = crate::ext::EXT_BINDING0 + k as u32; match b {
                 crate::ext::ExtBinding::Uniform { .. } => ubo_entry(n, fv), crate::ext::ExtBinding::Texture { filterable: true } => tex_entry(n, wgpu::TextureViewDimension::D2),
                 crate::ext::ExtBinding::Texture { filterable: false } => raw_entry(n) } })).collect::<Vec<_>>() });
         let mat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("mat"), entries: &[
@@ -829,7 +864,8 @@ impl Renderer {
             depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::LessEqual), stencil: Default::default(), bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 } }),
             multisample: Default::default(), multiview_mask: None, cache: None,
         });
-        let id_joints = vec![Mat4::IDENTITY.to_cols_array_2d(); MAX_JOINTS as usize];
+        let max_joints = (opt.max_joints.max(1) as u64).min(device.limits().max_storage_buffer_binding_size as u64 / 64) as u32;
+        let id_joints = vec![Mat4::IDENTITY.to_cols_array_2d(); max_joints as usize];
         let joint_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("joints"), contents: bytemuck::cast_slice(&id_joints), usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST });
         let spot_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("spot-shadow"), size: 256 * (SPOT_SHADOWS + 1) as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let spot_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &spot_bgl, entries: &[
@@ -869,6 +905,7 @@ impl Renderer {
         let flat_nrm = mk_1x1("flat-nrm", wgpu::TextureFormat::Rgba8Unorm, &[128, 128, 255, 255]);
         let refl_dummy_v = mk_1x1("refl-dummy", wgpu::TextureFormat::Rgba8Unorm, &[0, 0, 0, 0]);
         let (moon_tex, moon_view, moon_scale) = crate::moonmap::upload(&device, &queue, None);
+        let sea_grids = crate::sea::Grids::new(&device, &queue);
         let dummy_dep_v = device.create_texture(&wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some("dep-dummy"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: DEPTH, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }).create_view(&Default::default());
         let dummy_scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("scene-dummy"), layout: &grab_bgl, entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&refl_dummy_v) },
@@ -877,8 +914,8 @@ impl Renderer {
         let mut post = crate::passes::post::PostPass::new(&device, &queue, format, DEPTH);
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.half_res_scene_copy, opt.tune.post.active(), &mut post, &refl_dummy_v);
-        Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, mats: Default::default(), uploads: Default::default(), dry: crate::wet::PipeSet { pipes, spec: vec![], dpipes: (0..14).map(|_| None).collect(), dspec: vec![], disp_pipes: Default::default(), sky: sky_pipe }, wet: Default::default(), pipe_ids: vec![], kit, spec_of: Default::default(), dith_need: Vec::new(), shadow_pipe, shadow_opaque_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, shadow_detail: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, probe_auto: false, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, moon_tex, moon_view, moon_scale, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, sh_clock: None, sh_dt: 0.0, sh_age: [0; 2], inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, hist_vp: None, sea: None, under: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, screens: Default::default(), scale, dpr, rsize })
+        Ok(Self { rays, mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ripples: None, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_lean: crate::ext::lean(opt.ext.as_ref()), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, mats: Default::default(), uploads: Default::default(), dry: crate::wet::PipeSet { pipes, spec: vec![], dpipes: (0..14).map(|_| None).collect(), dspec: vec![], disp_pipes: Default::default(), sky: sky_pipe }, wet: Default::default(), pipe_ids: vec![], kit, spec_of: Default::default(), dith_need: Vec::new(), shadow_pipe, shadow_opaque_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
+            clear: [0.01, 0.01, 0.012], river_mud: [0.0; 4], sea_grids, shadow_ground: None, shadow_detail: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, probe_auto: false, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, moon_tex, moon_view, moon_scale, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joints: crate::joints::JointPool::new(max_joints), auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, sh_clock: None, sh_dt: 0.0, sh_age: [0; 2], inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, hist_vp: None, sea: None, under: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, screens: Default::default(), scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -1005,6 +1042,7 @@ impl Renderer {
         let mut fu: FrameU = bytemuck::Zeroable::zeroed();
         fu.view_proj = Mat4::IDENTITY.to_cols_array_2d();
         fu.glow = self.glow;
+        fu.river_mud = self.river_mud;
         // Indoor baked lighting (outdoor scenes get a 1-cell empty texture)
         let (floor_v, vola_v, volb_v, det_v, meta_v, idx_v) = if let Some(b) = &scene.bake {
             fu.floor0 = b.f0; fu.vol0 = [b.v0[0], b.v0[1], b.v0[2], 0.0]; fu.vols = [b.vs[0], b.vs[1], b.vs[2], 0.0]; fu.lamp = [b.lamp_rgb[0], b.lamp_rgb[1], b.lamp_rgb[2], 0.0];
@@ -1144,7 +1182,7 @@ impl Renderer {
         let views = if self.spot_req { VIEWS } else { VIEWS_NO_SPOT };
         let vis_buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("vis"), size: (total.max(1) * views * 80) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let scratch = Vec::with_capacity(total * views);
-        self.joint_used = 0;
+        self.joints.clear();
         self.fix.rev = u64::MAX;
         self.probes.rev = u64::MAX;
         self.probes.reset();
@@ -1153,7 +1191,7 @@ impl Renderer {
         self.rebuild_frame_bgs();
         for (si, sk) in &scene.skins {
             if let Some(&gi) = gpu_of.get(*si).filter(|&&i| i != usize::MAX) {
-                self.attach_skin_idx(gi, sk.joints.len());
+                self.attach_skin_idx(gi, sk.joints.len(), 1);
             }
         }
         t0.elapsed().as_secs_f64() * 1e3
@@ -1164,10 +1202,14 @@ impl Renderer {
     fn pipe_of(&self, m: &crate::scene::Material) -> usize {
         if m.add { P_ADD } else if (m.blend || self.ext_blend.contains(&m.mode)) && self.tune.blend { P_BLEND } else if m.decal { P_DECAL } else if m.cut > 0.0 { P_CUT } else if m.double { P_DOUBLE } else { P_OPAQUE }
     }
-    /// Key of a pipeline compiled separately per material kind (pipeline order, MODE, GROUND). None (shared) for alpha-cut materials and NATIVE_NOSPEC
-    fn spec_key(&self, m: &crate::scene::Material, outdoor: bool) -> Option<(usize, i32, i32)> {
+    /// Nothing reads the part coordinates and the image offset of this material: they need not be handed from the vertex to the fragment shader
+    fn lean(&self, m: &crate::scene::Material) -> bool {
+        self.ext_lean && matches!(m.mode, 0 | 3) && m.ground_kind() < 2 && m.photo.is_none() && !m.has_tangent
+    }
+    /// Key of a pipeline compiled separately per material kind. None (shared) for alpha-cut materials and NATIVE_NOSPEC
+    fn spec_key(&self, m: &crate::scene::Material, outdoor: bool) -> Option<SpecKey> {
         let pipe = self.pipe_of(m);
-        (pipe != P_CUT && self.tune.material_pipelines).then(|| (pipe + if outdoor { 0 } else { 6 }, m.mode as i32, m.ground as i32))
+        (pipe != P_CUT && self.tune.material_pipelines).then(|| (pipe + if outdoor { 0 } else { 6 }, m.mode as i32, m.ground_kind() as i32, self.lean(m)))
     }
     /// Shared pipelines a material draws with when it has no per-material pipeline (kind with the indoor offset, plus the
     /// alpha-cut depth pre-pass pair)
@@ -1238,7 +1280,7 @@ impl Renderer {
         if part.instances.is_empty() { return None; }
         let lod_on = self.tune.lod;
         let data: Vec<[f32; 20]> = part.instances.iter().enumerate().map(|(i, m)| {
-            let mut a = [0f32; 20]; a[..16].copy_from_slice(&m.to_cols_array());
+            let mut a = [0f32; 20]; put_mat(&mut a, m);
             let c = part.icol.as_ref().map(|c| c[i]).unwrap_or([1.0; 3]); a[16] = c[0]; a[17] = c[1]; a[18] = c[2]; a[19] = 1.0; a
         }).collect();
         // Bounding sphere in part space (center of the vertex box of all pieces, out to the farthest vertex)
@@ -1269,7 +1311,7 @@ impl Renderer {
         let nlev = lod_err.len();
         let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(&part.name), contents: bytemuck::cast_slice(&data), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST });
         let n = data.len() as u32;
-        let mut pg = PartGpu { sea: part.prims.iter().any(|p| p.mat.mode == 5 && p.mat.ground), water: crate::passes::water_refl::patches(part), moving: false, gen: self.next_gen(), name: part.name.clone(), lsph: [c.x, c.y, c.z, r], half, buf, data, sph, scl, base: part.instances.clone(), lod_err, lod_shape, lod_tris, lv: vec![0; n as usize], keys: Vec::with_capacity(n as usize), blend: false, far: 0.0, dith: DITH_ALL, show: false, vis: vec![[(0, n, true); VIEWS]; nlev], skin: None, cl: crate::cull::visibility::Clusters::default(), cast: true };
+        let mut pg = PartGpu { ray: false, ray_all: false, blas: None, rayed: false, sea: part.prims.iter().any(|p| p.mat.mode == 5 && p.mat.ground), water: crate::passes::water_refl::patches(part), moving: false, gen: self.next_gen(), name: part.name.clone(), lsph: [c.x, c.y, c.z, r], half, buf, data, sph, scl, base: part.instances.clone(), lod_err, lod_shape, lod_tris, lv: vec![0; n as usize], keys: Vec::with_capacity(n as usize), blend: false, far: 0.0, dith: DITH_ALL, show: false, vis: vec![[(0, n, true); VIEWS]; nlev], skin: None, cl: crate::cull::visibility::Clusters::default(), cast: true };
         let mut draws = Vec::new();
         for p in &part.prims {
             let pk = part.prims.iter().position(|q| std::ptr::eq(q, p)).unwrap();
@@ -1281,8 +1323,9 @@ impl Renderer {
                 let n = std::iter::once(p.idx.len()).chain(prim_lods[pk].iter().map(|i| i.len()));
                 (vb, ibs.into_iter().zip(n).map(|(b, n)| (b, n as u32)).collect())
             } else {
-            let vb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(vs), usage: wgpu::BufferUsages::VERTEX });
-            let mk_ib = |idx: &[u32]| (self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(idx), usage: wgpu::BufferUsages::INDEX }), idx.len() as u32);
+            let more = crate::rays::input(self.rays.is_some());
+            let vb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(vs), usage: wgpu::BufferUsages::VERTEX | more });
+            let mk_ib = |idx: &[u32]| (self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(idx), usage: wgpu::BufferUsages::INDEX | more }), idx.len() as u32);
             let mut lods = vec![mk_ib(i0)];
             for ix in &prim_lods[pk] { lods.push(mk_ib(ix)); }
             (vb, lods)
@@ -1314,11 +1357,13 @@ impl Renderer {
                 pbr_flags,
             ];
             let pbr_uv = if m.pbr_uv[2] == 0.0 && m.pbr_uv[3] == 0.0 { [m.pbr_uv[0], m.pbr_uv[1], 1.0, 1.0] } else { m.pbr_uv };
-            let mu = MatU { base: m.base, emissive: [m.emissive[0], m.emissive[1], m.emissive[2], m.metal], flags: [mode, size, gain, m.cut], photo: [turn, vary, m.unlit as u8 as f32, m.ground as u8 as f32], extra: [layer_pull(m.layer), m.mode as f32, m.swap[0], m.swap[1]], imp: if m.mode == 0 { [m.imp[0], m.imp[1], (m.no_receive as u8 | (m.billboard as u8) << 1) as f32, m.imp[3]] } else { m.imp }, ext: m.ext, dith: [0.0, 1.0, 0.0, 0.0], pbr, pbr_uv, skin: [0; 4], pane: [m.panes.size[0], m.panes.size[1], m.panes.tilt, m.panes.bow], wire: [m.wire.pitch[0], m.wire.pitch[1], m.wire.width, m.glow_ch.min(GLOW_CHANNELS as u8 - 1) as f32] };
+            let mu = MatU { base: m.base, emissive: [m.emissive[0], m.emissive[1], m.emissive[2], m.metal], flags: [mode, size, gain, m.cut], photo: [turn, vary, m.unlit as u8 as f32, m.ground_kind() as f32], extra: [layer_pull(m.layer), m.mode as f32, m.swap[0], m.swap[1]], imp: if m.mode == 0 { [m.imp[0], m.imp[1], (m.no_receive as u8 | (m.billboard as u8) << 1) as f32, m.imp[3]] } else { m.imp }, ext: m.ext, dith: [0.0, 1.0, 0.0, 0.0], pbr, pbr_uv, skin: [0; 4], pane: [m.panes.size[0], m.panes.size[1], m.panes.tilt, m.panes.bow], wire: [m.wire.pitch[0], m.wire.pitch[1], m.wire.width, m.glow_ch.min(GLOW_CHANNELS as u8 - 1) as f32] };
+            if m.is_lake() && self.ripples.is_none() { let t = crate::sea::ripples(); self.ripples = Some(self.mipped_views(t.w, t.h, &t.rgba).lin); }
             let mat = {
                 let tvw = scr_col.or(m.image.or(m.photo.as_ref().map(|p| p.image)).and_then(|i| img_views.get(i)).map(|v| &v.srgb)).unwrap_or(&self.white);
                 // a tree impostor keeps its baked normals in the linear view of its image
                 let nrm_v = m.normal_map.or(m.image.filter(|_| m.mode == 4)).and_then(|i| img_views.get(i)).map(|v| &v.lin).unwrap_or(&self.flat_nrm);
+                let nrm_v = self.ripples.as_ref().filter(|_| m.is_lake()).unwrap_or(nrm_v);
                 let mr_v = m.mr_map.and_then(|i| img_views.get(i)).map(|v| &v.lin).unwrap_or(&self.white_lin);
                 let ao_v = m.ao_map.and_then(|i| img_views.get(i)).map(|v| &v.lin).unwrap_or(&self.white_lin);
                 let emi_v = scr_emi.or(m.emissive_map.and_then(|i| img_views.get(i)).map(|v| &v.srgb)).unwrap_or(&self.white);
@@ -1332,9 +1377,11 @@ impl Renderer {
             // Alpha-cut materials share the two depth pre-pass pipelines. Others use pipelines compiled per material kind (disabled with NATIVE_NOSPEC)
             let pso = self.spec_key(m, outdoor).map(|key| { self.ensure(PipeId::Spec(key)); self.spec_of[&key] });
             for k in self.base_keys(m, outdoor) { if k < self.dry.pipes.len() { self.ensure(PipeId::Base(k)); } }
-            draws.push(Draw { vb, lods, inst: usize::MAX, mat, pipe, cast, show: !m.shadow_only, pso, dr: DITH_ALL, dith: false, disp });
+            let n0 = lods[0].1;
+            draws.push(Draw { vb, lods, inst: usize::MAX, mat, pipe, cast, ray: cast && pipe != P_CUT && m.billboard as u8 == 0 && n0 >= 3, show: !m.shadow_only, pso, dr: DITH_ALL, dith: false, disp });
         }
         pg.cast = draws.iter().any(|d| d.cast);
+        pg.ray = draws.iter().any(|d| d.ray); pg.ray_all = draws.iter().all(|d| d.ray || !d.cast);
         pg.cl = crate::cull::visibility::Clusters::new(&pg.sph, &pg.scl);
         Some((pg, draws))
     }
@@ -1357,7 +1404,13 @@ impl Renderer {
             wgpu::BindGroupEntry { binding: 28, resource: tv(&self.probes.view) },
             wgpu::BindGroupEntry { binding: 29, resource: self.probes.buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 30, resource: tv(&self.moon_view) },
+            wgpu::BindGroupEntry { binding: 32, resource: tv(&self.sea_grids.mask) },
+            wgpu::BindGroupEntry { binding: 33, resource: tv(&self.sea_grids.field) },
+            wgpu::BindGroupEntry { binding: 34, resource: tv(&self.sea_grids.bend) },
+            wgpu::BindGroupEntry { binding: 37, resource: tv(&self.sea_grids.rocks) },
+            wgpu::BindGroupEntry { binding: 36, resource: tv(self.sea_grids.net.as_ref().unwrap_or(&self.sea_grids.none)) },
         ]);
+        if let Some(r) = &self.rays { e.push(wgpu::BindGroupEntry { binding: crate::rays::BINDING, resource: r.tlas.as_binding() }); }
         e.extend(res.ext.iter().enumerate().map(|(k, r)| wgpu::BindGroupEntry { binding: crate::ext::EXT_BINDING0 + k as u32, resource: match r { ExtRes::Buf(b) => b.as_entire_binding(), ExtRes::Tex(t) => tv(t) } }));
         self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("frame"), layout: &self.frame_bgl, entries: &e })
     }
@@ -1405,23 +1458,36 @@ impl Renderer {
     /// Remove a part: drop its draws and free the slot (generation 0). Stale handles change nothing
     pub fn remove_part(&mut self, id: PartId) {
         let Some(sc) = self.scene.as_mut() else { return };
-        if Self::drop_part(sc, id) { Self::reorder(sc); sc.rev += 1; }
+        if Self::drop_part(sc, &mut self.joints, id) { Self::reorder(sc); sc.rev += 1; }
     }
-    /// Attach a skeletal skinning joint palette of `joint_count` bones to an uploaded part (initialised to identity).
-    /// Returns `false` if the handle is stale, `joint_count == 0`, or the joint palette is full.
-    pub fn set_part_skin(&mut self, id: PartId, joint_count: usize) -> bool {
+    /// Attach a skeletal skinning joint palette of `joint_count` bones to an uploaded part (initialised to identity). All its instances share the pose.
+    /// A part that already has a palette swaps it for the new one. Removing the part gives its joints back.
+    /// Returns `false` and changes nothing if the handle is stale, `joint_count == 0`, or no gap in the joint buffer (`Options::max_joints`) is long enough.
+    pub fn set_part_skin(&mut self, id: PartId, joint_count: usize) -> bool { self.set_part_palettes(id, joint_count, 1) }
+    /// As `set_part_skin`, with `palettes` poses of `joint_count` bones each (`joint_count * palettes` joints of the buffer). Every instance starts with
+    /// pose 0; `update_instance_palettes` chooses another, `update_joints_of` sets a pose. Any number of instances may share a pose
+    pub fn set_part_palettes(&mut self, id: PartId, joint_count: usize, palettes: usize) -> bool {
         let valid = self.scene.as_ref().and_then(|s| s.parts.get(id.idx as usize)).is_some_and(|p| p.gen == id.gen && id.gen != 0);
         if !valid { return false; }
-        self.attach_skin_idx(id.idx as usize, joint_count)
+        self.attach_skin_idx(id.idx as usize, joint_count, palettes)
     }
-    fn attach_skin_idx(&mut self, idx: usize, joint_count: usize) -> bool {
+    fn attach_skin_idx(&mut self, idx: usize, joint_count: usize, palettes: usize) -> bool {
         let Some(sc) = self.scene.as_mut() else { return false };
+        let Some(total) = joint_count.checked_mul(palettes).and_then(|n| u32::try_from(n).ok()) else { return false };
+        if total == 0 { return false; }
+        let off = match sc.parts[idx].skin {
+            Some(s) if s.range().1 == total => s.off,
+            old => {
+                let Some(o) = self.joints.take(total) else { return false };
+                if let Some(s) = old { self.joints.give(s.range()); }
+                o
+            }
+        };
         let count = joint_count as u32;
-        if count == 0 || self.joint_used.saturating_add(count) > MAX_JOINTS { return false; }
-        let off = self.joint_used;
-        self.joint_used += count;
-        sc.parts[idx].skin = Some((off, count));
-        let ids = vec![Mat4::IDENTITY.to_cols_array_2d(); joint_count];
+        let p = &mut sc.parts[idx];
+        p.skin = Some(SkinGpu { off, joints: count, palettes: palettes as u32 });
+        for d in &mut p.data { d[INST_PALETTE] = 0.0; }
+        let ids = vec![Mat4::IDENTITY.to_cols_array_2d(); total as usize];
         self.queue.write_buffer(&self.joint_buf, off as u64 * 64, bytemuck::cast_slice(&ids));
         let skin_u = if self.tune.skinning { [off + 1, count, 0, 0] } else { [0; 4] };
         for d in sc.draws.iter_mut().filter(|d| d.inst == idx) {
@@ -1431,31 +1497,54 @@ impl Renderer {
         sc.bundles = None;
         true
     }
-    /// Update the joint skinning matrices (`joint_world * inverse_bind`) for a skinned part.
+    /// Joint matrices in use and the most there is room for (`Options::max_joints`)
+    pub fn joint_stats(&self) -> (u32, u32) { (self.joints.used(), self.joints.capacity()) }
+    /// Update the joint skinning matrices (`joint_world * inverse_bind`) for a skinned part (its pose 0).
     /// Accepts either a `PartId` (from `add_part`) or a scene part index via `update_joints_at`. Zero allocation.
     pub fn update_joints(&mut self, id: PartId, matrices: &[Mat4]) {
-        let Some(sc) = self.scene.as_ref() else { return };
-        let Some(p) = sc.parts.get(id.idx as usize).filter(|p| p.gen == id.gen && id.gen != 0) else { return };
-        if let Some((off, cnt)) = p.skin {
-            let n = (matrices.len() as u32).min(cnt) as usize;
-            if n > 0 { self.queue.write_buffer(&self.joint_buf, off as u64 * 64, bytemuck::cast_slice(&matrices[..n])); }
-        }
+        let Some(s) = self.part_gpu(id).and_then(|p| p.skin) else { return };
+        self.write_joints(s, 0, &matrices[..matrices.len().min(s.joints as usize)]);
+    }
+    /// Set pose `palette` of a part with several (`set_part_palettes`). Matrices beyond one pose go on into the next ones, so all poses
+    /// of a part can be given in one call (the cheapest way). Zero allocation
+    pub fn update_joints_of(&mut self, id: PartId, palette: u32, matrices: &[Mat4]) {
+        let Some(s) = self.part_gpu(id).and_then(|p| p.skin) else { return };
+        self.write_joints(s, palette, matrices);
+    }
+    fn write_joints(&self, s: SkinGpu, palette: u32, matrices: &[Mat4]) {
+        let n = matrices.len().min((s.palettes.saturating_sub(palette) * s.joints) as usize);
+        if n > 0 { self.queue.write_buffer(&self.joint_buf, (s.off + palette * s.joints) as u64 * 64, bytemuck::cast_slice(&matrices[..n])); }
     }
     /// Update the joint skinning matrices for a skinned part uploaded via `set_scene` by its `scene.parts` index.
     pub fn update_joints_at(&mut self, part_index: usize, matrices: &[Mat4]) {
-        let Some(sc) = self.scene.as_ref() else { return };
-        let Some(p) = sc.parts.get(part_index).filter(|p| p.gen != 0) else { return };
-        if let Some((off, cnt)) = p.skin {
-            let n = (matrices.len() as u32).min(cnt) as usize;
-            if n > 0 { self.queue.write_buffer(&self.joint_buf, off as u64 * 64, bytemuck::cast_slice(&matrices[..n])); }
-        }
+        let Some(s) = self.scene.as_ref().and_then(|s| s.parts.get(part_index)).filter(|p| p.gen != 0).and_then(|p| p.skin) else { return };
+        self.write_joints(s, 0, &matrices[..matrices.len().min(s.joints as usize)]);
     }
-    fn drop_part(sc: &mut SceneGpu, id: PartId) -> bool {
+    /// Choose the pose of instances offset.. of a part with several (`set_part_palettes`). A number past the last pose gives the last. Stays with the
+    /// instance when `update_instances` moves it
+    pub fn update_instance_palettes(&mut self, id: PartId, offset: u32, palettes: &[u32]) {
+        let Some(s) = self.part_gpu(id).and_then(|p| p.skin) else { return };
+        self.write_inst(id, offset, palettes.len(), |d, k| d[INST_PALETTE] = palettes[k].min(s.palettes - 1) as f32);
+    }
+    /// Two values for each of the instances offset.. that shader extensions read as `v.m1.w` and `v.m2.w` in `ext_pose` and `ext_vs` (0 until set). They
+    /// stay with the instance when `update_instances` moves it, and hold in every pass, shadow maps included
+    pub fn update_instance_values(&mut self, id: PartId, offset: u32, values: &[[f32; 2]]) {
+        self.write_inst(id, offset, values.len(), |d, k| { d[INST_VALUES[0]] = values[k][0]; d[INST_VALUES[1]] = values[k][1]; });
+    }
+    fn write_inst(&mut self, id: PartId, offset: u32, n: usize, f: impl Fn(&mut [f32; 20], usize)) {
+        let Some(sc) = &mut self.scene else { return };
+        let Some(p) = sc.parts.get_mut(id.idx as usize).filter(|p| p.gen == id.gen && id.gen != 0) else { return };
+        for (k, d) in p.data.iter_mut().skip(offset as usize).take(n).enumerate() { f(d, k); }
+        // Drawn from the packed list from now on, like instances that move
+        if !p.moving { p.moving = true; sc.rev += 1; }
+    }
+    fn drop_part(sc: &mut SceneGpu, joints: &mut crate::joints::JointPool, id: PartId) -> bool {
         let i = id.idx as usize;
         if sc.parts.get(i).is_none_or(|p| p.gen != id.gen || id.gen == 0) { return false; }
         sc.draws.retain(|d| d.inst != i);
         let p = &mut sc.parts[i];
-        p.gen = 0; p.data.clear(); p.sph.clear(); p.scl.clear(); p.base.clear(); p.lv.clear(); p.keys.clear(); p.cl.clear(); p.show = false; p.blend = false;
+        if let Some(s) = p.skin.take() { joints.give(s.range()); }
+        p.gen = 0; p.data.clear(); p.sph.clear(); p.scl.clear(); p.base.clear(); p.lv.clear(); p.keys.clear(); p.cl.clear(); p.show = false; p.blend = false; p.blas = None; p.rayed = false;
         for v in &mut p.vis { *v = [(0, 0, false); VIEWS]; }
         true
     }
@@ -1527,7 +1616,7 @@ impl Renderer {
         if n == 0 { return; }
         for (k, m) in mats[..n].iter().enumerate() {
             let j = o + k;
-            p.data[j][..16].copy_from_slice(&m.to_cols_array());
+            put_mat(&mut p.data[j], m);
             let s = m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length());
             if s == 0.0 { p.sph[j] = [0.0, 0.0, 0.0, f32::NEG_INFINITY]; p.scl[j] = 1e-6; continue; }
             let w = m.transform_point3(Vec3::new(p.lsph[0], p.lsph[1], p.lsph[2]));
@@ -1537,6 +1626,14 @@ impl Renderer {
         // Not uploaded to the GPU separately: next frame's selection packs instances into the visible-instance buffer and uploads once
         if !p.moving { p.moving = true; sc.rev += 1; }
     }
+    /// Sun shadows by rays (`Tune::ray_shadows`): None = not asked for when the renderer was created, or the device cannot
+    pub fn ray_shadows(&self) -> Option<bool> { self.rays.as_ref().map(|r| r.on) }
+    /// Switch them on or off (nothing happens where `ray_shadows` is None)
+    pub fn set_ray_shadows(&mut self, on: bool) { if let Some(r) = &mut self.rays { r.on = on; } }
+    /// Meshes are still being prepared for the rays; their parts keep to the shadow maps until then, so nothing is missing meanwhile
+    pub fn ray_shadows_pending(&self) -> bool { self.rays.as_ref().is_some_and(|r| r.pending()) }
+    /// Instances the sun rays are traced against, and triangles of their meshes (each mesh counted once)
+    pub fn ray_stats(&self) -> (u32, u64) { self.rays.as_ref().map_or((0, 0), |r| (r.placed, r.tris)) }
     /// Ground height for the far shadow cascade (so that when flying high, the ground below the focus stays within the cascade depth). None = focus height
     pub fn set_shadow_ground(&mut self, z: Option<f32>) { self.shadow_ground = z; }
     /// Sharp sun shadows around one spot, on top of the cascades: `(center, half width [m])`, `None` = off (default). Made for a small
@@ -1928,15 +2025,26 @@ impl Renderer {
         if let Some(sc) = &mut self.scene { sc.frame_u.glow = self.glow; }
     }
     pub fn glow_gain(&self, ch: u8) -> f32 { let c = ch as usize; if c == 0 || c >= GLOW_CHANNELS { 1.0 } else { self.glow[c / 4][c % 4] } }
+    /// Mud in the water of rivers (`Material::mode` 5 with `swap[0]` = 2): its linear colour and how much, with the colours of
+    /// [`crate::sea::SeaPlume`] for the same amount, so a river runs into its plume without a seam. 0 = the material's own colour
+    /// (default). Costs nothing to change, so it can follow the weather. Kept across scenes
+    pub fn set_river_mud(&mut self, mud: [f32; 3], amount: f32) {
+        self.river_mud = [mud[0], mud[1], mud[2], amount.max(0.0)];
+        if let Some(sc) = &mut self.scene { sc.frame_u.river_mud = self.river_mud; }
+    }
     /// Open sea with large waves around the camera ([`crate::sea::Sea`]), None = none. Call it every frame with the waves of that moment
-    /// (no allocation once the lists have their size). Shallow water and shore foam come from the depth of the scene behind the surface
+    /// (no allocation once the lists have their size). Shallow water, breaking waves and shore foam come from the depth of the scene behind the surface
     /// and need `set_scene_copy(true)`; short wind ripples come from `water` (time and wind). Kept across scenes. The surface is centred on
     /// the main camera, also in `render_screen`
     pub fn set_sea(&mut self, sea: Option<&crate::sea::Sea>) {
         match (sea, &mut self.sea) {
             (Some(s), Some(st)) => st.set(s),
             (Some(s), None) => self.sea = Some(crate::sea::SeaState::new(s)),
-            (None, st) => if let Some(id) = st.take().and_then(|st| st.part) { self.remove_part(id); },
+            (None, st) => {
+                if let Some(id) = st.take().and_then(|st| st.part) { self.remove_part(id); }
+                // Rivers look at the mask too
+                if let Some(sc) = &mut self.scene { sc.frame_u.sea.clear_mask(); }
+            }
         }
     }
     /// Water to look through whenever a camera is below its level (a lake, a pool), None = none. Set the level over the camera, or none
@@ -1954,6 +2062,12 @@ impl Renderer {
             if let Some(id) = st.part.take() { self.remove_part(id); }
             st.part = self.add_part(st.build());
         }
+        let mut renewed = self.sea_grids.update(&self.device, &self.queue, &mut st);
+        if st.sea.trails && self.sea_grids.net.is_none() {
+            let net = crate::sea::net();
+            self.sea_grids.net = Some(self.mipped_views(net.w, net.h, &net.rgba).lin); renewed = true;
+        }
+        if renewed { self.rebuild_frame_bgs(); }
         self.sea = Some(st);
     }
     /// Planar water reflection: water (`mode: 5`) at height `z` \[m\] mirrors the scene, drawn once more at half resolution from the
@@ -2038,6 +2152,11 @@ impl Renderer {
         let mut t2 = t1;
         let t_sync = self.diag.gpu_sync.then(std::time::Instant::now); // Diagnostics: draw recording start → GPU end (independent of present wait)
         let mut enc = self.device.create_command_encoder(&Default::default());
+        if let (Some(r), Some(sc), true) = (&mut self.rays, &mut self.scene, view.is_some()) {
+            let did = r.update(&self.device, &self.queue, &mut enc, sc);
+            if did != crate::rays::Did::Nothing { sc.bundles = None; }
+            if did == crate::rays::Did::Replaced { self.rebuild_frame_bgs(); }
+        }
         // Read back GPU times of past frames and pick this frame's slot
         let mut ts_slot = None;
         if let (Some(t), true) = (&self.timer, view.is_some()) { ts_slot = t.begin(&self.device, &mut self.gpu_pass, &mut self.gpu_ms); }
@@ -2070,6 +2189,7 @@ impl Renderer {
                 sc.spots = pick_lights(&mut sc.frame_u, &self.lights, self.n_dyn, self.n_fix, self.fix.size, &mut self.light_pick, v.eye, sc.spot_t, self.tune.shadows && self.spot_req, self.tune.light_clusters);
                 for k in 0..sc.spots as usize { self.uploads.write(&self.device, &self.spot_buf, 256 * k as u64, bytemuck::cast_slice(&sc.frame_u.spot_vp[k])); }
                 let kpx = self.rsize.1 as f32 / (2.0 * (v.fov_y * 0.5).tan());
+                sc.frame_u.rays = match &self.rays { Some(r) if r.placed > 0 && r.on => [1.0, crate::rays::LIFT_PX / kpx, crate::rays::REACH, 0.0], _ => [0.0; 4] };
                 // Time-sliced far shadow cascades: cascade 0 every frame, cascades 1 and 2 every 2nd and 4th frame, or less often when frames come
                 // faster than Tune::shadow_far_hz needs (all on the first frame and after a sun change). Never both far cascades in one frame
                 // unless cascade 2 is already a frame late, so the extra work is spread out.
@@ -2130,7 +2250,7 @@ impl Renderer {
                 sc.frame_u.shadow_px[3] = kpx;
                 // Water: wave slope and ripple variance from wind (baked four-octave variance 0.1464)
                 let ws = self.water[1].hypot(self.water[2]);
-                let slope = (0.025 + 0.015 * ws).min(0.18);
+                let slope = (0.025 + 0.015 * ws).min(0.26);
                 let (wx, wy) = if ws > 0.05 { (self.water[1] / ws, self.water[2] / ws) } else { (1.0, 0.0) };
                 sc.frame_u.water = [self.water[0] % 3600.0, wx, wy, slope];
                 sc.frame_u.water2 = [(0.003 + 0.00512 * ws - 0.1464 * slope * slope).max(0.0), self.water[0] % 1600.0, 1.0 / self.rsize.0.max(1) as f32, 1.0 / self.rsize.1.max(1) as f32];
@@ -2348,7 +2468,7 @@ impl Renderer {
             enc.copy_texture_to_buffer(self.target.texture(o).as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) } }, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
             Some((buf, bpr, w, h))
         } _ => None };
-        if let (Some(t), Some(k), true) = (&self.timer, ts_slot, view.is_some() && self.scene.is_some()) { t.resolve(&mut enc, k); }
+        if let Some(t) = &self.timer { t.resolve(&mut enc); }
         let t3 = std::time::Instant::now();
         self.uploads.submit(&self.queue, enc.finish());
         if uncap {
@@ -2357,7 +2477,7 @@ impl Renderer {
         }
         if let Some(t) = t_sync { let _ = self.device.poll(wgpu::PollType::wait_indefinitely()); if self.lat.len() < self.lat.capacity() { self.lat.push(t.elapsed().as_secs_f32() * 1e3); } }
         let t4 = std::time::Instant::now();
-        if let (Some(t), Some(k), true) = (&self.timer, ts_slot, view.is_some() && self.scene.is_some()) { t.map(k); }
+        if let Some(t) = &self.timer { t.submitted(&self.queue, ts_slot.filter(|_| view.is_some() && self.scene.is_some())); }
         let presented = tex.is_some();
         if let Some(t) = tex { self.target.present(&self.queue, t); }
         let t5 = std::time::Instant::now();

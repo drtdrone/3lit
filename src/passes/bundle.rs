@@ -78,7 +78,7 @@ impl Bundles {
                 depth_stencil: Some(wgpu::RenderBundleDepthStencil { format: s.depth, depth_read_only: false, stencil_read_only: true }), sample_count: 1, multiview: None });
             be.set_pipeline(s.shadow_pipe);
             be.set_bind_group(0, match c { 0 => &sc.shadow_bg, 1 => &sc.shadow_bg2, _ => &sc.shadow_bg3 }, &[]);
-            for di in 0..sc.draws.len() { if sc.draws[di].cast { part(&mut be, sc, &buf, &mut slots, di, 1 + c as u8); } }
+            for di in 0..sc.draws.len() { let d = &sc.draws[di]; if d.cast && !(d.ray && sc.parts[d.inst].rayed) { part(&mut be, sc, &buf, &mut slots, di, 1 + c as u8); } }
             be.finish(&wgpu::RenderBundleDescriptor { label: Some("shadow") })
         }).collect();
         let args = vec![[0u32; 5]; slots.len()];

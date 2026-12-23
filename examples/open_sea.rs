@@ -1,16 +1,16 @@
 //! Open sea: large waves lift the water surface (`Renderer::set_sea`), and things float on the very same formula (`Sea::height`):
 //! a barge (its inside kept dry by a `SeaHole`) and a line of buoys. Shallow water and foam appear by themselves along the beach.
 //!   cargo run --release --example open_sea
-//!   cargo run --release --example open_sea -- --shot open_sea.png [--view barge|beach|shore|near|sun|high|below|up]
+//!   cargo run --release --example open_sea -- --shot open_sea.png [--view barge|beach|shore|near|sun|high|below|up|swash|sand|front|line|surf|plume]
 mod common;
 use common::*;
 use glam::{Mat4, Vec3};
 use trilit::render::{Options, Renderer, View};
 use trilit::scene::{Env, Material, Part, Scene, Vertex};
-use trilit::sea::{Sea, SeaHole, SeaWave};
+use trilit::sea::{Sea, SeaFront, SeaHole, SeaPlume, SeaWave};
 use trilit::world::PartId;
 
-const WIND: f64 = 9.0; // [m/s], blowing toward +x and a little +y
+const WIND: f64 = 9.0; // [m/s], blowing toward -x and a little -y: onto the beach
 
 /// Wind sea as 18 waves: periods 1.4 to 8 s, longest highest, directions spread around the wind (deep water: k = omega² / g)
 fn waves(t: f64, out: &mut Vec<SeaWave>) {
@@ -20,7 +20,7 @@ fn waves(t: f64, out: &mut Vec<SeaWave>) {
         let f = i as f64 / 17.0;
         let omega = std::f64::consts::TAU / (8.0 * (1.4f64 / 8.0).powf(f));
         let k = omega * omega / 9.81;
-        let a = 0.25 + (rng.range(-1.0, 1.0) as f64) * (0.35 + 0.5 * f);
+        let a = std::f64::consts::PI + 0.25 + (rng.range(-1.0, 1.0) as f64) * (0.35 + 0.5 * f);
         let steep = 0.035 + 0.02 * f; // slope of each wave
         out.push(SeaWave::at([a.cos(), a.sin()], k, omega, (steep / k).min(0.38), rng.range(0.0, 6.28) as f64, t, [0.0; 2]));
     }
@@ -66,11 +66,11 @@ impl Demo for OpenSea {
             let (z, e) = (ground(x, y), 1.0);
             let nrm = Vec3::new(ground(x - e, y) - ground(x + e, y), ground(x, y - e) - ground(x, y + e), 2.0 * e).normalize();
             let grass = ((z - 3.0) * 0.8).clamp(0.0, 1.0);
-            let c = Vec3::new(0.62, 0.52, 0.36).lerp(Vec3::new(0.12, 0.2, 0.05), grass);
-            v.push(Vertex { pos: [x, y, z], nrm: nrm.into(), uv: [0.0; 2], col: [c.x, c.y, c.z, 1.0], ext: [0.0; 4] });
+            let c = Vec3::new(0.66, 0.57, 0.44).lerp(Vec3::new(0.12, 0.2, 0.05), grass);
+            v.push(Vertex { pos: [x, y, z], nrm: nrm.into(), uv: [0.0; 2], col: [c.x, c.y, c.z, 1.0], ext: [1.0 - grass, 0.0, 0.0, 0.0] });
         } }
         for j in 0..n { for i in 0..n { let a = j * (n + 1) + i; let b = a + n + 1; idx.extend([a, a + 1, b + 1, a, b + 1, b]); } }
-        sc.parts.push(Part::new("ground", v, idx, Material { base: [1.0; 4], ..Default::default() }, vec![Mat4::IDENTITY]));
+        sc.parts.push(Part::new("ground", v, idx, Material { base: [1.0; 4], ground: true, sand: true, ..Default::default() }, vec![Mat4::IDENTITY]));
         let (cv, ci) = cube();
         sc.parts.push(Part::new("barge", cv.clone(), ci.clone(), Material { base: rgb(0x8a3b2a), ..Default::default() }, Self::barge_parts()));
         sc.parts.push(Part::new("buoys", cv, ci, Material { base: rgb(0xe8a010), ..Default::default() }, vec![Mat4::IDENTITY; 12]));
@@ -90,6 +90,9 @@ impl Demo for OpenSea {
         let m = self.float(BARGE.0, BARGE.1, 8.0, 4.0);
         self.sea.holes.clear();
         self.sea.holes.push(SeaHole { center: [m.w_axis.x, m.w_axis.y], half: [BARGE.2.x * 0.5, BARGE.2.y * 0.5], yaw: 0.0, foam: 0.6, foam_width: 1.6 });
+        // Muddy water comes down the coast and meets the clear sea
+        if let Some(f) = &mut self.sea.front { f.drift = [t * 0.15, -t * 0.4]; }
+        if let Some(p) = &mut self.sea.plume { p.carried = t * 1.2; }
         r.set_sea(Some(&self.sea));
         if let Some(&id) = self.barge.first() {
             let ms: Vec<Mat4> = Self::barge_parts().into_iter().map(|p| m * p).collect();
@@ -107,6 +110,16 @@ impl Demo for OpenSea {
             // Below the waves the view turns by itself
             "below" => camera(r, Vec3::new(20.0, 47.0 + sway, -4.0), Vec3::new(30.0, 60.0, -1.5), 90.0),
             "up" => camera(r, Vec3::new(20.0, 42.0, -5.0), Vec3::new(26.0, 52.0, 3.0), 90.0),
+            // Standing on the beach at the water's edge, and looking down at the sand
+            "swash" => camera(r, Vec3::new(-160.0, -12.0, 2.6), Vec3::new(-146.0, 0.0, -0.3), 60.0),
+            "sand" => camera(r, Vec3::new(-185.0, -10.0, 3.0), Vec3::new(-183.6, -8.4, 1.6), 60.0),
+            // Where two waters meet, from a drone and from a boat
+            "front" => camera(r, Vec3::new(210.0, 130.0, 75.0), Vec3::new(75.0, -60.0, 0.0), 60.0),
+            "line" => camera(r, Vec3::new(120.0, 95.0, 24.0), Vec3::new(84.0, 0.0, 0.0), 60.0),
+            // Waves breaking along the beach, seen from over the water with the sun behind
+            "surf" => camera(r, Vec3::new(-98.0, 15.0, 11.0), Vec3::new(-138.0, -28.0, 0.0), 60.0),
+            // Mud of a river mouth, from 420 m
+            "plume" => camera(r, Vec3::new(520.0, 330.0, 420.0), Vec3::new(30.0, -40.0, 0.0), 60.0),
             "high" => camera(r, Vec3::new(-260.0, -160.0, 90.0), Vec3::new(0.0, 60.0, 0.0), 60.0),
             "sun" => camera(r, Vec3::new(0.0, 0.0, 3.5), Vec3::new(75.0, 50.0, 0.0), 60.0),
             _ => camera(r, Vec3::new(2.0 + sway * 2.0, 2.0, 3.2), Vec3::new(26.0, 50.0, 1.0), 60.0),
@@ -116,6 +129,12 @@ impl Demo for OpenSea {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let view = std::env::args().skip_while(|a| a != "--view").nth(1).unwrap_or_default();
-    let sea = Sea { whitecaps: 0.012, turbidity: if matches!(view.as_str(), "below" | "up") { 0.08 } else { 0.3 }, ..Default::default() };
+    let front = matches!(view.as_str(), "front" | "line").then(|| {
+        // From the drone a muddy river, from the boat a milky sea
+        let look = if view == "front" { SeaFront::default() } else { SeaFront::milky() };
+        SeaFront { line: vec![[60.0, -400.0], [75.0, -50.0], [140.0, 200.0], [150.0, 600.0]], ..look }
+    });
+    let plume = (view == "plume").then(|| SeaPlume { mouth: [-160.0, 0.0], dir: [0.98, 0.199], half_width: 45.0, reach: 650.0, bend: -0.25, ..Default::default() });
+    let sea = Sea { front, plume, whitecaps: 0.012, turbidity: if matches!(view.as_str(), "below" | "up") { 0.08 } else { 0.3 }, ..Default::default() };
     run("trilit: open_sea", OpenSea { sea, view, barge: vec![], buoys: None })
 }

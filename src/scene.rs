@@ -37,6 +37,10 @@ pub struct Material { pub base: [f32; 4], pub emissive: [f32; 3], pub metal: f32
     pub pbr_uv: [f32; 4],
     /// When true (Mode 0, unskinned), `Vertex::ext` holds a MikkTSpace vertex tangent `(tx, ty, tz, handedness)` instead of using screen-space derivatives for normal mapping
     pub has_tangent: bool,
+    /// Ground (modes 0 and 3, with or without `ground`) that is sand where `Vertex::ext[0]` says so (0..1): grains, shell bits, wind ripples and patches instead of
+    /// one flat colour. At an open sea (`Renderer::set_sea`) the waves wet it: a sheet of water, then sand full of water that shines, then
+    /// seconds later air gets in and it turns matt, and a line of drift at the reach of the waves
+    pub sand: bool,
     pub decal: bool,
     pub cut: f32, pub double: bool, pub unlit: bool, pub add: bool, pub ground: bool,
     /// Priority among coplanar overlaps (0 = base). Higher values win the depth test by being pulled forward in proportion to distance (render.rs LAYER_PULL)
@@ -69,6 +73,12 @@ pub struct Material { pub base: [f32; 4], pub emissive: [f32; 3], pub metal: f32
     /// uploaded; a removed screen keeps showing its last image
     pub screen: Option<crate::screens::ScreenId> }
 
+impl Material {
+    /// Value of GROUND in the shader: 0 = no ground, 1 = ground, 2 = ground with sand, 3 = sand without what `ground` adds
+    /// Water that is neither a river nor the open sea
+    pub(crate) fn is_lake(&self) -> bool { self.mode == 5 && !self.ground && !(self.swap[0] > 1.5 && self.swap[0] < 2.5) }
+    pub(crate) fn ground_kind(&self) -> u8 { if self.sand && matches!(self.mode, 0 | 3) { if self.ground { 2 } else { 3 } } else { self.ground as u8 } }
+}
 /// Welded wire mesh (`Material::wire`): only the wires are drawn, the gaps are transparent. The grid is laid out in world space on
 /// each face (vertical wires every `pitch[0]` \[m\] along the face, horizontal wires every `pitch[1]` \[m\] up it), so stretched panels
 /// keep the same mesh size and adjoining panels line up. `width` = wire thickness \[m\]. Where wires get thinner than a pixel, the mesh

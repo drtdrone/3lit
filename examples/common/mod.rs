@@ -50,8 +50,8 @@ pub fn args() -> Args {
             "--size" => if let Some((w, h)) = it.next().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))) { a.size = (w, h) },
             other if !other.starts_with("--") && a.file.is_none() => a.file = Some(PathBuf::from(other)),
             "--bench" => a.bench = it.next().and_then(|v| v.parse().ok()),
-            "--scale" | "--sun" | "--view" => { it.next(); } // read by the examples that use them
-            "--no-feed" => {} // live_screens
+            "--scale" | "--sun" | "--view" | "--water" => { it.next(); } // read by the examples that use them
+            "--no-feed" | "--no-rocks" => {} // live_screens, rocky_shore
             other => eprintln!("unknown argument: {other}"),
         }
     }
@@ -220,3 +220,20 @@ impl Rng {
     pub fn f(&mut self) -> f32 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; (self.0 >> 40) as f32 / (1u64 << 24) as f32 }
     pub fn range(&mut self, a: f32, b: f32) -> f32 { a + (b - a) * self.f() }
 }
+
+fn hash(x: i32, y: i32) -> f32 {
+    let mut h = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77);
+    h = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D);
+    ((h ^ (h >> 13)) >> 8) as f32 / (1u32 << 24) as f32
+}
+/// Smooth noise, 0..1
+pub fn noise(x: f32, y: f32) -> f32 {
+    let (i, j) = (x.floor(), y.floor());
+    let s = |t: f32| t * t * (3.0 - 2.0 * t);
+    let (fx, fy) = (s(x - i), s(y - j));
+    let v = |a: i32, b: i32| hash(i as i32 + a, j as i32 + b);
+    (v(0, 0) * (1.0 - fx) + v(1, 0) * fx) * (1.0 - fy) + (v(0, 1) * (1.0 - fx) + v(1, 1) * fx) * fy
+}
+/// The same with finer and finer detail
+pub fn fbm(x: f32, y: f32) -> f32 { noise(x, y) * 0.5 + noise(x * 2.03 + 7.1, y * 2.03) * 0.27 + noise(x * 4.1, y * 4.1 + 3.7) * 0.15 + noise(x * 8.3 + 1.9, y * 8.3) * 0.08 }
+pub fn smooth(a: f32, b: f32, x: f32) -> f32 { let t = ((x - a) / (b - a)).clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) }

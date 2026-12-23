@@ -28,7 +28,7 @@ impl PipeSet {
         }
     }
 }
-pub(crate) type SpecOf = std::collections::HashMap<(usize, i32, i32), usize>;
+pub(crate) type SpecOf = std::collections::HashMap<crate::render::SpecKey, usize>;
 
 /// Height over the water from which the set is prepared \[m\]
 const NEAR: f32 = 30.0;

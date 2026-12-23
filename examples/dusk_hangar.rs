@@ -28,13 +28,15 @@ use common::*;
 use glam::{Mat4, Quat, Vec3};
 use trilit::axes::Y_UP_TO_ENU;
 use trilit::overlay::{Draw, Frame, TexId, TexWrite, Vertex as OvVertex};
-use trilit::particles::{Forces, Look, ParticlesId, Spawn};
+use trilit::particles::{Forces, Look, ParticlesId, Plane, Spawn, Splash};
 use trilit::render::{Options, Post, Renderer, ToneMap, View, NPASS, PASSES};
 use trilit::scene::{CloudNoise, Env, GrassField, GrassMask, Image, ImpBake, ImpVar, Light, Material, NightSky, Part, Prim, Probe, Scene, Spot, Vertex, MOON_DISTANCE, MOON_RADIUS};
-use trilit::skin::{pack_skin_ext, Channel, ChannelPath, Clip, Interp, JointNode, Skin};
+use trilit::skin::{pack_skin_ext, JointNode, Skin};
 use trilit::world::PartId;
 
 const DT: f32 = 1.0 / 60.0;
+/// Wind of the whole scene [m/s, east and north]: water, windsocks, smoke, spray and grass all follow it. It turns round at midday
+const WIND: [f32; 2] = [4.6, 1.95];
 const SEG_A_END: u32 = 360;
 const SEG_B_END: u32 = 780;
 const TOTAL_FRAMES: u32 = 1080;
@@ -415,8 +417,8 @@ fn marine_buoy_mesh() -> (Vec<Vertex>, Vec<u32>) {
     (v, idx)
 }
 
-/// 3-bone GPU-skinned windsock swaying along +X in the dusk breeze.
-fn skinned_windsock() -> (Vec<Vertex>, Vec<u32>, Skin, Clip) {
+/// 3-bone GPU-skinned windsock, lying along +X (posed by `windsock_pose`).
+fn skinned_windsock() -> (Vec<Vertex>, Vec<u32>, Skin) {
     let segs = 12usize;
     let sides = 12usize;
     let mut v = Vec::new();
@@ -458,33 +460,26 @@ fn skinned_windsock() -> (Vec<Vertex>, Vec<u32>, Skin, Clip) {
         ],
         mesh_node: None,
     };
-    let q_u = Quat::from_euler_approx(0.18, -0.14);
-    let q_d = Quat::from_euler_approx(-0.16, 0.22);
-    let clip = Clip {
-        name: "breeze".into(),
-        duration: 2.4,
-        channels: vec![
-            Channel {
-                node: 1, path: ChannelPath::Rotation, interp: Interp::Linear,
-                times: vec![0.0, 0.6, 1.2, 1.8, 2.4],
-                values: [0.0, 0.08, 0.0, 0.997, q_u.x, q_u.y, q_u.z, q_u.w, 0.0, 0.10, 0.0, 0.995, q_d.x, q_d.y, q_d.z, q_d.w, 0.0, 0.08, 0.0, 0.997].to_vec(),
-            },
-            Channel {
-                node: 2, path: ChannelPath::Rotation, interp: Interp::Linear,
-                times: vec![0.0, 0.6, 1.2, 1.8, 2.4],
-                values: [0.0, 0.10, 0.0, 0.995, q_d.x, q_d.y, q_d.z, q_d.w, 0.0, 0.12, 0.0, 0.993, q_u.x, q_u.y, q_u.z, q_u.w, 0.0, 0.10, 0.0, 0.995].to_vec(),
-            },
-        ],
-    };
-    (v, idx, skin, clip)
+    (v, idx, skin)
 }
 
-trait QuatExt {
-    fn from_euler_approx(yaw_z: f32, pitch_y: f32) -> Quat;
-}
-impl QuatExt for Quat {
-    fn from_euler_approx(yaw_z: f32, pitch_y: f32) -> Quat {
-        Quat::from_rotation_z(yaw_z) * Quat::from_rotation_y(pitch_y)
+/// Joint matrices of the windsock in a wind of `speed` m/s at time `t`: the cloth hangs where its weight balances the push of the air
+/// (droops at 3 m/s, about level from 8 m/s on), more so towards the tip, and flutters faster the harder it blows.
+fn windsock_pose(skin: &Skin, speed: f32, t: f32, out: &mut Vec<Mat4>) {
+    let s = speed * (1.0 + 0.10 * (t * 0.83).sin() + 0.06 * (t * 2.1 + 1.0).sin());
+    let droop = (2.9 / s.max(0.05)).powi(2).atan();
+    let f = t * (2.0 + 0.6 * speed);
+    let a = 0.02 + 0.012 * speed.min(10.0);
+    let bend = [
+        (0.06 * (t * 0.6).sin(), 0.25 * droop),
+        (a * f.sin(), 0.50 * droop + 0.6 * a * (f * 1.3).sin()),
+        (1.4 * a * (f - 1.2).sin(), 0.50 * droop + 0.9 * a * (f * 1.3 - 1.2).sin()),
+    ];
+    let mut world = Mat4::IDENTITY;
+    out.clear();
+    for ((node, (yaw, pitch)), inv) in skin.nodes.iter().zip(bend).zip(&skin.inverse_bind) {
+        world *= Mat4::from_rotation_translation(Quat::from_rotation_z(yaw) * Quat::from_rotation_y(pitch), node.translation.into());
+        out.push(world * *inv);
     }
 }
 
@@ -724,7 +719,6 @@ struct DuskHangar {
     frame_k: u32,
     last_phase: u32,
     skin: Option<Skin>,
-    clip: Option<Clip>,
     joints: Vec<Mat4>,
     socks: Option<PartId>,
     buoys: Option<PartId>,
@@ -734,6 +728,7 @@ struct DuskHangar {
     mark_mats: Vec<Mat4>,
     spray: Option<ParticlesId>,
     mist: Option<ParticlesId>,
+    drops: Option<ParticlesId>,
     smoke: Option<ParticlesId>,
     // Live window FPS HUD
     hud_ms: [f32; HUD_N],
@@ -753,7 +748,6 @@ impl DuskHangar {
             frame_k: 0,
             last_phase: 0,
             skin: None,
-            clip: None,
             joints: Vec::new(),
             socks: None,
             buoys: None,
@@ -763,6 +757,7 @@ impl DuskHangar {
             mark_mats: Vec::with_capacity(N_MARKS),
             spray: None,
             mist: None,
+            drops: None,
             smoke: None,
             hud_ms: [0.0; HUD_N],
             hud_k: 0,
@@ -1139,6 +1134,9 @@ impl Demo for DuskHangar {
             ],
             true,
         );
+        if let Some(sapling) = sc.parts.iter_mut().find(|p| p.name == "oak_0") {
+            trilit::lod::wood_lods(sapling, &[0.006, 0.012, 0.024, 0.048], 0.5);
+        }
         // Bake a GPU octahedral impostor atlas for distant `oak_tall` trees (> ~90 m away) so far hillside trees
         // drop from 37,800 triangles each to a single 2-triangle billboard card with smooth cross-fading.
         if let Some(oak_part) = sc.parts.iter_mut().find(|p| p.name == "oak_1") {
@@ -1176,6 +1174,22 @@ impl Demo for DuskHangar {
                     oak_part.prims[1].mat.mode = 1;
                     oak_part.prims[1].mat.swap = swap;
                     oak_part.lods = vec![(0.5 * e_sw, vec![vec![], vec![]])];
+                    // Between the full tree and the billboard: twigs thinner than half a pixel become ribbons, and below 240 px the leaf
+                    // cards thin out one by one, so hundreds of hillside trees do not each draw 37,800 triangles
+                    trilit::lod::card_lods(oak_part, 2.0 * half / 240.0, 0.46, 0.5);
+                    trilit::lod::wood_lods(oak_part, &[0.012, 0.02, 0.03, 0.045, 0.065], 0.5);
+                    // The billboard casts no shadow, so from the switch on the coarsest level of the tree goes on casting it
+                    // (same vertices, so the same bounds and the same switch): the shadow on the ground does not vanish with the tree
+                    let coarse = oak_part.lods.iter().rev().map(|l| &l.1).find(|ix| ix.iter().any(|i| !i.is_empty())).cloned().unwrap_or_default();
+                    let caster = Part {
+                        name: "oak_1-shadow".into(),
+                        prims: oak_part.prims.iter().map(|p| Prim { verts: p.verts.clone(), idx: vec![], mat: Material { shadow_only: true, swap: [0.0; 2], ..p.mat.clone() } }).collect(),
+                        instances: oak_part.instances.clone(),
+                        icol: oak_part.icol.clone(),
+                        lods: vec![(0.5 * e_sw, coarse)],
+                        lod_auto: false,
+                        lod_shape: 0,
+                    };
                     let qv = |x: f32, y: f32, k: f32| Vertex {
                         pos: [k * half, k * half, cy + k * half],
                         nrm: [0.0, 0.0, 1.0],
@@ -1197,6 +1211,7 @@ impl Demo for DuskHangar {
                     };
                     let bb_insts = oak_part.instances.clone();
                     let bb_cols = oak_part.icol.clone();
+                    sc.parts.push(caster);
                     sc.parts.push(Part {
                         name: "oak_1-billboard".into(),
                         prims: vec![Prim { verts: quad, idx: vec![], mat: bb_mat }],
@@ -1231,7 +1246,7 @@ impl Demo for DuskHangar {
             vec![Mat4::from_translation(Vec3::new(3.25, -29.0, 0.92))],
         ));
 
-        let (wv_s, wi_s, skin, clip) = skinned_windsock();
+        let (wv_s, wi_s, skin) = skinned_windsock();
         let sock_idx = sc.parts.len();
         sc.parts.push(Part::new(
             "windsocks",
@@ -1246,7 +1261,6 @@ impl Demo for DuskHangar {
         ));
         sc.skins.push((sock_idx, skin.clone()));
         self.skin = Some(skin);
-        self.clip = Some(clip);
 
         // 12. 72 Floating Marine Channel Navigation Buoys strictly in open lake water (y = -108 .. -14.4, x = +-19.5)
         let (bv_m, bi_m) = marine_buoy_mesh();
@@ -1348,22 +1362,35 @@ impl Demo for DuskHangar {
                 refract: 0.0,
                 ..Default::default()
             },
-            Forces { accel: [0.0, 0.0, -9.81], wind: [1.1, 0.4, 0.0], drag: 0.25, floor: Some((0.0, 0.0)), ..Default::default() },
+            Forces { accel: [0.0, 0.0, -9.81], wind: [WIND[0], WIND[1], 0.0], drag: 0.25, ..Default::default() },
         );
         r.set_particle_depth_collision(spray, 0.35);
         self.spray = Some(spray);
 
+        // Where the jet meets the lake it throws up drops and leaves froth on the surface, with a breath of fine spray above
+        let wind = [WIND[0], WIND[1], 0.0];
+        let drops = r.add_particles(
+            4096,
+            Look { size: [0.035, 0.02], color: [[1.0, 1.08, 1.18, 0.55], [0.9, 1.0, 1.1, 0.25]], stretch: 0.03, lit: 1.0, soft: 0.05, ..Default::default() },
+            Forces { wind, drag: 0.6, floor: Some((0.0, 0.0)), ..Default::default() },
+        );
+        let froth = r.add_particles(
+            2048,
+            Look { size: [0.05, 0.20], color: [[0.95, 1.0, 1.05, 0.16], [0.90, 0.96, 1.02, 0.0]], lit: 1.0, soft: 0.10, ..Default::default() },
+            Forces { accel: [0.0; 3], drag: 2.5, ..Default::default() },
+        );
         let mist = r.add_particles(
             1024,
-            Look {
-                size: [0.35, 1.45],
-                color: [[0.85, 0.90, 0.96, 0.06], [0.80, 0.86, 0.94, 0.0]],
-                lit: 0.85,
-                soft: 0.65,
-                ..Default::default()
-            },
-            Forces { accel: [0.0, 0.0, 0.25], wind: [1.2, 0.4, 0.0], drag: 1.8, ..Default::default() },
+            Look { size: [0.12, 0.60], color: [[0.85, 0.90, 0.96, 0.02], [0.80, 0.86, 0.94, 0.0]], lit: 0.85, soft: 0.35, ..Default::default() },
+            Forces { accel: [0.0, 0.0, -0.6], wind, drag: 1.8, ..Default::default() },
         );
+        r.set_particle_planes(spray, &[Plane { point: [0.0; 3], normal: [0.0, 0.0, 1.0], bounce: 0.0, friction: 0.0, rect: None, splash: true }]);
+        r.set_particle_splash(spray, &[
+            Splash { count: 2.6, speed: [0.06, 0.30], along: 1.0, out: [0.9, 3.2], radius: 0.10, life: [0.35, 0.8], size: [0.6, 1.5], ..Splash::new(drops) },
+            Splash { count: 0.6, speed: [0.03, 0.20], along: 1.0, radius: 0.28, life: [0.35, 0.9], size: [0.6, 1.4], ..Splash::new(froth) },
+            Splash { count: 0.12, speed: [0.05, 0.15], along: 1.0, out: [0.3, 1.1], radius: 0.25, life: [0.5, 1.1], size: [0.6, 1.3], ..Splash::new(mist) },
+        ]);
+        self.drops = Some(drops);
         self.mist = Some(mist);
 
         // Auxiliary generator chimney exhaust smoke plume (GPU bitonic back-to-front depth sorting)
@@ -1376,7 +1403,7 @@ impl Demo for DuskHangar {
                 soft: 0.65,
                 ..Default::default()
             },
-            Forces { accel: [0.0, 0.0, 0.45], wind: [1.9, 0.55, 0.0], drag: 0.78, ..Default::default() },
+            Forces { accel: [0.0, 0.0, 0.45], wind: [WIND[0], WIND[1], 0.0], drag: 0.78, ..Default::default() },
         );
         r.set_particle_sort(smoke, true);
         self.smoke = Some(smoke);
@@ -1392,7 +1419,7 @@ impl Demo for DuskHangar {
                 self.last_phase = phase;
                 r.set_lighting(&phase_env(phase));
                 let wdir = if phase == 3 { -1.0f32 } else { 1.0 };
-                let srot = if phase == 3 { Quat::from_rotation_z(std::f32::consts::PI) } else { Quat::IDENTITY };
+                let srot = Quat::from_rotation_z((WIND[1] * wdir).atan2(WIND[0] * wdir));
                 if let Some(id) = self.socks {
                     r.update_instances(id, 0, &[
                         Mat4::from_rotation_translation(srot, Vec3::new(-18.0, 15.5, 5.80)),
@@ -1401,22 +1428,25 @@ impl Demo for DuskHangar {
                     ]);
                 }
                 if let Some(sp) = self.spray {
-                    r.set_particle_forces(sp, Forces { accel: [0.0, 0.0, -9.81], wind: [1.1 * wdir, 0.4 * wdir, 0.0], drag: 0.25, floor: Some((0.0, 0.0)), ..Default::default() });
+                    r.set_particle_forces(sp, Forces { accel: [0.0, 0.0, -9.81], wind: [WIND[0] * wdir, WIND[1] * wdir, 0.0], drag: 0.25, ..Default::default() });
                 }
                 if let Some(mi) = self.mist {
-                    r.set_particle_forces(mi, Forces { accel: [0.0, 0.0, 0.25], wind: [1.2 * wdir, 0.4 * wdir, 0.0], drag: 1.8, ..Default::default() });
+                    r.set_particle_forces(mi, Forces { accel: [0.0, 0.0, -0.6], wind: [WIND[0] * wdir, WIND[1] * wdir, 0.0], drag: 1.8, ..Default::default() });
+                }
+                if let Some(dr) = self.drops {
+                    r.set_particle_forces(dr, Forces { wind: [WIND[0] * wdir, WIND[1] * wdir, 0.0], drag: 0.6, floor: Some((0.0, 0.0)), ..Default::default() });
                 }
                 if let Some(sm) = self.smoke {
-                    r.set_particle_forces(sm, Forces { accel: [0.0, 0.0, 0.45], wind: [1.9 * wdir, 0.55 * wdir, 0.0], drag: 0.78, ..Default::default() });
+                    r.set_particle_forces(sm, Forces { accel: [0.0, 0.0, 0.45], wind: [WIND[0] * wdir, WIND[1] * wdir, 0.0], drag: 0.78, ..Default::default() });
                 }
             }
         }
         let wdir = if !self.cfg.bench_segments && self.last_phase == 3 { -1.0f32 } else { 1.0 };
-        r.water = [t, 2.6 * wdir, 1.1 * wdir];
+        r.water = [t, WIND[0] * wdir, WIND[1] * wdir];
 
         // Animate 3-bone GPU-skinned aviation windsocks
-        if let (Some(id), Some(sk), Some(cl)) = (self.socks, &self.skin, &self.clip) {
-            sk.pose(Some(cl), t, true, &mut self.joints);
+        if let (Some(id), Some(sk)) = (self.socks, &self.skin) {
+            windsock_pose(sk, WIND[0].hypot(WIND[1]), t, &mut self.joints);
             r.update_joints(id, &self.joints);
         }
 
@@ -1456,7 +1486,7 @@ impl Demo for DuskHangar {
             let y = -108.0 + i as f32 * 2.65;
             let phase = t * 1.85 + k as f32 * 0.65;
             let bob_z = phase.sin() * 0.055;
-            let tilt = Quat::from_euler_approx(0.0, (phase * 0.8).cos() * 0.045);
+            let tilt = Quat::from_rotation_y((phase * 0.8).cos() * 0.045);
             self.buoy_mats.push(Mat4::from_scale_rotation_translation(Vec3::ONE, tilt, Vec3::new(x, y, bob_z)));
 
             let beacon_p = Vec3::new(x, y, bob_z + 0.90);
@@ -1503,7 +1533,7 @@ impl Demo for DuskHangar {
             r.update_instances(id, 0, &self.mark_mats);
         }
 
-        // Deterministic fixed-seed dockside water pump jet & splash mist over the lake
+        // Deterministic fixed-seed dockside water pump jet over the lake (its splash is made on the GPU, see `setup`)
         if let Some(sp) = self.spray {
             let mut batch = Vec::with_capacity(14);
             for j in 0..14 {
@@ -1516,17 +1546,6 @@ impl Demo for DuskHangar {
                 });
             }
             r.emit_particles(sp, &batch);
-        }
-        if let Some(ms) = self.mist {
-            if self.frame_k % 2 == 0 {
-                let a = self.frame_k as f32 * 0.23;
-                r.emit_particles(ms, &[Spawn {
-                    pos: [-8.4 + a.cos() * 0.5, -10.3 + a.sin() * 0.5, 0.18],
-                    vel: [0.5, 0.2, 0.35],
-                    life: 2.2,
-                    size: 1.0,
-                }]);
-            }
         }
         // Chimney exhaust smoke emerging from the generator exhaust pipe (12.75, 23.0, 6.88) with deterministic jitter & swirl
         if let Some(sm) = self.smoke {

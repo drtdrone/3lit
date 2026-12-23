@@ -155,6 +155,21 @@ pub fn card_lods(part: &mut Part, from: f32, min: f32, lod_px: f32) {
     part.lod_shape <<= steps.len();
 }
 
+/// Finer levels for the wood of a tree or bush with thin twigs: one for each size of a pixel in `px` \[part m\], ascending. Pieces cut out by
+/// alpha (leaves) stay whole; the others are simplified as in `card_lods`, and twigs thinner than half a pixel become ribbons: thin tubes do
+/// not simplify (taking out one corner of a ring turns a side over, which meshopt refuses), so scanned trees keep tens of thousands of
+/// triangles far narrower than a pixel. The levels go before those already in `part.lods`, whose twigs become ribbons too: call it after
+/// `card_lods`, with `px` below its levels. `lod_px` = the renderer's `Tune::lod_px`
+pub fn wood_lods(part: &mut Part, px: &[f32], lod_px: f32) {
+    let leaf = |p: &crate::scene::Prim| p.mat.mode == 1 || (p.mat.mode == 0 && p.mat.cut > 0.0);
+    if part.prims.iter().all(leaf) { return; }
+    let mut levels: Vec<(f32, Vec<Vec<u32>>)> = px.iter().map(|s| (s * lod_px, part.prims.iter().map(|p| if leaf(p) { p.idx.clone() } else { thin_twigs(&p.verts, &simplify_far(p, s * WOOD_PX), *s) }).collect())).collect();
+    for (e, ix) in &mut part.lods { for (p, i) in part.prims.iter().zip(ix) { if !leaf(p) && !i.is_empty() { *i = thin_twigs(&p.verts, i, *e / lod_px); } } }
+    levels.append(&mut part.lods);
+    part.lods = levels;
+    part.lod_shape <<= px.len();
+}
+
 /// Order the cards (connected pieces) evenly spread over the list, sort the indices by that order and write offset and place into `ext`.
 /// Returns (place in the order 0..1, end in the index list) per card
 fn spread_cards(verts: &mut [Vertex], idx: &mut Vec<u32>) -> Vec<(f32, usize)> {
@@ -212,4 +227,122 @@ fn simplify_far(p: &crate::scene::Prim, err: f32) -> Vec<u32> {
     let Ok(ad) = meshopt::VertexDataAdapter::new(bytemuck::cast_slice(&p.verts), std::mem::size_of::<Vertex>(), 0) else { return p.idx.clone() };
     let out = meshopt::simplify(&idx, &ad, 3, err, meshopt::SimplifyOptions::ErrorAbsolute | meshopt::SimplifyOptions::Prune, None);
     if out.len() < p.idx.len() { out } else { p.idx.clone() }
+}
+
+/// Connected pieces of `idx` that are thinner than half of `px` \[part m\] become ribbons from rim to rim of the tube, with as few bends as keep
+/// them within a quarter of a pixel of the tube; the rest stays as it is. Nothing is left out: a twig keeps its place, length and width.
+/// Vertices at the same place count as one, so a texture seam does not part a tube
+fn thin_twigs(verts: &[Vertex], idx: &[u32], px: f32) -> Vec<u32> {
+    use glam::Vec3;
+    let pos = |i: u32| Vec3::from(verts[i as usize].pos);
+    let mut at = std::collections::HashMap::new();
+    let mut root: Vec<u32> = verts.iter().enumerate().map(|(i, v)| *at.entry(v.pos.map(f32::to_bits)).or_insert(i as u32)).collect();
+    fn find(r: &mut [u32], mut i: u32) -> u32 { while r[i as usize] != i { r[i as usize] = r[r[i as usize] as usize]; i = r[i as usize]; } i }
+    for t in idx.chunks_exact(3) { for w in [t[1], t[2]] { let (a, b) = (find(&mut root, t[0]), find(&mut root, w)); if a != b { root[a.max(b) as usize] = a.min(b); } } }
+    let mut pieces = std::collections::BTreeMap::<u32, Vec<u32>>::new();
+    for t in idx.chunks_exact(3) { pieces.entry(find(&mut root, t[0])).or_default().extend_from_slice(t); }
+    let mut out = Vec::with_capacity(idx.len());
+    for tris in pieces.values() {
+        match ribbon(&pos, tris, px) { Some(r) if r.len() < tris.len() => out.extend(r), _ => out.extend_from_slice(tris) }
+    }
+    out
+}
+
+/// One tube as a ribbon, None if it is not thin or bends too much
+fn ribbon(pos: &dyn Fn(u32) -> glam::Vec3, tris: &[u32], px: f32) -> Option<Vec<u32>> {
+    let mut own = tris.to_vec(); own.sort_unstable(); own.dedup();
+    let far = |f: glam::Vec3| own.iter().copied().max_by(|a, b| pos(*a).distance_squared(f).total_cmp(&pos(*b).distance_squared(f)));
+    let a = pos(far(pos(own[0]))?);
+    let axis = pos(far(a)?) - a;
+    let len = axis.length();
+    let area: f32 = tris.chunks_exact(3).map(|t| (pos(t[1]) - pos(t[0])).cross(pos(t[2]) - pos(t[0])).length() * 0.5).sum();
+    let wide = area / (std::f32::consts::PI * len.max(1e-6));
+    if wide > 0.5 * px || len < 4.0 * wide { return None; }
+    let dir = axis / len;
+    let at = |i: u32| (pos(i) - a).dot(dir);
+    own.sort_unstable_by(|x, y| at(*x).total_cmp(&at(*y)));
+    for n in 2..=6usize {
+        // Opposite corners of the ring nearest to each of n places along the tube
+        let mut rims: Vec<(u32, u32)> = vec![];
+        for k in 0..n {
+            let s = len * k as f32 / (n - 1) as f32;
+            let v = own.iter().copied().min_by(|x, y| (at(*x) - s).abs().total_cmp(&(at(*y) - s).abs()))?;
+            let w = own.iter().copied().filter(|w| pos(*w).distance(pos(v)) < 3.0 * wide).max_by(|x, y| pos(*x).distance_squared(pos(v)).total_cmp(&pos(*y).distance_squared(pos(v))))?;
+            if rims.last().is_none_or(|l| ![l.0, l.1].contains(&v) && ![l.0, l.1].contains(&w)) { rims.push((v, w)); }
+        }
+        if rims.len() < 2 { continue; }
+        for k in 1..rims.len() { let (p, q) = (rims[k - 1], rims[k]); if (pos(p.1) - pos(p.0)).dot(pos(q.1) - pos(q.0)) < 0.0 { rims[k] = (q.1, q.0); } }
+        let mid: Vec<glam::Vec3> = rims.iter().map(|r| (pos(r.0) + pos(r.1)) * 0.5).collect();
+        let off = |v: glam::Vec3| mid.windows(2).map(|w| { let d = w[1] - w[0]; v.distance(w[0] + d * ((v - w[0]).dot(d) / d.length_squared().max(1e-12)).clamp(0.0, 1.0)) }).fold(f32::MAX, f32::min);
+        if own.iter().any(|&v| off(pos(v)) > 0.25 * px + 0.5 * wide) { continue; }
+        let r: Vec<u32> = rims.windows(2).flat_map(|w| [[w[0].0, w[0].1, w[1].1], [w[0].0, w[1].1, w[1].0]]).filter(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2]).flatten().collect();
+        return Some(r);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Vec3;
+
+    /// Bent tubes of `sides` corners (three do not simplify any further, as in tree scans) with a texture seam along each (two vertices at the same place)
+    fn twigs(n: usize, sides: usize, wide: f32) -> crate::scene::Prim {
+        let (mut v, mut idx) = (vec![], vec![]);
+        for k in 0..n {
+            let at = Vec3::new(k as f32 * 0.5, 0.0, 0.0);
+            let base = v.len() as u32;
+            for ring in 0..5 {
+                let z = ring as f32 * 0.2;
+                for s in 0..=sides {
+                    let a = (s % sides) as f32 / sides as f32 * std::f32::consts::TAU;
+                    let d = Vec3::new(a.cos(), a.sin(), 0.0);
+                    let p = at + Vec3::new(0.02 * z * z, 0.0, z) + d * wide * 0.5;
+                    v.push(Vertex { pos: p.into(), nrm: d.into(), uv: [s as f32 / sides as f32, z], col: [1.0; 4], ext: [0.0; 4] });
+                }
+            }
+            let w = sides as u32 + 1;
+            for ring in 0..4 { for s in 0..sides as u32 { let i = base + ring * w + s; idx.extend([i, i + 1, i + w + 1, i, i + w + 1, i + w]); } }
+        }
+        crate::scene::Prim { verts: v, idx, mat: Default::default() }
+    }
+
+    /// (length along z, width across) of the triangles near each twig
+    fn spans(p: &crate::scene::Prim, idx: &[u32], n: usize) -> Vec<(f32, f32)> {
+        let mut b = vec![(Vec3::MAX, Vec3::MIN); n];
+        for &i in idx { let q = Vec3::from(p.verts[i as usize].pos); let k = (q.x / 0.5).round() as usize; b[k] = (b[k].0.min(q), b[k].1.max(q)); }
+        b.iter().map(|(lo, hi)| (hi.z - lo.z, (hi.x - lo.x).hypot(hi.y - lo.y))).collect()
+    }
+
+    fn wood(p: &crate::scene::Prim, px: f32) -> Vec<u32> {
+        let mut part = Part::new("tree", vec![], vec![], Default::default(), vec![]);
+        part.prims = vec![crate::scene::Prim { verts: p.verts.clone(), idx: p.idx.clone(), mat: Default::default() }];
+        wood_lods(&mut part, &[px], 0.5);
+        part.lods.remove(0).1.remove(0)
+    }
+
+    #[test]
+    fn thin_twigs_become_ribbons_and_none_goes_missing() {
+        let p = twigs(20, 3, 0.01);
+        // (size of a pixel, ribbons expected): half a pixel is thicker than the twig from 0.017 on
+        for (px, thin) in [(0.012, false), (0.024, true), (0.05, true), (0.1, true)] {
+            let out = wood(&p, px);
+            assert!(!thin || out.len() * 2 < p.idx.len(), "pixel {px}: {} of {} indices left", out.len(), p.idx.len());
+            for (len, wide) in spans(&p, &out, 20) {
+                assert!((len - 0.8).abs() < 0.25 * px, "pixel {px}: a twig is {len} m long, not 0.8");
+                assert!(wide > 0.006, "pixel {px}: a twig is {wide} m wide");
+            }
+        }
+        assert_eq!(wood(&p, 0.012).len(), simplify_far(&p, 0.012 * WOOD_PX).len(), "twigs thicker than half a pixel do not become ribbons");
+    }
+
+    #[test]
+    fn wood_levels_keep_the_leaves_and_go_first() {
+        let leaf = crate::scene::Prim { mat: crate::scene::Material { cut: 0.5, ..Default::default() }, ..twigs(3, 3, 0.01) };
+        let mut part = Part { lods: vec![(9.0, vec![vec![], vec![]])], ..Part::new("tree", vec![], vec![], Default::default(), vec![]) };
+        part.prims = vec![twigs(20, 3, 0.01), leaf];
+        wood_lods(&mut part, &[0.03, 0.06], 0.5);
+        assert_eq!(part.lods.iter().map(|l| l.0).collect::<Vec<_>>(), [0.015, 0.03, 9.0]);
+        for l in &part.lods[..2] { assert_eq!(l.1[1], part.prims[1].idx); assert!(l.1[0].len() * 2 < part.prims[0].idx.len()); }
+    }
 }

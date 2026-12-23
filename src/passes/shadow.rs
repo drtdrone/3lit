@@ -51,8 +51,10 @@ pub(crate) fn record(
 }
 
 fn casters(rp: &mut wgpu::RenderPass, sc: &SceneGpu, pipes: (&wgpu::RenderPipeline, &wgpu::RenderPipeline), view: usize, cut: bool) {
+    // Pieces the sun rays test stay out of the sun's own maps
+    let sun = view <= 3 || view == 4 + DETAIL_TILE;
     rp.set_pipeline(pipes.0);
-    for d in sc.draws.iter().filter(|d| d.cast && d.pipe != P_CUT && !d.dith) { super::draw_part(rp, &sc.parts, &sc.vis_buf, d, view); }
+    for d in sc.draws.iter().filter(|d| d.cast && d.pipe != P_CUT && !d.dith && !(sun && d.ray && sc.parts[d.inst].rayed)) { super::draw_part(rp, &sc.parts, &sc.vis_buf, d, view); }
     if !cut { return; }
     let mut cut_bound = false;
     for d in sc.draws.iter().filter(|d| d.cast && (d.pipe == P_CUT || d.dith)) {

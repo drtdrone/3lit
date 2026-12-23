@@ -142,7 +142,7 @@ pub(crate) fn select(parts: &mut [PartGpu], scratch: &mut Vec<[f32; 20]>, q: &Pa
     scratch.clear();
     let mut drawn = (0u32, 0u64);
     for p in parts.iter_mut() {
-        let crate::render::PartGpu { data, sph, scl, lod_err, lod_shape, lv, keys, blend, moving, far, show, vis, cl, cast, lod_tris, .. } = p;
+        let crate::render::PartGpu { data, sph, scl, lod_err, lod_shape, lv, keys, blend, moving, far, show, vis, cl, cast, rayed, ray_all, lod_tris, .. } = p;
         let nlev = lod_err.len();
         *far = 0.0;
         if cl.dirty { cl.refresh(sph, scl); }
@@ -167,7 +167,7 @@ pub(crate) fn select(parts: &mut [PartGpu], scratch: &mut Vec<[f32; 20]>, q: &Pa
         for k in 0..crate::render::VIEWS {
             let detail = k == 4 + crate::render::DETAIL_TILE;
             // If there is no such LOD level, leave the entry empty (not drawn)
-            if (k == 2 && !q.shadow[1]) || (k == 3 && !q.shadow[2]) || (detail && q.detail_texel <= 0.0) || (k >= 4 && !detail && (k - 4 >= q.spots || (q.spot_mask & (1u32 << (k - 4))) == 0)) || (k >= 1 && !*cast) { for l in 0..nlev { vis[l][k] = (0, 0, false); } continue; }
+            if (k == 2 && !q.shadow[1]) || (k == 3 && !q.shadow[2]) || (detail && q.detail_texel <= 0.0) || (k >= 4 && !detail && (k - 4 >= q.spots || (q.spot_mask & (1u32 << (k - 4))) == 0)) || (k >= 1 && !*cast) || (*rayed && *ray_all && (detail || (1..=3).contains(&k))) { for l in 0..nlev { vis[l][k] = (0, 0, false); } continue; }
             if (!q.cull && nlev == 1 && !*moving) || (k == 1 && !q.shadow[0]) { vis[0][k] = (0, n, true); for l in 1..nlev { vis[l][k] = (0, 0, false); } continue; }
             let sh_texel = if (1..=3).contains(&k) { q.shadow_texel[k - 1] } else if detail { q.detail_texel } else { 0.0 };
             let up = if k == 0 || detail { 0 } else { q.shadow_lod[(k - 1).min(3)] as usize };
@@ -316,7 +316,7 @@ mod tests {
         let lod_err: Vec<f32> = [0.0, 0.05, 0.25, 1.0, 4.0][..nlev].to_vec();
         let buf = dev.create_buffer(&wgpu::BufferDescriptor { label: None, size: 80, usage: wgpu::BufferUsages::VERTEX, mapped_at_creation: false });
         let cl = Clusters::new(&sph, &scl);
-        PartGpu { water: Vec::new(), gen: 1, name: String::new(), lsph: [0.0, 0.0, 6.0, 7.0], half: glam::Vec3::splat(4.0), buf, data, sph, scl, base: vec![], lod_tris: vec![100; nlev], lod_err, lod_shape: 0b100,
+        PartGpu { ray: false, ray_all: false, blas: None, rayed: false, water: Vec::new(), gen: 1, name: String::new(), lsph: [0.0, 0.0, 6.0, 7.0], half: glam::Vec3::splat(4.0), buf, data, sph, scl, base: vec![], lod_tris: vec![100; nlev], lod_err, lod_shape: 0b100,
             lv: vec![0; n], keys: Vec::with_capacity(n), blend, moving: false, sea: false, far: 0.0, dith: [0.0, 1.0], show: true, vis: vec![[(0, 0, false); VIEWS]; nlev], skin: None, cl, cast: true }
     }
 

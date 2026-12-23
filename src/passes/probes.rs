@@ -194,6 +194,7 @@ fn hold(enc: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, sc: &SceneGpu, pr: 
     let mut f = Box::new(sc.frame_u);
     // Lamps near this probe. Spot tiles belong to the main camera's lamps: no per-frame spot shadows here (cached ones stay)
     crate::render::pick_lights(&mut f, l.lights, l.n_dyn, l.n_fix, l.fix_t, l.pick, Vec3::from(probe.pos), 1, false, false);
+    f.rays = [0.0; 4]; // has a shadow map of its own with every caster in it
     f.hist = [0.0; 4]; // a capture must not hold what was on screen
     f.under = [[0.0; 4]; 3]; // nor what the camera looks through
     f.nlight[3] = 0.0; // the light clusters belong to the main camera: loop over every light instead

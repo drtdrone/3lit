@@ -15,9 +15,9 @@ impl Geo {
     pub(super) fn center(&self) -> Vec3 { (self.lo + self.hi) * 0.5 }
     pub(super) fn half(&self) -> Vec3 { (self.hi - self.lo) * 0.5 }
     /// Empty buffers for a part whose LOD levels are final. None = small enough for one job, or its levels are still to be built
-    fn start(device: &wgpu::Device, p: &crate::scene::Part, auto_lod: bool) -> Option<Geo> {
+    fn start(device: &wgpu::Device, p: &crate::scene::Part, auto_lod: bool, rays: bool) -> Option<Geo> {
         if part_bytes(p) <= BAND || p.instances.is_empty() || (auto_lod && p.lod_auto && p.lods.is_empty()) { return None; }
-        let mk = |n: usize, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(&p.name), size: n as u64, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let mk = |n: usize, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(&p.name), size: n as u64, usage: usage | crate::rays::input(rays) | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let bufs = p.prims.iter().enumerate().map(|(k, q)| {
             let ib = |i: &[u32]| mk(i.len() * 4, wgpu::BufferUsages::INDEX);
             (mk(std::mem::size_of_val(&q.verts[..]), wgpu::BufferUsages::VERTEX), std::iter::once(ib(&q.idx)).chain(p.lods.iter().map(|(_, l)| ib(&l[k]))).collect())
@@ -117,7 +117,7 @@ impl Renderer {
         let s = std::mem::replace(&mut self.groups.slots[i], (0, Slot::Free)).1;
         self.groups.order.retain(|&k| k != i); self.groups.urgent.retain(|&k| k != i);
         if let (Slot::Ready(ids), Some(sc)) = (s, self.scene.as_mut()) {
-            for pid in ids { Self::drop_part(sc, pid); }
+            for pid in ids { Self::drop_part(sc, &mut self.joints, pid); }
             Self::reorder(sc);
         }
     }
@@ -170,7 +170,7 @@ impl Renderer {
                     let done = p.img.as_ref().map_or(0, |x| x.1);
                     (0, ((im.h - done) as usize * im.w as usize * 4).min(BAND))
                 } else if let Some(part) = p.desc.parts.get(p.next_part) {
-                    if p.geo.is_none() { p.geo = Geo::start(&self.device, part, self.tune.lod); }
+                    if p.geo.is_none() { p.geo = Geo::start(&self.device, part, self.tune.lod, self.rays.is_some()); }
                     match p.geo.as_ref().map(|g| g.left(part)) {
                         Some(n) if n > 0 => (3, n),
                         Some(_) => (1, part.instances.len() * 80 + 4096), // geometry is already in place

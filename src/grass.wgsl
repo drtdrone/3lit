@@ -168,7 +168,7 @@ fn fs_grass(i: GOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> 
   if (gu.mesh.x > 0.5) { c = mix(i.col.rgb * (0.88 + 0.24 * i.k.y), lin(vec3<f32>(0.415, 0.535, 0.315)), i.gnd); }
   let L = fr.sun_dir.xyz; let C = fr.sun_col.rgb;
   let ndl = dot(n, L); let nl = max(ndl, 0.0);
-  let sh = select(1.0, shadow_at(i.wpos, n), nl > 0.0);
+  let sh = shadow_if(nl > 0.0, i.wpos, n);
   var out = sunlit(c, n, i.wpos);
   out += 0.25 * max(-ndl, 0.0) * c * 0.31830988618 * C; // thin-blade transmission
   // anisotropic GGX specular along the blade length (roughness 0.45, F0 0.04)

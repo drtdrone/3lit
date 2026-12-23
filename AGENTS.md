@@ -77,8 +77,11 @@ For interactive windowed demos with built-in `--shot`, `--bench`, `--size`, and 
 | Cached static spot shadows | `r.set_fixed_lights(&lights, tile_size)` | `tests/clustered_lights.rs` |
 | Box-projected reflection probes | `r.set_probes(&[Probe { pos, min, max, margin }], 256)` | `examples/dusk_hangar.rs`, `tests/reflections.rs` |
 | 3-cascade sun shadows | `Env { shadow: true, shadow_half: 35.0, shadow_half2: 140.0, shadow_half3: 450.0, .. }` | `examples/dusk_hangar.rs`, `tests/shadows3.rs` |
+| Ray-traced sun shadows (experimental, fast GPUs) | `Tune { ray_shadows: true, .. }` at creation; `r.ray_shadows()` is `None` where the device cannot, `r.set_ray_shadows(false)` switches (recreate the renderer without it to also drop the shader cost). Solid still parts only; leaves, moving and skinned parts stay in the maps | `tests/ray_shadows.rs` |
 | Lake / river water with contact foam & Beer-Lambert absorption | `Material { mode: 5, blend: true, swap: [1.0, 0.0], imp: [shallow_r, g, b, turbidity], .. }` + `opt.tune.scene_copy = true` + `r.water = [t, wind_x, wind_y]` | `examples/water_grass.rs`, `examples/dusk_hangar.rs` |
 | Open sea with waves from your own formula | `r.set_sea(Some(&Sea { level, waves: vec![SeaWave::at(dir, k, omega, amp, phase, t, origin)], whitecaps, holes, .. }))` every frame + `opt.tune.scene_copy = true` + `r.water = [t, wind_x, wind_y]`; `Sea::height(x, y)` for things that float | `examples/open_sea.rs`, `tests/open_sea.rs` |
+| Line where muddy and clear water meet | `Sea { front: Some(SeaFront { line, drift, .. }), .. }`; the other water lies to the left of `line`, `drift` = current × time | `examples/open_sea.rs --view front`, `tests/sea_front.rs` |
+| Sandy beach wetted by the waves | `Material { sand: true, .. }` (with or without `ground`) with `Vertex::ext[0]` = share of sand and the mean colour in `Vertex::col`, plus `set_sea` | `examples/open_sea.rs --view swash`, `tests/sand.rs` |
 | View from below a lake or pond | `r.set_underwater(Some(Underwater::lake(level, turbidity)))` (the open sea does it by itself) + `opt.tune.scene_copy = true` + `r.set_water_ssr(24)` for things in the surface | `tests/underwater.rs`, `examples/open_sea.rs --view below` |
 | Loading without freezing the window | `r.warm_with(&scene, WarmExtra { fades: &parts_that_will_fade, sea: true })`, `Warm::run` on another thread, then `r.set_scene_warmed(&scene, warmed)` | `warm_tests` in `src/render.rs` |
 | Shoreline / piling wetness band | `r.set_wetness_level(Some(water_z))` | `examples/dusk_hangar.rs` |
@@ -108,7 +111,7 @@ For interactive windowed demos with built-in `--shot`, `--bench`, `--size`, and 
   - Enable `opt.tune.front_to_back = true` and `opt.tune.half_res_mist = true`.
   - Keep `Part::instances` batched per mesh instead of creating one `Part` per instance.
 - **Custom `ShaderExt` fails to compile**:
-  - All 5 hooks (`ext_vs`, `ext_shade`, `ext_ground`, `ext_surface`, `ext_bare`) must be defined.
+  - All 5 hooks (`ext_vs`, `ext_shade`, `ext_ground`, `ext_surface`, `ext_bare`) must be defined. `ext_pose` (bend vertices in every pass, shadows included) and `ext_ground_refl` are optional. If the hooks use `lp`, `ln` or `vo` only in modes other than 0 and 3, declare `const EXT_NO_PART_COORDS: bool = true;`: standard materials then hand over nine values less per vertex.
   - `@group(2) @binding(0) var t_scene` and `@group(2) @binding(1) var t_sdepth` are built into `shader.wgsl` — do not re-declare them with different names.
 
 ---

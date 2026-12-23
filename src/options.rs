@@ -5,12 +5,13 @@ use std::path::PathBuf;
 /// auto_latency = in a window locked to the display refresh, switch frame latency between 1 and 2 automatically (latency.rs; max_latency is the initial value)
 /// exit_on_gpu_error = exit the process on an uncaught wgpu error (exit code 3, for apps). Off = panic (same as wgpu default)
 /// ext = shader extension (ext.rs; none = renderer materials only)
+/// max_joints = joint matrices all skinned parts share, 64 bytes each (no more than the device's largest storage buffer binding holds)
 /// backends = GPU backends to use (e.g. wgpu::Backends::VULKAN, DX12, METAL). None = environment variable WGPU_BACKEND, or the platform default if that is unset
 #[derive(Clone, Debug)]
-pub struct Options { pub vsync: bool, pub max_latency: u32, pub auto_latency: bool, pub detail: bool, pub quality: String, pub scale: f32, pub tune: Tune, pub diag: Diag, pub exit_on_gpu_error: bool, pub ext: Option<crate::ext::ShaderExt>, pub backends: Option<wgpu::Backends> }
+pub struct Options { pub vsync: bool, pub max_latency: u32, pub auto_latency: bool, pub detail: bool, pub quality: String, pub scale: f32, pub tune: Tune, pub diag: Diag, pub exit_on_gpu_error: bool, pub ext: Option<crate::ext::ShaderExt>, pub backends: Option<wgpu::Backends>, pub max_joints: u32 }
 
 impl Default for Options {
-    fn default() -> Self { Options { vsync: false, max_latency: 1, auto_latency: false, detail: true, quality: "high".into(), scale: 1.0, tune: Tune::default(), diag: Diag::default(), exit_on_gpu_error: false, ext: None, backends: None } }
+    fn default() -> Self { Options { vsync: false, max_latency: 1, auto_latency: false, detail: true, quality: "high".into(), scale: 1.0, tune: Tune::default(), diag: Diag::default(), exit_on_gpu_error: false, ext: None, backends: None, max_joints: 4096 } }
 }
 
 /// Feature switches and tuning values. Defaults are the normal behavior; off values are for comparison and measurement
@@ -30,6 +31,10 @@ pub struct Tune {
     pub blend: bool,
     /// Sun shadows
     pub shadows: bool,
+    /// Sun shadows of solid parts that stand still by hardware ray tracing (exact at any distance), the rest by shadow maps as always. Read
+    /// when the renderer is created; without the device feature it changes nothing (`Renderer::ray_shadows` tells, `set_ray_shadows` switches).
+    /// For fast GPUs: it uses wgpu's experimental ray queries, more memory, and a share of a millisecond or more per frame. DX12 needs DXC
+    pub ray_shadows: bool,
     /// Smallest redraw rate \[Hz\] of far sun shadow cascades 1 and 2. They are redrawn every 2nd and 4th frame at most often; when frames
     /// come faster, the period grows so each still redraws at least this often (0 = keep the fixed 2 and 4 frame periods). Static geometry
     /// looks the same; casters that move beyond the near cascade update their far shadow at this rate. Sun changes redraw all cascades at once
@@ -117,7 +122,7 @@ impl Post {
 
 impl Default for Tune {
     fn default() -> Self {
-        Tune { cull: true, cut_pre: true, px_cull: true, lod: true, lod_px: 0.5, lod_normal_weight: 0.3, material_pipelines: true, blend: true, shadows: true, shadow_far_hz: [30.0, 15.0],
+        Tune { cull: true, cut_pre: true, px_cull: true, lod: true, lod_px: 0.5, lod_normal_weight: 0.3, material_pipelines: true, blend: true, shadows: true, ray_shadows: false, shadow_far_hz: [30.0, 15.0],
             msaa: None, shadow_size: None, macro_layers: None, uncapped: true, late_acquire: false, scene_copy: false, cloud_taa: true, bundles: false, light_clusters: true, pbr: true, ibl: true, skinning: true, particle_sort: true, particle_depth_collision: true, post: Post::default(),
             front_to_back: true, half_res_mist: true, half_res_scene_copy: false, water_ssr: 0, glossy_ssr: 0, gpu_cull: false }
     }

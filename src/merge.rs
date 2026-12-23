@@ -17,7 +17,7 @@ fn mergeable(m: &Material) -> bool {
 
 /// Material key without color
 fn key(m: &Material) -> [u32; 12] {
-    [m.emissive[0].to_bits(), m.emissive[1].to_bits(), m.emissive[2].to_bits(), m.metal.to_bits(), m.double as u32, m.unlit as u32, m.ground as u32,
+    [m.emissive[0].to_bits(), m.emissive[1].to_bits(), m.emissive[2].to_bits(), m.metal.to_bits(), m.double as u32, m.unlit as u32, m.ground_kind() as u32,
      m.layer as u32, m.decal as u32, m.shadow_only as u32, m.no_cast as u32, m.no_receive as u32 | (m.display as u32) << 1 | (m.glow_ch as u32) << 2]
 }
 
