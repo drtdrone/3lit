@@ -114,6 +114,18 @@ impl SeaState {
     pub(crate) fn new(sea: &Sea) -> Self { Self { sea: sea.clone(), built: None, part: None } }
     /// Take over new values without allocating (the lists keep their room)
     pub(crate) fn set(&mut self, s: &Sea) { self.sea.clone_from(s); }
+    /// The water to look through when `eye` is below the waves (and not inside a hull)
+    pub(crate) fn under(&self, eye: glam::Vec3) -> Option<crate::underwater::Underwater> {
+        let s = &self.sea;
+        let level = s.height(eye.x, eye.y);
+        if eye.z >= level || s.holes.iter().take(MAX_HOLES).any(|h| {
+            let (sn, cs) = h.yaw.sin_cos();
+            let (x, y) = (eye.x - h.center[0], eye.y - h.center[1]);
+            (x * cs + y * sn).abs() < h.half[0] && (y * cs - x * sn).abs() < h.half[1]
+        }) { return None; }
+        let var: f32 = s.waves.iter().take(MAX_WAVES).map(|w| 0.5 * w.amp * w.amp).sum();
+        Some(crate::underwater::Underwater { waves: 4.0 * var.sqrt(), ..crate::underwater::Underwater::sea(level, s.turbidity, s.deep) })
+    }
     pub(crate) fn stale(&self) -> bool { self.built != Some(self.sea.look()) }
     pub(crate) fn build(&mut self) -> crate::world::PartDesc { self.built = Some(self.sea.look()); crate::world::PartDesc { part: mesh(&self.sea), images: vec![ripples()] } }
 

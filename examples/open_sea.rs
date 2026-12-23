@@ -1,7 +1,7 @@
 //! Open sea: large waves lift the water surface (`Renderer::set_sea`), and things float on the very same formula (`Sea::height`):
 //! a barge (its inside kept dry by a `SeaHole`) and a line of buoys. Shallow water and foam appear by themselves along the beach.
 //!   cargo run --release --example open_sea
-//!   cargo run --release --example open_sea -- --shot open_sea.png [--view barge|beach|shore|near|sun|high]
+//!   cargo run --release --example open_sea -- --shot open_sea.png [--view barge|beach|shore|near|sun|high|below|up]
 mod common;
 use common::*;
 use glam::{Mat4, Vec3};
@@ -80,6 +80,7 @@ impl Demo for OpenSea {
     }
     fn setup(&mut self, r: &mut Renderer) {
         r.set_scene_copy(true);
+        if matches!(self.view.as_str(), "below" | "up") { r.set_water_ssr(24); }
         self.barge = r.part("barge").into_iter().collect();
         self.buoys = r.part("buoys");
     }
@@ -103,6 +104,9 @@ impl Demo for OpenSea {
             "beach" => camera(r, Vec3::new(-165.0, -60.0 + sway * 4.0, 7.0), Vec3::new(-120.0, 10.0, -1.0), 60.0),
             "near" => camera(r, Vec3::new(0.0, 0.0, 6.0), Vec3::new(-9.0, 12.0, 0.0), 60.0),
             "shore" => camera(r, Vec3::new(-165.0, -40.0, 45.0), Vec3::new(-135.0, 25.0, 0.0), 60.0),
+            // Below the waves the view turns by itself
+            "below" => camera(r, Vec3::new(20.0, 47.0 + sway, -4.0), Vec3::new(30.0, 60.0, -1.5), 90.0),
+            "up" => camera(r, Vec3::new(20.0, 42.0, -5.0), Vec3::new(26.0, 52.0, 3.0), 90.0),
             "high" => camera(r, Vec3::new(-260.0, -160.0, 90.0), Vec3::new(0.0, 60.0, 0.0), 60.0),
             "sun" => camera(r, Vec3::new(0.0, 0.0, 3.5), Vec3::new(75.0, 50.0, 0.0), 60.0),
             _ => camera(r, Vec3::new(2.0 + sway * 2.0, 2.0, 3.2), Vec3::new(26.0, 50.0, 1.0), 60.0),
@@ -112,6 +116,6 @@ impl Demo for OpenSea {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let view = std::env::args().skip_while(|a| a != "--view").nth(1).unwrap_or_default();
-    let sea = Sea { whitecaps: 0.012, ..Default::default() };
+    let sea = Sea { whitecaps: 0.012, turbidity: if matches!(view.as_str(), "below" | "up") { 0.08 } else { 0.3 }, ..Default::default() };
     run("trilit: open_sea", OpenSea { sea, view, barge: vec![], buoys: None })
 }

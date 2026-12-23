@@ -47,6 +47,9 @@ pub(crate) struct FrameU {
     pub(crate) water_plane: [f32; 4], pub(crate) refl_vp: [[f32; 4]; 4],
     /// Open sea (`Renderer::set_sea`)
     pub(crate) sea: crate::sea::SeaU,
+    /// Camera below the water (`Renderer::set_underwater`): (light lost per metre of depth, 1 + shafts; 0 = off), (light scattered at the
+    /// surface, its height), (light lost along the line of sight, height of the waves)
+    pub(crate) under: [[f32; 4]; 3],
 }
 /// Shadowed spot lights per frame (layers of the spot shadow maps)
 pub const SPOT_SHADOWS: usize = 4;
@@ -226,18 +229,16 @@ pub struct Renderer {
     uploads: crate::uploads::Uploads,
     /// Shared pipelines (14: kind × outdoor/indoor, then the two alpha-cut depth pre-pass ones), built on first use: under DX12 FXC
     /// each takes seconds, and with per-material pipelines on most maps need only the alpha-cut ones
-    pipes: Vec<Option<wgpu::RenderPipeline>>,
-    /// Per-material-kind pipelines (MODE and GROUND fixed): (pipe index, kind, ground) → index in spec
+    /// `spec`: per-material-kind pipelines (MODE and GROUND fixed), `spec_of`: (pipe index, kind, ground) → index in it.
+    /// `dpipes`, `dspec`: dithered variants (DITHER = 1) of both, built on first use by set_group_dither.
+    /// `disp_pipes`: display-space variants (DISPLAY = 1, non-sRGB target) of blended and additive pipelines: [blend, add] outdoor, then indoor; built on first use
+    dry: crate::wet::PipeSet,
+    /// The same for views from below the water, made from what `pipe_ids` lists (everything put in `dry`, in order)
+    wet: crate::wet::Wet, pipe_ids: Vec<PipeId>,
     kit: PipeKit,
-    spec: Vec<wgpu::RenderPipeline>,
-    spec_of: std::collections::HashMap<(usize, i32, i32), usize>,
-    /// Dithered variants (DITHER = 1) of pipes and spec, built on first use by set_group_dither
-    dpipes: Vec<Option<wgpu::RenderPipeline>>, dspec: Vec<Option<wgpu::RenderPipeline>>,
+    spec_of: crate::wet::SpecOf,
     /// (pipe, pso) pairs that newly need a dithered variant (scratch, kept to avoid allocation)
     dith_need: Vec<(usize, Option<usize>)>,
-    /// Display-space variants (DISPLAY = 1, non-sRGB target) of blended and additive pipelines: [blend, add] outdoor, then indoor; built on first use
-    disp_pipes: [Option<wgpu::RenderPipeline>; 4],
-    sky_pipe: wgpu::RenderPipeline,
     shadow_pipe: wgpu::RenderPipeline,
     shadow_opaque_pipe: wgpu::RenderPipeline,
     s_lin: wgpu::Sampler,
@@ -326,6 +327,8 @@ pub struct Renderer {
     /// Camera of the picture the scene copy holds from the last frame (None = nothing usable: first frame, new targets or scene)
     hist_vp: Option<Mat4>,
     sea: Option<crate::sea::SeaState>,
+    /// Water of the caller (`set_underwater`)
+    under: Option<crate::underwater::Underwater>,
     /// Water shader values: (time s, wind x, wind y \[m/s, ENU\]) — set by the caller every frame
     pub water: [f32; 3],
     /// Cloud drift \[m\]: mean wind x 2 accumulated over frame time. (accumulated drift, smoothed wind, previous time)
@@ -366,7 +369,8 @@ struct GrabTex { color: wgpu::Texture, depth: wgpu::Texture, color_copy: wgpu::T
 
 /// What is needed to build scene pipelines (per-material pipelines are added at scene upload)
 #[derive(Clone)]
-struct PipeKit { shader: wgpu::ShaderModule, layout: wgpu::PipelineLayout, format: wgpu::TextureFormat, msaa: u32, a2c: bool }
+pub(crate) struct PipeKit { shader: wgpu::ShaderModule, layout: wgpu::PipelineLayout, format: wgpu::TextureFormat, msaa: u32, a2c: bool, /** For views from below the water (wet.rs) */ wet: bool }
+impl PipeKit { pub(crate) fn wet(&self) -> Self { Self { wet: true, ..self.clone() } } }
 
 /// k: 0..6 outdoor variants, 6..12 indoor variants (same order), 12 = alpha-cut material depth pre-pass (no color), 13 = color only for pixels equal to that depth (outdoor).
 /// consts: shader pipeline constants (MODE and GROUND = fixed material kind; empty reads material values at runtime)
@@ -375,7 +379,7 @@ fn spec_consts(key: (usize, i32, i32)) -> [(&'static str, f64); 2] {
 }
 /// A scene pipeline built on demand. Key = (kind, MODE, GROUND) as in Renderer::spec_key. Spec sorts before FadeSpec, which needs its index
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum PipeId {
+pub(crate) enum PipeId {
     /// Compiled per material kind, or shared (the k of make_pipe)
     Spec((usize, i32, i32)), Base(usize),
     /// Draws in display space (blended, added; indoors + 6)
@@ -384,7 +388,7 @@ enum PipeId {
     FadeSpec((usize, i32, i32)), FadeBase(usize),
 }
 impl PipeId {
-    fn make(self, device: &wgpu::Device, kit: &PipeKit) -> wgpu::RenderPipeline {
+    pub(crate) fn make(self, device: &wgpu::Device, kit: &PipeKit) -> wgpu::RenderPipeline {
         const ON: (&str, f64) = ("DITHER", 1.0);
         match self {
             PipeId::Spec(k) => make_pipe(device, kit, k.0, &spec_consts(k)),
@@ -410,7 +414,27 @@ pub struct WarmExtra<'a> {
     /// An open sea will be set ([`Renderer::set_sea`])
     pub sea: bool,
 }
+/// The water a camera at `eye` looks through: what the caller set, else the open sea
+fn water_over(set: &Option<crate::underwater::Underwater>, sea: &Option<crate::sea::SeaState>, eye: Vec3) -> Option<crate::underwater::Underwater> {
+    set.filter(|w| eye.z < w.level).or_else(|| sea.as_ref().and_then(|s| s.under(eye)))
+}
+/// Height of a camera over the nearest water surface it may dive into, negative when it looks through `under`
+fn over_water(under: &Option<crate::underwater::Underwater>, set: &Option<crate::underwater::Underwater>, sea: &Option<crate::sea::SeaState>, eye: Vec3) -> Option<f32> {
+    if under.is_some() { return Some(-1.0); }
+    set.iter().map(|w| w.level).chain(sea.iter().map(|s| s.sea.level)).map(|l| (eye.z - l).max(0.0)).min_by(f32::total_cmp)
+}
+pub(crate) fn make_sky(device: &wgpu::Device, kit: &PipeKit) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("sky"), layout: Some(&kit.layout),
+        vertex: wgpu::VertexState { module: &kit.shader, entry_point: Some("vs_sky"), compilation_options: Default::default(), buffers: &[] },
+        fragment: Some(wgpu::FragmentState { module: &kit.shader, entry_point: Some("fs_sky"), compilation_options: wgpu::PipelineCompilationOptions { constants: &[("WET", kit.wet as i32 as f64)], ..Default::default() }, targets: &[Some(wgpu::ColorTargetState { format: kit.format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+        primitive: Default::default(),
+        depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
+        multisample: wgpu::MultisampleState { count: kit.msaa, ..Default::default() }, multiview_mask: None, cache: None,
+    })
+}
 fn make_pipe(device: &wgpu::Device, kit: &PipeKit, k: usize, consts: &[(&str, f64)]) -> wgpu::RenderPipeline {
+    let consts = &[consts, &[("WET", kit.wet as i32 as f64)]].concat()[..];
     let vbl = [
             Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 7 => Float32x4, 9 => Float32x4] }),
             Some(wgpu::VertexBufferLayout { array_stride: 80, step_mode: wgpu::VertexStepMode::Instance, attributes: &wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 8 => Float32x4] }),
@@ -761,14 +785,7 @@ impl Renderer {
                 Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 7 => Float32x4, 9 => Float32x4] }),
                 Some(wgpu::VertexBufferLayout { array_stride: 80, step_mode: wgpu::VertexStepMode::Instance, attributes: &wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 8 => Float32x4] }),
             ];
-        let sky_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sky"), layout: Some(&layout),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_sky"), compilation_options: Default::default(), buffers: &[] },
-            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_sky"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: scene_fmt, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
-            primitive: Default::default(),
-            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
-            multisample: wgpu::MultisampleState { count: msaa, ..Default::default() }, multiview_mask: None, cache: None,
-        });
+        let sky_pipe = make_sky(&device, &PipeKit { shader: shader.clone(), layout: layout.clone(), format: scene_fmt, msaa, a2c: false, wet: false });
         if let Some(p) = progress { p.step(); }
         // Shadow: normal Z (near 0), orthographic from the sun. bias −0.0004 is added to the compare depth in the shader
         let shadow_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -822,7 +839,7 @@ impl Renderer {
         let fix = crate::passes::fixed_shadow::FixedShadows::new(&device, &spot_bgl, &joint_buf, 0, 1);
         let probe_kit = crate::passes::probes::Kit::new(&device, &queue);
         let probes = crate::passes::probes::Probes::new(&device, &probe_kit, scene_fmt, msaa, 0, 1, &spot_bgl, &joint_buf);
-        let kit = PipeKit { shader, layout, format: scene_fmt, msaa, a2c: opt.diag.alpha_to_coverage };
+        let kit = PipeKit { shader, layout, format: scene_fmt, msaa, a2c: opt.diag.alpha_to_coverage, wet: false };
         let pipes: Vec<Option<wgpu::RenderPipeline>> = (0..14).map(|_| None).collect();
         let s_lin = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::MipmapFilterMode::Linear, ..Default::default() });
         let s_rep = device.create_sampler(&wgpu::SamplerDescriptor { address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat, mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::MipmapFilterMode::Linear, anisotropy_clamp: 8, ..Default::default() });
@@ -860,8 +877,8 @@ impl Renderer {
         let mut post = crate::passes::post::PostPass::new(&device, &queue, format, DEPTH);
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.half_res_scene_copy, opt.tune.post.active(), &mut post, &refl_dummy_v);
-        Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, mats: Default::default(), uploads: Default::default(), pipes, kit, spec: Vec::new(), spec_of: std::collections::HashMap::new(), dpipes: (0..14).map(|_| None).collect(), dspec: Vec::new(), dith_need: Vec::new(), disp_pipes: Default::default(), sky_pipe, shadow_pipe, shadow_opaque_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
-            clear: [0.01, 0.01, 0.012], shadow_ground: None, shadow_detail: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, probe_auto: false, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, moon_tex, moon_view, moon_scale, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, sh_clock: None, sh_dt: 0.0, sh_age: [0; 2], inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, hist_vp: None, sea: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, screens: Default::default(), scale, dpr, rsize })
+        Ok(Self { mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, mats: Default::default(), uploads: Default::default(), dry: crate::wet::PipeSet { pipes, spec: vec![], dpipes: (0..14).map(|_| None).collect(), dspec: vec![], disp_pipes: Default::default(), sky: sky_pipe }, wet: Default::default(), pipe_ids: vec![], kit, spec_of: Default::default(), dith_need: Vec::new(), shadow_pipe, shadow_opaque_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
+            clear: [0.01, 0.01, 0.012], shadow_ground: None, shadow_detail: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, probe_auto: false, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, moon_tex, moon_view, moon_scale, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joint_used: 0, auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, sh_clock: None, sh_dt: 0.0, sh_age: [0; 2], inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, hist_vp: None, sea: None, under: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, screens: Default::default(), scale, dpr, rsize })
     }
 
     /// Upload an RGBA8 texture with GPU mipmaps and return both sRGB and linear views (same underlying texture).
@@ -1165,7 +1182,7 @@ impl Renderer {
         let mut ids = vec![];
         let mut add = |m: &crate::scene::Material, fade: bool| {
             if let Some(k) = self.spec_key(m, outdoor) { ids.push(PipeId::Spec(k)); if fade { ids.push(PipeId::FadeSpec(k)); } }
-            for k in self.base_keys(m, outdoor) { if k < self.pipes.len() { ids.push(PipeId::Base(k)); if fade { ids.push(PipeId::FadeBase(k)); } } }
+            for k in self.base_keys(m, outdoor) { if k < self.dry.pipes.len() { ids.push(PipeId::Base(k)); if fade { ids.push(PipeId::FadeBase(k)); } } }
             let pipe = self.pipe_of(m);
             if m.display && pipe >= P_BLEND { ids.push(PipeId::Display(pipe + if outdoor { 0 } else { 6 })); }
         };
@@ -1176,28 +1193,21 @@ impl Renderer {
         ids.retain(|&id| !self.built(id)); ids
     }
     /// Place of a display-space pipeline in disp_pipes
-    fn disp_slot(k: usize) -> usize { if k >= 6 { k - 6 - P_BLEND + 2 } else { k - P_BLEND } }
+    pub(crate) fn disp_slot(k: usize) -> usize { if k >= 6 { k - 6 - P_BLEND + 2 } else { k - P_BLEND } }
     fn built(&self, id: PipeId) -> bool {
         match id {
             PipeId::Spec(k) => self.spec_of.contains_key(&k),
-            PipeId::Base(k) => self.pipes[k].is_some(),
-            PipeId::Display(k) => self.disp_pipes[Self::disp_slot(k)].is_some(),
-            PipeId::FadeSpec(k) => self.spec_of.get(&k).and_then(|&i| self.dspec.get(i)).is_some_and(|p| p.is_some()),
-            PipeId::FadeBase(k) => self.dpipes[k].is_some(),
+            PipeId::Base(k) => self.dry.pipes[k].is_some(),
+            PipeId::Display(k) => self.dry.disp_pipes[Self::disp_slot(k)].is_some(),
+            PipeId::FadeSpec(k) => self.spec_of.get(&k).and_then(|&i| self.dry.dspec.get(i)).is_some_and(|p| p.is_some()),
+            PipeId::FadeBase(k) => self.dry.dpipes[k].is_some(),
         }
     }
     fn store(&mut self, id: PipeId, p: wgpu::RenderPipeline) {
         if self.built(id) { return; }
-        match id {
-            PipeId::Spec(k) => { self.spec.push(p); self.spec_of.insert(k, self.spec.len() - 1); }
-            PipeId::Base(k) => self.pipes[k] = Some(p),
-            PipeId::Display(k) => self.disp_pipes[Self::disp_slot(k)] = Some(p),
-            PipeId::FadeSpec(k) => if let Some(&i) = self.spec_of.get(&k) {
-                if self.dspec.len() <= i { self.dspec.resize_with(i + 1, || None); }
-                self.dspec[i] = Some(p);
-            },
-            PipeId::FadeBase(k) => self.dpipes[k] = Some(p),
-        }
+        if let PipeId::Spec(k) = id { self.spec_of.insert(k, self.dry.spec.len()); }
+        self.dry.put(&self.spec_of, id, p);
+        self.pipe_ids.push(id);
     }
     /// Build a pipeline here and now if it is not there yet
     fn ensure(&mut self, id: PipeId) { if !self.built(id) { let p = id.make(&self.device, &self.kit); self.store(id, p); } }
@@ -1321,7 +1331,7 @@ impl Renderer {
             let cast = !m.blend && !m.add && !m.ground && !m.unlit && !m.no_cast;
             // Alpha-cut materials share the two depth pre-pass pipelines. Others use pipelines compiled per material kind (disabled with NATIVE_NOSPEC)
             let pso = self.spec_key(m, outdoor).map(|key| { self.ensure(PipeId::Spec(key)); self.spec_of[&key] });
-            for k in self.base_keys(m, outdoor) { if k < self.pipes.len() { self.ensure(PipeId::Base(k)); } }
+            for k in self.base_keys(m, outdoor) { if k < self.dry.pipes.len() { self.ensure(PipeId::Base(k)); } }
             draws.push(Draw { vb, lods, inst: usize::MAX, mat, pipe, cast, show: !m.shadow_only, pso, dr: DITH_ALL, dith: false, disp });
         }
         pg.cast = draws.iter().any(|d| d.cast);
@@ -1482,7 +1492,7 @@ impl Renderer {
             return self.ensure(PipeId::FadeSpec(key));
         }
         let ks = [pipe + if outdoor { 0 } else { 6 }, if pipe == P_CUT { 12 } else { usize::MAX }, if pipe == P_CUT { 13 } else { usize::MAX }];
-        for k in ks { if k < self.dpipes.len() { self.ensure(PipeId::FadeBase(k)); } }
+        for k in ks { if k < self.dry.dpipes.len() { self.ensure(PipeId::FadeBase(k)); } }
     }
     fn reorder(sc: &mut SceneGpu) {
         sc.bundles = None;
@@ -1716,6 +1726,9 @@ impl Renderer {
         let kpx = h as f32 / (2.0 * (v.fov_y * 0.5).tan());
         f.shadow_px[3] = kpx;
         f.hist = [0.0; 4]; // the scene copy belongs to the main camera
+        let under = water_over(&self.under, &self.sea, v.eye);
+        let wet = self.wet.update(&self.device, &self.kit, &self.dry, &self.spec_of, &self.pipe_ids, over_water(&under, &self.under, &self.sea, v.eye), false);
+        crate::underwater::Underwater::fill(under.as_ref().filter(|_| wet), &mut f, v.eye.z);
         f.water2[2] = 1.0 / w as f32; f.water2[3] = 1.0 / h as f32;
         self.queue.write_buffer(&sc.frame_buf, 0, bytemuck::bytes_of(&f));
         let mut planes = [[glam::Vec4::ZERO; 6]; VIEWS];
@@ -1731,7 +1744,8 @@ impl Renderer {
         let (single, single_u) = (&cam.off.1, &cam.off.2);
         let (cv, rv, st) = match &cam.ms { Some((m, _)) => (m, Some(single), wgpu::StoreOp::Discard), None => (single, None, wgpu::StoreOp::Store) };
         let disp_u = match &cam.ms { Some((_, mu)) => (mu, Some(single_u)), None => (single_u, None) };
-        let res = crate::passes::scene::Res { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, disp_pipes: &self.disp_pipes, disp_target: (!sc.disp_order.is_empty()).then_some(disp_u), sky: &self.sky_pipe, grass: None, clouds: None, cut_pre: self.cut_pre, front_to_back: self.tune.front_to_back, scene_bg: &self.dummy_scene_bg, particles: None, points: (!self.points.is_empty()).then_some(&self.points), pools: (!self.pools.is_dark(&self.glow)).then_some((&self.pools, &self.glow)), half_res_mist: false };
+        let ps = self.wet.set().filter(|_| wet).unwrap_or(&self.dry);
+        let res = crate::passes::scene::Res { pipes: &ps.pipes, spec: &ps.spec, dpipes: &ps.dpipes, dspec: &ps.dspec, disp_pipes: &ps.disp_pipes, disp_target: (!sc.disp_order.is_empty()).then_some(disp_u), sky: &ps.sky, grass: None, clouds: None, cut_pre: self.cut_pre, front_to_back: self.tune.front_to_back, scene_bg: &self.dummy_scene_bg, particles: None, points: (!self.points.is_empty()).then_some(&self.points), pools: (!self.pools.is_dark(&self.glow)).then_some((&self.pools, &self.glow)), half_res_mist: false };
         crate::passes::scene::record(&mut enc, sc, &res, (cv, rv, st), &cam.depth, self.clear, None, None);
         match &cam.off.3 {
             Some(bg) => self.post.composite_into(&self.queue, &mut enc, bg, &comp_u, &s.view, post),
@@ -1925,6 +1939,13 @@ impl Renderer {
             (None, st) => if let Some(id) = st.take().and_then(|st| st.part) { self.remove_part(id); },
         }
     }
+    /// Water to look through whenever a camera is below its level (a lake, a pool), None = none. Set the level over the camera, or none
+    /// where there is no water. The open sea ([`Self::set_sea`]) needs no call: below its waves the view turns by itself, unless water set
+    /// here covers the camera. The surface from below shows the sky bent into Snell's window; with `set_scene_copy(true)` and `set_water_ssr` also what stands
+    /// above the water and what it mirrors from below. The change happens for the whole picture as the camera passes the surface.
+    /// The pipelines for it are built on another thread once the camera is within 30 m of the water; until then the view from below stays dry
+    /// (a frame saved as a picture waits for them)
+    pub fn set_underwater(&mut self, w: Option<crate::underwater::Underwater>) { self.under = w; }
     /// Upload the surface of the sea when it is new, its look changed or the scene was replaced
     fn ensure_sea(&mut self) {
         if self.scene.is_none() { return; }
@@ -2114,8 +2135,12 @@ impl Renderer {
                 sc.frame_u.water = [self.water[0] % 3600.0, wx, wy, slope];
                 sc.frame_u.water2 = [(0.003 + 0.00512 * ws - 0.1464 * slope * slope).max(0.0), self.water[0] % 1600.0, 1.0 / self.rsize.0.max(1) as f32, 1.0 / self.rsize.1.max(1) as f32];
                 if let Some(st) = &self.sea { st.place(sc, v.eye); }
+                let under = water_over(&self.under, &self.sea, v.eye);
+                let wet = self.wet.update(&self.device, &self.kit, &self.dry, &self.spec_of, &self.pipe_ids, over_water(&under, &self.under, &self.sea, v.eye), shot.is_some());
+                crate::underwater::Underwater::fill(under.as_ref().filter(|_| wet), &mut sc.frame_u, v.eye.z);
                 sc.frame_u.water_plane = crate::passes::water_refl::OFF;
-                if let (Some(m), Some(wr)) = (self.water_refl, &mut self.water_refl_tex) {
+                // from below there is nothing for the planar picture to mirror
+                if let (Some(m), Some(wr), true) = (self.water_refl, &mut self.water_refl_tex, sc.frame_u.under[0][3] == 0.0) {
                     let pick = crate::passes::water_refl::Pick { kpx, lod_px: self.lod_px, px_cull: if self.px_cull { self.quality.px_cull } else { 0.0 }, shape_lod: self.quality.shape_lod, cull: self.cull };
                     wr.prepare(&self.device, &mut self.uploads, sc, v, m, &pick, self.frame_n.into());
                 }
@@ -2158,9 +2183,10 @@ impl Renderer {
                 }
                 t2 = std::time::Instant::now();
                 if !sc.scratch.is_empty() { self.uploads.write(&self.device, &sc.vis_buf, 0, bytemuck::cast_slice(&sc.scratch)); }
-                if self.tune.bundles && self.device.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE) {
+                if wet { sc.bundles = None; } // recorded with the dry pipelines
+                if !wet && self.tune.bundles && self.device.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE) {
                     if sc.bundles.is_none() {
-                        let s = crate::passes::bundle::Spec { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, sky: &self.sky_pipe, cut_pre: self.cut_pre, scene_bg: &self.tg.scene_bg,
+                        let s = crate::passes::bundle::Spec { pipes: &self.dry.pipes, spec: &self.dry.spec, dpipes: &self.dry.dpipes, dspec: &self.dry.dspec, sky: &self.dry.sky, cut_pre: self.cut_pre, scene_bg: &self.tg.scene_bg,
                             color: self.scene_fmt, depth: DEPTH, msaa: if self.quality.msaa { MSAA } else { 1 }, shadow_pipe: &self.shadow_pipe };
                         sc.bundles = Some(crate::passes::bundle::Bundles::build(&self.device, sc, &s));
                     }
@@ -2205,7 +2231,7 @@ impl Renderer {
                     }
                     Pass::LightCull => { if sc.frame_u.nlight[3] > 0.5 { self.light_culler.cull(&mut enc, &sc.cull_bg, twc(Pass::LightCull)); } }
                     Pass::Reflect => if let Some(wr) = self.water_refl_tex.as_ref().filter(|w| w.due()) {
-                        let res = crate::passes::probes::Res { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, sky: &self.sky_pipe, scene_bg: &self.dummy_scene_bg, clear };
+                        let res = crate::passes::probes::Res { pipes: &self.dry.pipes, spec: &self.dry.spec, dpipes: &self.dry.dpipes, dspec: &self.dry.dspec, sky: &self.dry.sky, scene_bg: &self.dummy_scene_bg, clear };
                         crate::passes::water_refl::record(&mut enc, &self.queue, sc, wr, &res, &self.dummy_scene_bg, tw(Pass::Reflect));
                     },
                     Pass::Scene => {
@@ -2213,7 +2239,7 @@ impl Renderer {
                         // Lamps with cached shadows still to draw would light a capture through walls: wait for them
                         if !self.probes.pending.is_empty() && (self.fix.pending.is_empty() || !self.tune.shadows) {
                             let mut lit = crate::passes::probes::Lit { lights: &self.lights, n_dyn: self.n_dyn, n_fix: self.n_fix, fix_t: self.fix.size, pick: &mut self.light_pick, points: &self.points, pools: &self.pools, shadow_pipe: &self.spot_pipe };
-                            let res = crate::passes::probes::Res { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, sky: &self.sky_pipe, scene_bg: &self.tg.scene_bg, clear };
+                            let res = crate::passes::probes::Res { pipes: &self.dry.pipes, spec: &self.dry.spec, dpipes: &self.dry.dpipes, dspec: &self.dry.dspec, sky: &self.dry.sky, scene_bg: &self.tg.scene_bg, clear };
                             crate::passes::probes::record(&mut enc, &self.queue, sc, &mut self.probes, &self.probe_kit, &res, &mut lit, self.probe_budget);
                         }
                         // Scene target: (with MSAA, multisample → resolve) scene image (off when drawn smaller, otherwise the surface)
@@ -2228,7 +2254,8 @@ impl Renderer {
                             match &self.tg.ms_u { Some(m) => (m.clone(), Some(single_u)), None => (single_u, None) }
                         });
                         let use_half = self.tune.half_res_mist && self.particles.has_half_res();
-                        let res = crate::passes::scene::Res { pipes: &self.pipes, spec: &self.spec, dpipes: &self.dpipes, dspec: &self.dspec, disp_pipes: &self.disp_pipes, disp_target: disp_u.as_ref().map(|(c, r)| (c, r.as_ref())), sky: &self.sky_pipe, grass: self.grass.as_ref(), clouds: self.clouds.as_ref(), cut_pre: self.cut_pre, front_to_back: self.tune.front_to_back, scene_bg: &self.tg.scene_bg, particles: (!self.particles.is_empty()).then_some(&self.particles), points: (!self.points.is_empty()).then_some(&self.points), pools: (!self.pools.is_dark(&self.glow)).then_some((&self.pools, &self.glow)), half_res_mist: use_half };
+                        let ps = self.wet.set().filter(|_| wet).unwrap_or(&self.dry);
+                        let res = crate::passes::scene::Res { pipes: &ps.pipes, spec: &ps.spec, dpipes: &ps.dpipes, dspec: &ps.dspec, disp_pipes: &ps.disp_pipes, disp_target: disp_u.as_ref().map(|(c, r)| (c, r.as_ref())), sky: &ps.sky, grass: self.grass.as_ref(), clouds: self.clouds.as_ref(), cut_pre: self.cut_pre, front_to_back: self.tune.front_to_back, scene_bg: &self.tg.scene_bg, particles: (!self.particles.is_empty()).then_some(&self.particles), points: (!self.points.is_empty()).then_some(&self.points), pools: (!self.pools.is_dark(&self.glow)).then_some((&self.pools, &self.glow)), half_res_mist: use_half };
                         let grab = self.tg.grab.as_ref().map(|g| crate::passes::scene::Grab { color: &g.color, depth: &g.depth, color_copy: &g.color_copy, depth_copy: &g.depth_copy, msaa_resolve: g.msaa_depth_bg.as_ref().map(|bg| (&self.post, bg, &g.depth_copy_v)), half_copy: g.half_copy_bg.as_ref().map(|bg| (&self.post, bg, &g.color_copy_v, &g.depth_copy_v)) });
                         crate::passes::scene::record(&mut enc, sc, &res, (cv, rv, st), &self.tg.depth, clear, if rep + 1 == reps { tw(Pass::Scene) } else { None }, grab);
                         if use_half {
@@ -2517,7 +2544,7 @@ mod warm_tests {
                 r.set_scene_warmed(&scene, made);
                 assert_eq!(r.missing(scene.parts.iter(), &fades(), true, true), vec![], "left to build after warming");
             } else { r.set_scene(&scene); }
-            let have = r.spec.len();
+            let have = r.dry.spec.len();
             let g = r.add_group(crate::world::GroupDesc { name: "g".into(), parts: fades(), images: vec![] }).unwrap();
             for _ in 0..50 { r.pump_uploads(); r.frame(Some(&view), None, None).unwrap(); }
             r.set_group_dither(g, 0.0, 0.5);
@@ -2525,7 +2552,7 @@ mod warm_tests {
             let out = std::env::temp_dir().join(format!("trilit_warm_{warm}.png"));
             for _ in 0..3 { r.frame(Some(&view), None, None).unwrap(); }
             r.frame(Some(&view), None, Some(&out)).unwrap();
-            if warm { assert_eq!(r.spec.len(), have, "a material pipeline was built after warming"); } else { assert!(r.spec.len() > have, "the check sees pipelines built late"); }
+            if warm { assert_eq!(r.dry.spec.len(), have, "a material pipeline was built after warming"); } else { assert!(r.dry.spec.len() > have, "the check sees pipelines built late"); }
             image::open(&out).unwrap().to_rgba8()
         };
         let new = || Renderer::new_headless((300, 200), &Options::default()).unwrap();

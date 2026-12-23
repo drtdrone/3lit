@@ -21,6 +21,8 @@ pub mod lightpools;
 pub mod moonmap;
 pub mod screens;
 pub mod sea;
+pub mod underwater;
+mod wet;
 pub mod scene;
 pub mod skin;
 pub mod world;

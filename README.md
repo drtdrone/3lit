@@ -23,6 +23,7 @@ and for dense indoor scenes, at high frame rates.
 - Tree rendering: leaves, bark, leaf cards that thin out with distance without visible switching (`lod::card_lods`), and octahedral impostors baked on the GPU
 - Water (lake and river shading with flow, depth-delta contact foam, soft water edges, Beer-Lambert shallow underwater absorption/refraction, shoreline wetness line via `set_wetness_level`, sun glints, dynamic light specular reflections, planar reflections of one water plane, given by height (`set_water_reflection`) or picked from the water in view at any height and tilt (`set_water_reflection_auto`), and screen-space reflections at any water height via `set_water_ssr`), near-camera grass, volumetric clouds (2×2 temporal checkerboard reprojection)
 - Open sea (`Renderer::set_sea`): up to 32 sine waves whose directions, amplitudes and phases the caller gives each frame, so the drawn surface is the one a buoyancy model uses (mesh vertices within 1 cm of the formula out to 50 m); wind ripples, whitecaps on the crests, shallow water and foam along the shore (needs the scene copy), dry holes for hulls
+- View from below the water (by itself under the open sea, `Renderer::set_underwater` for lakes): light lost per colour along the view and with depth, the water's own glow (brightest toward the sun), shafts of sunlight, Snell's window with the world above bent into it, and around it the mirrored deep (things on screen with `set_water_ssr`). The shader code for it lives in a second set of pipelines, so views from above pay nothing
 - GPU particles: a compute pass moves them (gravity, linear and quadratic drag toward the wind, jet breakup after a distance flown, up to 8 collision planes or rectangles, optional scene depth-buffer collision, splashes spawned on the GPU into up to 3 other systems), optional GPU bitonic back-to-front depth sorting, camera-facing or velocity-stretched quads draw only the live ones; random rotation + 2-octave procedural noise alpha erosion for organic smoke/mist, optional half-resolution bilateral-upsampled mist pass (`Tune::half_res_mist`), soft edges against surfaces, clear water drops that refract the scene behind them, reflect the sky and catch sun glints and rainbow colours
 - Shader extensions: append your own WGSL material, ground and surface hooks
 - Optional copy of the opaque scene for refraction, water absorption/contact foam, and heat-haze materials (works both with and without MSAA)
@@ -87,7 +88,7 @@ All scenes are built in code; no asset files are needed.
 | `streaming` | Tiles uploaded nearest first and dropped out of range (`add_group`, `remove_group`) |
 | `lod_impostor` | 6000 trees that switch to baked impostors in the distance |
 | `water_grass` | A lake and a river, with grass near the camera (`set_grass`) |
-| `open_sea` | A beach, an island, a barge in its dry hole and buoys riding the drawn waves (`set_sea`); `--view barge\|beach\|shore\|near\|sun\|high` |
+| `open_sea` | A beach, an island, a barge in its dry hole and buoys riding the drawn waves (`set_sea`); `--view barge\|beach\|shore\|near\|sun\|high\|below\|up` (the last two from under water) |
 | `moon` | The moon at real size and distance from the ground and up close, with a surface map you supply (`set_moon_map`; for example the public NASA SVS CGI Moon Kit maps). Headless: writes four PNGs, no `--shot` |
 | `glass_heat` | Extension shader reading the scene copy: glass refraction and heat haze |
 | `reflection_cost` | Frame time of screen-space reflections (glossy floor, water) and of the planar water mirror on one scene, against none. Headless: prints a table, `--shots <dir>` writes PNGs, no `--shot` |
@@ -292,7 +293,8 @@ These keep tile-based GPUs (Apple) fast and cost nothing on desktop GPUs:
 - Indoor scenes still take their main light from pre-baked lighting (`Scene::bake`).
 - Planar water reflections mirror one plane at a time (other water falls back to screen-space reflections or the sky colour) and hold no grass, particles or volumetric clouds.
 - Screen-space reflections (`set_water_ssr`) are for water only; they miss what is off screen or hidden, and objects thinner than a ray step break up.
-- The open sea has no view from below the surface, its waves do not steepen, turn or break toward a shore, and hull holes are rectangles. Shore foam and shallow colour need `set_scene_copy(true)`.
+- From below the water, the picture changes over as a whole when the camera passes the surface (no waterline across the lens), and volumetric clouds are missing from Snell's window.
+- The open sea's waves do not steepen, turn or break toward a shore, and hull holes are rectangles. Shore foam and shallow colour need `set_scene_copy(true)`.
 - The glTF loader does not read morph targets or Draco compression yet.
 
 ## Testing & Requirements
