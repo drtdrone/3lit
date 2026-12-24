@@ -51,7 +51,7 @@ pub fn args() -> Args {
             other if !other.starts_with("--") && a.file.is_none() => a.file = Some(PathBuf::from(other)),
             "--bench" => a.bench = it.next().and_then(|v| v.parse().ok()),
             "--scale" | "--sun" | "--view" | "--water" => { it.next(); } // read by the examples that use them
-            "--no-feed" | "--no-rocks" => {} // live_screens, rocky_shore
+            "--no-feed" | "--no-rocks" | "--flat" => {} // live_screens, rocky_shore, ground_textures
             other => eprintln!("unknown argument: {other}"),
         }
     }
