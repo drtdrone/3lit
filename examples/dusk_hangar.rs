@@ -957,10 +957,10 @@ impl Demo for DuskHangar {
             Material { base: [0.88, 0.66, 0.12, 1.0], metal: 0.35, roughness: 0.45, ..Default::default() },
             vec![
                 Mat4::from_scale_rotation_translation(Vec3::new(0.18, 8.5, 0.015), Quat::IDENTITY, Vec3::new(0.0, 16.0, 0.415)),
-                // Steel floatplane beaching trolley frame under Seaplane #1 (x = +-1.52, y = 22.8)
-                Mat4::from_scale_rotation_translation(Vec3::new(3.6, 4.4, 0.10), Quat::IDENTITY, Vec3::new(0.0, 22.8, 0.52)),
-                Mat4::from_scale_rotation_translation(Vec3::new(0.20, 4.8, 0.14), Quat::IDENTITY, Vec3::new(-1.52, 22.8, 0.56)),
-                Mat4::from_scale_rotation_translation(Vec3::new(0.20, 4.8, 0.14), Quat::IDENTITY, Vec3::new( 1.52, 22.8, 0.56)),
+                // Steel floatplane beaching trolley frame under Seaplane #1 (x = +-1.27, y = 22.8)
+                Mat4::from_scale_rotation_translation(Vec3::new(3.1, 4.4, 0.10), Quat::IDENTITY, Vec3::new(0.0, 22.8, 0.52)),
+                Mat4::from_scale_rotation_translation(Vec3::new(0.20, 4.8, 0.14), Quat::IDENTITY, Vec3::new(-1.27, 22.8, 0.56)),
+                Mat4::from_scale_rotation_translation(Vec3::new(0.20, 4.8, 0.14), Quat::IDENTITY, Vec3::new( 1.27, 22.8, 0.56)),
                 // Towbar extending forward from dolly
                 Mat4::from_scale_rotation_translation(Vec3::new(0.10, 2.2, 0.07), Quat::IDENTITY, Vec3::new(0.0, 19.5, 0.48)),
             ],
@@ -972,10 +972,10 @@ impl Demo for DuskHangar {
             ci.clone(),
             Material { base: [0.11, 0.12, 0.14, 1.0], metal: 0.65, roughness: 0.45, ..Default::default() },
             vec![
-                Mat4::from_scale_rotation_translation(Vec3::new(0.18, 0.44, 0.44), Quat::IDENTITY, Vec3::new(-1.78, 24.6, 0.52)),
-                Mat4::from_scale_rotation_translation(Vec3::new(0.18, 0.44, 0.44), Quat::IDENTITY, Vec3::new( 1.78, 24.6, 0.52)),
-                Mat4::from_scale_rotation_translation(Vec3::new(0.18, 0.44, 0.44), Quat::IDENTITY, Vec3::new(-1.78, 21.0, 0.52)),
-                Mat4::from_scale_rotation_translation(Vec3::new(0.18, 0.44, 0.44), Quat::IDENTITY, Vec3::new( 1.78, 21.0, 0.52)),
+                Mat4::from_scale_rotation_translation(Vec3::new(0.18, 0.44, 0.44), Quat::IDENTITY, Vec3::new(-1.53, 24.6, 0.52)),
+                Mat4::from_scale_rotation_translation(Vec3::new(0.18, 0.44, 0.44), Quat::IDENTITY, Vec3::new( 1.53, 24.6, 0.52)),
+                Mat4::from_scale_rotation_translation(Vec3::new(0.18, 0.44, 0.44), Quat::IDENTITY, Vec3::new(-1.53, 21.0, 0.52)),
+                Mat4::from_scale_rotation_translation(Vec3::new(0.18, 0.44, 0.44), Quat::IDENTITY, Vec3::new( 1.53, 21.0, 0.52)),
                 // Pier-head searchlight steel pedestals (at y = -33.6, x = +-3.25)
                 Mat4::from_scale_rotation_translation(Vec3::new(0.16, 0.16, 1.25), Quat::IDENTITY, Vec3::new(-3.25, -33.6, 1.54)),
                 Mat4::from_scale_rotation_translation(Vec3::new(0.16, 0.16, 1.25), Quat::IDENTITY, Vec3::new( 3.25, -33.6, 1.54)),
@@ -1022,11 +1022,11 @@ impl Demo for DuskHangar {
             Mat4::from_translation(Vec3::new(0.0, 28.0, 0.40)),
         ]);
 
-        // 6. Two Showroom DHC-2 Bush Floatplanes (`seaplane/bush_seaplane.gltf`):
+        // 6. Two bush floatplanes, after the DHC-2 but an eighth smaller (`seaplane/bush_seaplane.gltf`):
         //    #1 parked on beaching dolly at hangar threshold; #2 moored on the lake left of the pier!
         add_gltf_instanced(&mut sc, "seaplane/bush_seaplane.gltf", vec![
             Mat4::from_translation(Vec3::new(0.0, 22.8, 0.62)),
-            Mat4::from_scale_rotation_translation(Vec3::ONE, Quat::from_rotation_z(0.32), Vec3::new(-13.8, -20.5, -0.20)),
+            Mat4::from_scale_rotation_translation(Vec3::ONE, Quat::from_rotation_z(0.32), Vec3::new(-13.8, -20.5, -0.32)),
         ]);
 
         // 7. Photorealistic CC0 Poly Haven Lamps, Searchlights & Maintenance Props
