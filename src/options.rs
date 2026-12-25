@@ -64,6 +64,10 @@ pub struct Tune {
     pub particle_depth_collision: bool,
     /// Post-processing settings (HDR bloom, tone mapping, FXAA). All off by default for 100% backward compatibility
     pub post: Post,
+    /// Store the HDR picture in `Rg11b10Ufloat` (4 bytes per pixel) instead of `Rgba16Float` (8), where the GPU can draw to it: half the memory and
+    /// bandwidth of the scene target, for GPUs short of either. Costs quality: 6 bits of mantissa (5 for blue) band smooth skies, and where the
+    /// GPU rounds down (Metal does) the picture gets a little darker. Read when the renderer is made, and only with `post` active then. Off by default
+    pub compact_hdr: bool,
     /// Sort opaque draws front-to-back by distance to maximize Early-Z rejection of occluded PBR/clustered shading
     pub front_to_back: bool,
     /// Render large soft/mist particle systems (`Look::half_res = true`) at half resolution with depth-based bilateral upsampling
@@ -93,7 +97,7 @@ pub enum ToneMap {
 }
 
 /// Post-processing pipeline settings (all off by default).
-/// Enabling any option routes the scene through an HDR `Rgba16Float` target and runs Bloom -> ToneMap -> FXAA in the Blit pass.
+/// Enabling any option routes the scene through an HDR target (`Rgba16Float`, or see `Tune::compact_hdr`) and runs Bloom -> ToneMap -> FXAA in the Blit pass.
 #[derive(Clone, Copy, Debug)]
 pub struct Post {
     pub tone_map: ToneMap,
@@ -123,7 +127,7 @@ impl Post {
 impl Default for Tune {
     fn default() -> Self {
         Tune { cull: true, cut_pre: true, px_cull: true, lod: true, lod_px: 0.5, lod_normal_weight: 0.3, material_pipelines: true, blend: true, shadows: true, ray_shadows: false, shadow_far_hz: [30.0, 15.0],
-            msaa: None, shadow_size: None, macro_layers: None, uncapped: true, late_acquire: false, scene_copy: false, cloud_taa: true, bundles: false, light_clusters: true, pbr: true, ibl: true, skinning: true, particle_sort: true, particle_depth_collision: true, post: Post::default(),
+            msaa: None, shadow_size: None, macro_layers: None, uncapped: true, late_acquire: false, scene_copy: false, cloud_taa: true, bundles: false, light_clusters: true, pbr: true, ibl: true, skinning: true, particle_sort: true, particle_depth_collision: true, post: Post::default(), compact_hdr: false,
             front_to_back: true, half_res_mist: true, half_res_scene_copy: false, water_ssr: 0, glossy_ssr: 0, gpu_cull: false }
     }
 }

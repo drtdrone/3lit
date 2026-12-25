@@ -44,9 +44,13 @@ fn view() -> View {
     View { view_proj: proj * Mat4::look_at_rh(eye, at, Vec3::Z), eye, fwd: (at - eye).normalize(), focus: at, fov_y }
 }
 
-fn render(post: Post, later: &[Post], tag: &str) -> image::RgbaImage {
+fn render(post: Post, later: &[Post], tag: &str) -> image::RgbaImage { render_as(post, later, tag, false, None) }
+
+fn render_as(post: Post, later: &[Post], tag: &str, compact: bool, msaa: Option<bool>) -> image::RgbaImage {
     let mut opt = Options::default();
     opt.tune.post = post;
+    opt.tune.compact_hdr = compact;
+    opt.tune.msaa = msaa;
     let mut r = Renderer::new_headless((W, H), &opt).expect("renderer");
     for p in later { r.set_post(*p); }
     r.set_scene(&day_scene());
@@ -113,4 +117,23 @@ fn exposure_scales_whole_screen_linearly() {
         let a = avg(v);
         assert!((a - 0.5).abs() < 0.03, "{name}: exposure 0.5 should halve linear brightness (ratio {a:.3})");
     }
+}
+
+/// The small HDR format (`Tune::compact_hdr`) is close to the full one, with and without multisampling, and it is not what one gets
+/// without asking for it: its coarse steps show
+#[test]
+fn compact_hdr_is_close_and_opt_in() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(!Options::default().tune.compact_hdr, "compact HDR must be asked for");
+    let on = Post { exposure: 1.0002, ..Post::default() };
+    for msaa in [false, true] {
+        let full = render_as(on, &[], "full", false, Some(msaa));
+        let small = render_as(on, &[], "compact", true, Some(msaa));
+        let worst = full.pixels().zip(small.pixels()).flat_map(|(a, b)| (0..3).map(move |c| (a[c] as i32 - b[c] as i32).abs())).max().unwrap_or(0);
+        eprintln!("compact HDR, msaa {msaa}: largest channel difference {worst}");
+        assert!(worst <= 4, "compact HDR must stay within 4 steps of the full format (got {worst})");
+    }
+    // Without the post pass there is no HDR picture, and nothing changes
+    let (a, b) = (render(Post::default(), &[], "ldr"), render_as(Post::default(), &[], "ldr_compact", true, None));
+    assert!(a == b, "compact HDR must do nothing without the post pass");
 }

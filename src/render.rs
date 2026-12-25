@@ -369,7 +369,7 @@ pub struct Renderer {
     ibl: crate::passes::ibl::IblPass,
     /// Lazy half-res particle/mist offscreen pass + depth-aware bilateral upsample (passes/half_res.rs)
     half_res: Option<crate::passes::half_res::HalfResPass>,
-    /// Scene draw target format (Rgba16Float when HDR post-processing is enabled at startup, else surface format)
+    /// Scene draw target format (Rgba16Float or `Tune::compact_hdr` when HDR post-processing is enabled at startup, else surface format)
     scene_fmt: wgpu::TextureFormat,
     /// Live screens (screens.rs)
     screens: crate::screens::Screens,
@@ -742,15 +742,9 @@ impl Renderer {
     fn build(adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue, target: Target, tinfo: String, opt: &Options, desc: Option<Desc>, progress: Option<&Progress>) -> Result<Self, crate::Error> {
         let desc = desc.unwrap_or(Desc { format: target.format(), size: target.size(), dpr: target.dpr(), late: target.late() });
         let format = desc.format;
-        let scene_fmt = if opt.tune.post.active() {
-            if device.features().contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
-                wgpu::TextureFormat::Rg11b10Ufloat
-            } else {
-                wgpu::TextureFormat::Rgba16Float
-            }
-        } else {
-            format
-        };
+        let scene_fmt = if !opt.tune.post.active() { format }
+            else if opt.tune.compact_hdr && device.features().contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) { wgpu::TextureFormat::Rg11b10Ufloat }
+            else { wgpu::TextureFormat::Rgba16Float };
         if let Some(p) = progress { p.set(Stage::Shaders, 3); }
         let ai = adapter.get_info();
         let mut quality = crate::quality::pick(&opt.quality, &ai.name);
