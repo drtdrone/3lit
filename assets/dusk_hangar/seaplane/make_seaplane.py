@@ -12,6 +12,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 SPAN, CHORD, WING_LE, WING_Z, DIHEDRAL = 12.6, 1.55, -1.15, 2.90, 0.026
 AXIS = 1.80  # height of the engine axis
+NOSE = 0.22  # the engine, drawn with its lip at y = -3.55, sits this much further back
 # Windows and doors in the side view (y0, y1, z0, z1, corner radius)
 WINDOWS = [(-1.14, -0.42, 2.03, 2.68, 0.07), (-0.24, 0.50, 2.03, 2.67, 0.07), (0.70, 1.12, 2.16, 2.60, 0.10)]
 QUARTER = [(-1.80, 2.36), (-1.27, 2.36), (-1.27, 2.72), (-1.36, 2.72)]
@@ -47,9 +48,9 @@ def pchip(x, y, q):
 
 # Fuselage: y, half width, bottom, top, squareness (2 = ellipse)
 BODY = np.array([
-    (-2.56, 0.565, 1.235, 2.365, 2.0), (-2.30, 0.600, 1.215, 2.385, 2.3), (-2.02, 0.615, 1.205, 2.375, 2.7), (-1.97, 0.616, 1.203, 2.395, 2.8),
-    (-1.30, 0.625, 1.200, 2.835, 3.8), (-1.18, 0.625, 1.200, 2.862, 4.0), (0.00, 0.625, 1.200, 2.880, 4.0), (0.90, 0.610, 1.215, 2.850, 3.8),
-    (1.40, 0.570, 1.270, 2.790, 3.4), (2.20, 0.430, 1.480, 2.660, 2.8), (3.10, 0.265, 1.770, 2.540, 2.4), (3.90, 0.130, 2.020, 2.450, 2.1), (4.22, 0.050, 2.140, 2.400, 2.0)])
+    (-2.40, 0.560, 1.250, 2.350, 2.2), (-2.33, 0.588, 1.218, 2.388, 2.25), (-2.20, 0.603, 1.207, 2.402, 2.4), (-2.02, 0.612, 1.203, 2.405, 2.7), (-1.97, 0.614, 1.202, 2.420, 2.8),
+    (-1.30, 0.625, 1.200, 2.835, 3.8), (-1.18, 0.625, 1.200, 2.862, 4.0), (0.00, 0.625, 1.200, 2.880, 4.0), (0.90, 0.610, 1.212, 2.845, 3.8),
+    (1.40, 0.570, 1.245, 2.780, 3.6), (2.20, 0.440, 1.345, 2.640, 3.2), (3.10, 0.285, 1.500, 2.480, 2.8), (3.90, 0.145, 1.690, 2.350, 2.4), (4.22, 0.060, 1.800, 2.300, 2.0)])
 
 
 def body_ring(y, n=56, inset=0.0):
@@ -71,7 +72,7 @@ def airfoil(chord, thick, camber=0.02, n=14):
 
 
 # Fin and rudder: height, leading edge, trailing edge
-FIN = [(2.02, 4.16, 4.36), (2.10, 4.05, 4.44), (2.40, 3.20, 4.50), (2.50, 2.75, 4.52), (2.58, 3.08, 4.535), (2.72, 3.36, 4.55), (2.95, 3.54, 4.56), (3.25, 3.67, 4.55), (3.48, 3.79, 4.51),
+FIN = [(1.78, 4.17, 4.36), (1.87, 4.10, 4.45), (2.25, 3.90, 4.50), (2.38, 3.20, 4.51), (2.50, 2.75, 4.52), (2.58, 3.08, 4.535), (2.72, 3.36, 4.55), (2.95, 3.54, 4.56), (3.25, 3.67, 4.55), (3.48, 3.79, 4.51),
        (3.63, 3.91, 4.44), (3.71, 4.02, 4.36), (3.75, 4.12, 4.27)]
 
 
@@ -150,7 +151,7 @@ def build():
         return out
 
     # ---- Fuselage: a shell with real window openings
-    ys = np.unique(np.concatenate([np.linspace(-2.56, -2.02, 6), [-1.97], np.linspace(-1.80, -1.30, 4), [-1.18], np.linspace(-0.6, 0.9, 4), np.linspace(1.15, 4.22, 16)]))
+    ys = np.unique(np.concatenate([[-2.40, -2.36, -2.33, -2.27, -2.20, -2.11, -2.02, -1.97], np.linspace(-1.80, -1.30, 4), [-1.18], np.linspace(-0.6, 0.9, 4), np.linspace(1.15, 4.22, 16)]))
     body = loft([body_ring(y) for y in ys], "airframe", "side", True, 40.0, flip=True)
     body.data.materials.append(mat("cabin"))
     sol = body.modifiers.new("s", "SOLIDIFY")
@@ -178,7 +179,7 @@ def build():
     loft([body_ring(y, inset=0.012) for y in ys if -2.03 < y < 1.3], "glass", caps=False, flip=True)
 
     # ---- Cabin
-    box((0, -0.38, 1.40), (1.06, 3.00, 0.04), "cabin")
+    box((0, -0.45, 1.41), (0.94, 2.86, 0.04), "cabin")
     loft([body_ring(y, inset=0.03) for y in (1.225, 1.255)], "cabin")
     box((0, -1.73, 2.11), (0.92, 0.22, 0.40), "dark", bevel=0.03)
     for x in (-0.28, 0.28):
@@ -192,11 +193,23 @@ def build():
         rod((x, -1.41, 2.10), (x, -1.41, 2.18), 0.016, "dark")
 
     # ---- Engine, cowling, propeller
-    cowl = turned([(-3.44, 0.415), (-3.52, 0.418), (-3.555, 0.440), (-3.55, 0.475), (-3.49, 0.520), (-3.36, 0.560), (-3.10, 0.590), (-2.80, 0.600), (-2.60, 0.598), (-2.60, 0.575),
-                   (-3.00, 0.572), (-3.30, 0.550), (-3.42, 0.480), (-3.44, 0.415)], "airframe", "side", 48)
+    first = len(parts)
+    outer = [(-3.555, 0.440), (-3.556, 0.462), (-3.540, 0.488), (-3.505, 0.514), (-3.450, 0.538), (-3.370, 0.560), (-3.260, 0.579), (-3.120, 0.593), (-2.960, 0.602), (-2.790, 0.606), (-2.62, 0.604)]
+    lining = [(-2.62, 0.588), (-3.00, 0.584), (-3.30, 0.556), (-3.42, 0.490), (-3.47, 0.432), (-3.52, 0.424)]
+    rings = []
+    for y, q in outer + lining + outer[:1]:  # round in front, on its way to the squarer cabin behind
+        k = 2 + 0.25 * np.clip((y + 3.4) / 0.8, 0, 1)
+        rings.append([(q * np.sign(np.cos(a)) * abs(np.cos(a)) ** (2 / k), y, AXIS + q * np.sign(np.sin(a)) * abs(np.sin(a)) ** (2 / k)) for a in np.arange(56) / 56 * 2 * np.pi])
+    cowl = loft(rings, "airframe", "side", False, 40.0)
     cowl.data.materials.append(mat("dark"))
     for f in cowl.data.polygons:  # the inside is dark
-        f.material_index = int(f.index >= 9 * 48)
+        f.material_index = int(len(outer) <= f.index // 56 + 1 < len(outer) + len(lining) - 1)
+    # Cooling flaps, a little open, on both sides below the middle
+    for s in (-1, 1):
+        for k in range(4):
+            a0 = np.radians(-62 + 21 * k)
+            ring = lambda q, y: [(s * q * np.cos(a), y, AXIS + q * np.sin(a)) for a in np.linspace(a0, a0 + np.radians(19.5), 5)]
+            loft([ring(0.609, -2.80) + ring(0.603, -2.80)[::-1], ring(0.652, -2.59) + ring(0.645, -2.59)[::-1]], "airframe", "side", True, 30.0)
     # Nine-cylinder radial engine. The baffle right behind the cylinders closes the view into the cowling
     turned([(-3.035, 0.02), (-3.035, 0.574)], "dark")
     turned([(-3.50, 0.02), (-3.50, 0.085), (-3.47, 0.105), (-3.40, 0.120), (-3.33, 0.150), (-3.30, 0.185), (-3.27, 0.200), (-3.27, 0.215), (-3.245, 0.215), (-3.245, 0.200), (-3.03, 0.200)], "case", n=36)
@@ -242,6 +255,10 @@ def build():
     rod((0.36, -2.75, 1.34), (0.42, -2.42, 1.16), 0.055, "dark", n=14)
     rod((0.42, -2.42, 1.16), (0.44, -2.08, 1.09), 0.055, "dark", n=14)
     box((0, -2.75, 1.17), (0.26, 0.46, 0.13), "airframe", "flat:navy", 0.04)
+
+    for ob, _, _ in parts[first:]:
+        for v in ob.data.vertices:
+            v.co.y += NOSE
 
     # ---- Wing with round tips, struts
     def wing_ring(x):
@@ -381,7 +398,7 @@ def finish():
     d, g, ro, me = (ImageDraw.Draw(i) for i in (diff, line, rough, metal))
     y_ = np.linspace(-3.7, 4.7, 200)
     # Stripe: along the cowling, then up toward the tail
-    low = pchip([-3.7, -2.4, 0.4, 2.0, 3.4, 4.7], [1.60, 1.60, 1.62, 1.86, 2.28, 2.70], y_)
+    low = pchip([-3.7, -2.4, 0.4, 2.0, 3.4, 4.7], [1.60, 1.60, 1.62, 1.77, 2.00, 2.28], y_)
     font = next((ImageFont.truetype(p, int(0.34 * PX * K)) for p in ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "C:/Windows/Fonts/arialbd.ttf") if os.path.exists(p)), None)
     for left in (False, True):
         P = lambda y, z: tuple(c * N for c in side_uv(y, z, left))
@@ -393,10 +410,9 @@ def finish():
         c.polygon([Q(y, z) for y, z in zip(y_, low)] + [Q(4.7, 0.9), Q(-3.7, 0.9)], fill=col["navy"])
         band(0.0, 0.16, "red")
         band(0.185, 0.215, "gold")
-        # Cowling red with a gold edge, matt black in front of the windscreen, red top of the fin
-        c.rectangle([min(Q(-3.70, 0)[0], Q(-2.70, 0)[0]), 0, max(Q(-3.70, 0)[0], Q(-2.70, 0)[0]), 660 * K], fill=col["red"])
-        c.rectangle([min(Q(-2.70, 0)[0], Q(-2.58, 0)[0]), 0, max(Q(-2.70, 0)[0], Q(-2.58, 0)[0]), 660 * K], fill=col["gold"])
-        c.polygon([Q(-2.60, 2.33), Q(-2.04, 2.33), Q(-2.04, 2.45), Q(-2.60, 2.45)], fill=col["black"])
+        # The stripes run on to the nose, only the lip is red; matt black in front of the windscreen, red top of the fin
+        c.rectangle([min(Q(-3.70, 0)[0], Q(-3.20, 0)[0]), 0, max(Q(-3.70, 0)[0], Q(-3.20, 0)[0]), 660 * K], fill=col["red"])
+        c.polygon([Q(-2.39, 2.33), Q(-2.04, 2.33), Q(-2.04, 2.45), Q(-2.39, 2.45)], fill=col["black"])
         c.polygon([Q(3.2, 3.36), Q(4.7, 3.30), Q(4.7, 4.0), Q(3.2, 4.0)], fill=col["red"])
         c.polygon([Q(3.2, 3.32), Q(4.7, 3.26), Q(4.7, 3.30), Q(3.2, 3.36)], fill=col["gold"])
         if font:
@@ -405,13 +421,14 @@ def finish():
         for y0, y1, z0, z1, r in DOORS:
             a, b = P(y0, z1), P(y1, z0)
             g.rounded_rectangle([min(a[0], b[0]), a[1], max(a[0], b[0]), b[1]], r * PX * K, outline=255, width=3 * K)
-        for y in (-2.60, -2.02, 1.32, 1.95, 2.60, 3.25):
+        g.line([P(-2.405, 1.0), P(-2.405, 2.6)], fill=230, width=3 * K)  # rear edge of the cowling
+        for y in (-2.02, 1.32, 1.95, 2.60, 3.25):
             g.line([P(y, 1.0), P(y, 2.95)], fill=150, width=K)
-        g.line([P(-2.55, 1.36), P(1.4, 1.36)], fill=130, width=K)
-        g.line([P(4.02, 2.0), P(4.10, 3.75)], fill=255, width=3 * K)       # rudder hinge
+        g.line([P(-2.0, 1.36), P(1.4, 1.36)], fill=130, width=K)
+        g.line([P(4.02, 1.70), P(4.10, 3.75)], fill=255, width=3 * K)       # rudder hinge
         g.line([P(4.30, 2.52), P(4.32, 2.95)], fill=200, width=2 * K)      # trim tab
         for z in (1.62, 1.72, 1.82, 1.92, 2.02):                          # louvres behind the engine
-            a, b = P(-2.44, z), P(-2.20, z)
+            a, b = P(-2.26, z), P(-2.10, z)
             d.line([a, b], fill=col["black"], width=5 * K)
             g.line([a, b], fill=255, width=5 * K)
     # Wing (span along u, chord along v) and stabiliser
