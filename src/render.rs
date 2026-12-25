@@ -742,7 +742,15 @@ impl Renderer {
     fn build(adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue, target: Target, tinfo: String, opt: &Options, desc: Option<Desc>, progress: Option<&Progress>) -> Result<Self, crate::Error> {
         let desc = desc.unwrap_or(Desc { format: target.format(), size: target.size(), dpr: target.dpr(), late: target.late() });
         let format = desc.format;
-        let scene_fmt = if opt.tune.post.active() { wgpu::TextureFormat::Rgba16Float } else { format };
+        let scene_fmt = if opt.tune.post.active() {
+            if device.features().contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
+                wgpu::TextureFormat::Rg11b10Ufloat
+            } else {
+                wgpu::TextureFormat::Rgba16Float
+            }
+        } else {
+            format
+        };
         if let Some(p) = progress { p.set(Stage::Shaders, 3); }
         let ai = adapter.get_info();
         let mut quality = crate::quality::pick(&opt.quality, &ai.name);

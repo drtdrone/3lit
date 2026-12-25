@@ -27,10 +27,12 @@ mod common;
 use common::*;
 use glam::{Mat4, Quat, Vec3};
 use trilit::axes::Y_UP_TO_ENU;
+use std::sync::Arc;
 use trilit::overlay::{Draw, Frame, TexId, TexWrite, Vertex as OvVertex};
 use trilit::particles::{Forces, Look, ParticlesId, Plane, Spawn, Splash};
 use trilit::render::{Options, Post, Renderer, ToneMap, View, NPASS, PASSES};
 use trilit::scene::{CloudNoise, Env, GrassField, GrassMask, Image, ImpBake, ImpVar, Light, Material, NightSky, Part, Prim, Probe, Scene, Spot, Vertex, MOON_DISTANCE, MOON_RADIUS};
+use trilit::sea::{Sea, SeaField, SeaRocks, SeaWave};
 use trilit::skin::{pack_skin_ext, JointNode, Skin};
 use trilit::world::PartId;
 
@@ -273,7 +275,14 @@ fn terrain_mesh() -> (Vec<Vertex>, Vec<u32>) {
                 let h_tint = (z / 28.0).clamp(0.0, 1.0);
                 [0.82 - 0.14 * h_tint, 0.86 - 0.08 * h_tint, 0.76 - 0.10 * h_tint, 1.0]
             };
-            v.push(Vertex { pos: [x, y, z], nrm: nrm.into(), uv: [x / 5.5, y / 5.5], col, ext: [0.0; 4] });
+            // Coastal sand share (0..1) for `Material::sand`: grains, wind ripples, dynamic wave wetting & spot-by-spot drying
+            let on_apron = x.abs() < 22.5 && y > 10.5 && y < 49.0;
+            let sand_w = if on_apron {
+                0.0
+            } else {
+                (1.0 - ((z - 0.55) / 1.35).clamp(0.0, 1.0)).powi(2)
+            };
+            v.push(Vertex { pos: [x, y, z], nrm: nrm.into(), uv: [x / 5.5, y / 5.5], col, ext: [sand_w, 0.0, 0.0, 0.0] });
         }
     }
     let row = (n + 1) as u32;
@@ -714,8 +723,60 @@ fn camera_at(frame: u32) -> (Vec3, Vec3, f32, u8) {
     }
 }
 
+/// Sheltered coastal cove waves rolling in toward +y (hangar shoreline).
+fn cove_waves(t: f64, wdir: f32, out: &mut Vec<SeaWave>) {
+    let mut g = Rng::new(9);
+    out.clear();
+    let base_dir = if wdir >= 0.0 { std::f64::consts::FRAC_PI_2 + 0.14 } else { std::f64::consts::FRAC_PI_2 - 0.22 };
+    for i in 0..16 {
+        let f = i as f64 / 15.0;
+        let omega = std::f64::consts::TAU / (6.8 * (1.35f64 / 6.8).powf(f));
+        let k = omega * omega / 9.81;
+        let a = base_dir + g.range(-1.0, 1.0) as f64 * (0.18 + 0.55 * f);
+        let amp = (0.020 / k).min(0.095) * if f < 0.35 { 1.0 } else { 0.8 };
+        out.push(SeaWave::at([a.cos(), a.sin()], k, omega, amp, g.range(0.0, 6.28) as f64, t, [0.0; 2]));
+    }
+}
+
+/// Deterministic shoreline boulders (shared between glTF placement and `SeaRocks::from_ground`).
+fn shore_boulders() -> ([Vec<Mat4>; 6], Vec<[f32; 3]>) {
+    let mut rock_rng = Rng::new(777);
+    let mut rock_bins: [Vec<Mat4>; 6] = Default::default();
+    let mut centers = Vec::with_capacity(54);
+    for k in 0..54 {
+        let x = if k < 27 { rock_rng.range(-78.0, -23.5) } else { rock_rng.range(23.5, 78.0) };
+        let cove = ((x / 65.0).powi(2)).min(1.6) * -7.5;
+        let shore_y = 8.5 + cove + (x * 0.035).sin() * 4.2 + (x * 0.082).cos() * 1.8;
+        let y = shore_y + rock_rng.range(-2.2, 4.5);
+        let z = terrain_height(x, y);
+        let s = rock_rng.range(1.0, 2.2);
+        centers.push([x, y, s * 1.15]);
+        rock_bins[k % 6].push(Mat4::from_scale_rotation_translation(
+            Vec3::new(s, s * rock_rng.range(0.82, 1.18), s * rock_rng.range(0.75, 1.05)),
+            Quat::from_rotation_z(rock_rng.range(0.0, std::f32::consts::TAU)),
+            Vec3::new(x, y, z - 0.12),
+        ));
+    }
+    (rock_bins, centers)
+}
+
+/// Height of the ground including approximate coastal boulder domes for `SeaRocks::from_ground`.
+fn rock_ground(x: f32, y: f32, stones: &[[f32; 3]]) -> f32 {
+    let base = terrain_height(x, y);
+    let mut top = base;
+    for s in stones {
+        let d = (x - s[0]).hypot(y - s[1]);
+        if d < s[2] * 1.4 {
+            let dome = terrain_height(s[0], s[1]) + (s[2] - d).max(0.0) * 1.6;
+            top = top.max(dome);
+        }
+    }
+    top
+}
+
 struct DuskHangar {
     cfg: Cfg,
+    sea: Sea,
     frame_k: u32,
     last_phase: u32,
     skin: Option<Skin>,
@@ -743,8 +804,22 @@ struct DuskHangar {
 
 impl DuskHangar {
     fn new(cfg: Cfg) -> Self {
+        let sea = Sea {
+            level: 0.0,
+            deep: [0.012, 0.042, 0.068],
+            shallow: [0.05, 0.22, 0.24],
+            turbidity: 0.16,
+            absorb: Some([0.38, 0.08, 0.05]),
+            whitecaps: 0.0025,
+            salinity: 35.0,
+            organic: 0.52,
+            trails: false,
+            radius: 4000.0,
+            ..Default::default()
+        };
         Self {
             cfg,
+            sea,
             frame_k: 0,
             last_phase: 0,
             skin: None,
@@ -791,6 +866,7 @@ impl Demo for DuskHangar {
         opt.tune.front_to_back = true;
         opt.tune.half_res_mist = true;
         opt.tune.half_res_scene_copy = true;
+        opt.tune.shadow_far_hz = [15.0, 7.5];
         if self.cfg.msaa.is_some() { opt.tune.msaa = self.cfg.msaa; }
         if self.cfg.post {
             opt.tune.post = Post {
@@ -816,20 +892,10 @@ impl Demo for DuskHangar {
         sc.images.push(load_img_or("textures/asphalt_02/nor_gl.jpg",        [128, 128, 255, 255])); // 4
         sc.images.push(load_img_or("textures/asphalt_02/arm.jpg",           [220, 200, 0, 255])); // 5
 
-        // 1. Subdivided depth-aware lake water (`mode: 5`)
-        let (wv, wi) = lake_water_mesh();
-        let wmat = Material {
-            base: [0.015, 0.045, 0.068, 1.0],
-            mode: 5,
-            blend: true,
-            swap: [1.0, 0.0],
-            imp: [0.035, 0.095, 0.125, 0.42],
-            layer: 1,
-            ..Default::default()
-        };
-        sc.parts.push(Part::new("lake", wv, wi, wmat, vec![Mat4::IDENTITY]));
+        // 1. Open saltwater cove (`Renderer::set_sea`) — replaces flat `lake_water_mesh` with real waves, surf foam & salinity
+        let _ = lake_water_mesh;
 
-        // 2. Forested hills & cove shoreline — CC0 `forest_ground_04` PBR
+        // 2. Forested hills & sandy coastal shoreline — CC0 `forest_ground_04` PBR + `Material::sand`
         let (tv, ti) = terrain_mesh();
         sc.parts.push(Part::new(
             "terrain",
@@ -845,6 +911,7 @@ impl Demo for DuskHangar {
                 ao_strength: 0.85,
                 roughness: 0.95,
                 ground: true,
+                sand: true,
                 ..Default::default()
             },
             vec![Mat4::IDENTITY],
@@ -1044,23 +1111,33 @@ impl Demo for DuskHangar {
         ]);
 
         // 8. Individual CC0 `rock_moss_set_01` boulders strictly along outer rocky banks (|x| >= 23 m -> ZERO overlap with buoys or pier!)
-        let mut rock_rng = Rng::new(777);
-        let mut rock_bins: [Vec<Mat4>; 6] = Default::default();
-        for k in 0..54 {
-            let x = if k < 27 { rock_rng.range(-78.0, -23.5) } else { rock_rng.range(23.5, 78.0) };
-            let cove = ((x / 65.0).powi(2)).min(1.6) * -7.5;
-            let shore_y = 8.5 + cove + (x * 0.035).sin() * 4.2 + (x * 0.082).cos() * 1.8;
-            let y = shore_y + rock_rng.range(-2.2, 4.5);
-            let z = terrain_height(x, y);
-            let s = rock_rng.range(1.0, 2.2);
-            rock_bins[k % 6].push(Mat4::from_scale_rotation_translation(
-                Vec3::new(s, s * rock_rng.range(0.82, 1.18), s * rock_rng.range(0.75, 1.05)),
-                Quat::from_rotation_z(rock_rng.range(0.0, std::f32::consts::TAU)),
-                Vec3::new(x, y, z - 0.12),
-            ));
-        }
+        let (rock_bins, rock_centers) = shore_boulders();
         let rock_picks: Vec<_> = (0..6).map(|mi| (mi, Mat4::IDENTITY, rock_bins[mi].clone(), None)).collect();
         add_gltf_kit_meshes(&mut sc, "rock_moss_set_01/rock_moss_set_01_1k.gltf", "shore_rock", &rock_picks, false);
+
+        // Sea rock foam grid (breaking waves & backwash foam around rocky banks and coastal boulders)
+        self.sea.rocks = Some(Arc::new(SeaRocks::from_ground(
+            [-90.0, -30.0],
+            1.0,
+            180,
+            70,
+            0.0,
+            0.45,
+            |x, y| rock_ground(x, y, &rock_centers),
+        )));
+        // Shallow-water wave height limit so waves flatten gently on the sandy shore without swamping the apron (z = 0.38 m)
+        let (cols, rows, ox, oy, cell) = (180u32, 140u32, -180.0f32, -200.0f32, 2.0f32);
+        let limit = (0..cols * rows)
+            .map(|q| (-0.55 * terrain_height(ox + (q % cols) as f32 * cell, oy + (q / cols) as f32 * cell)).max(0.20))
+            .collect();
+        self.sea.field = Some(Arc::new(SeaField {
+            origin: [ox, oy],
+            cell,
+            cols,
+            rows,
+            height: vec![1.0; (cols * rows) as usize],
+            limit,
+        }));
 
         // 9. Individual CC0 `shrub_02` foliage underbrush along shoreline boulders & treeline
         let mut shrub_rng = Rng::new(1414);
@@ -1305,8 +1382,10 @@ impl Demo for DuskHangar {
         // Volumetric golden-lit evening clouds
         r.set_clouds(Some(&evening_clouds()));
         // Shoreline, pier piling & coastal boulder wetness darkening + gloss (0..0.25 m above z = 0)
+        // Sand vertices (`Material::sand`) automatically switch to dynamic wave-driven wetting & drying with `set_sea`.
         r.set_wetness_level(Some(0.0));
-        match self.cfg.ssr { Some(n) => r.set_water_ssr(n), None => r.set_water_reflection(Some(0.0)) }
+        r.set_water_reflection(None);
+        r.set_water_ssr(self.cfg.ssr.unwrap_or(16));
         // Box-projected reflection probes: (1) inside the hangar bay for realistic wall/window/pendant reflections on the floatplane & floor,
         // (2) over the lakeside pier & moored floatplane cove for pier-lamp & forested-shore reflections.
         r.set_probes(
@@ -1443,6 +1522,8 @@ impl Demo for DuskHangar {
         }
         let wdir = if !self.cfg.bench_segments && self.last_phase == 3 { -1.0f32 } else { 1.0 };
         r.water = [t, WIND[0] * wdir, WIND[1] * wdir];
+        cove_waves(t as f64, wdir, &mut self.sea.waves);
+        r.set_sea(Some(&self.sea));
 
         // Animate 3-bone GPU-skinned aviation windsocks
         if let (Some(id), Some(sk)) = (self.socks, &self.skin) {
@@ -1478,14 +1559,14 @@ impl Demo for DuskHangar {
             }
         }
 
-        // 3) 72 floating marine channel buoys strictly out in open lake water (y = -108.0 .. -14.5, x = +-19.5)
+        // 3) 72 floating marine channel buoys strictly out in open coastal water (riding the real `Sea` waves!)
         for k in 0..N_BUOYS {
             let row = k % 2;
             let i = k / 2;
             let x = if row == 0 { -19.5 - (i as f32 * 0.12) } else { 19.5 + (i as f32 * 0.12) };
             let y = -108.0 + i as f32 * 2.65;
             let phase = t * 1.85 + k as f32 * 0.65;
-            let bob_z = phase.sin() * 0.055;
+            let bob_z = self.sea.height(x, y);
             let tilt = Quat::from_rotation_y((phase * 0.8).cos() * 0.045);
             self.buoy_mats.push(Mat4::from_scale_rotation_translation(Vec3::ONE, tilt, Vec3::new(x, y, bob_z)));
 
