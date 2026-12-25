@@ -1026,7 +1026,8 @@ impl Demo for DuskHangar {
         //    #1 parked on beaching dolly at hangar threshold; #2 moored on the lake left of the pier!
         add_gltf_instanced(&mut sc, "seaplane/bush_seaplane.gltf", vec![
             Mat4::from_translation(Vec3::new(0.0, 22.8, 0.62)),
-            Mat4::from_scale_rotation_translation(Vec3::ONE, Quat::from_rotation_z(0.32), Vec3::new(-13.8, -20.5, -0.32)),
+            // afloat: keel 0.375 m under water, nose up 0.8 degrees (`waterline` and `trimDeg` in `seaplane/seaplane.json`)
+            Mat4::from_scale_rotation_translation(Vec3::ONE, Quat::from_rotation_z(0.32) * Quat::from_rotation_x(-0.014), Vec3::new(-13.8, -20.5, -0.365)),
         ]);
 
         // 7. Photorealistic CC0 Poly Haven Lamps, Searchlights & Maintenance Props

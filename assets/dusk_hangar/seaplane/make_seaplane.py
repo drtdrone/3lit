@@ -25,7 +25,9 @@ DOORS = [(-1.24, -0.34, 1.40, 2.75, 0.10), (-0.32, 0.60, 1.40, 2.74, 0.10)]
 SIZE, PX, Y0 = 2048, 232.0, -3.70
 ROWS = {"right": 0, "left": 664, "wing": 1328, "float": 1692, "flat": 1896}
 SIDE_TOP = 3.92
-DRAFT = 0.32  # waterline above the keel: the floats then displace about 1.5 t of water
+DRAFT = 0.375  # waterline above the keel, below the centre of gravity, at 1.5 t in fresh water
+TRIM = 0.8    # nose up when at rest on the water, degrees
+STEP = -0.37   # y of the step: 10.7 degrees behind the vertical through the centre of gravity (NACA TN 716 tested 7 to 17)
 CG = -0.70    # y of the centre of gravity
 FLAP, AILERON, HINGE = (0.62, 3.40), (3.40, 5.74), WING_LE + CHORD - 0.36
 RUDDER_Z, ELEVATOR_X, ELEVATOR_Y = (2.50, 3.60), (0.20, 1.98), 4.04
@@ -384,9 +386,10 @@ def build(LOD=0):
 
     # ---- Floats: y, half width, keel, chine, deck
     hull = [(-3.42, 0.05, 0.52, 0.545, 0.61), (-3.30, 0.13, 0.40, 0.46, 0.655), (-3.05, 0.225, 0.235, 0.35, 0.695), (-2.60, 0.315, 0.09, 0.255, 0.725), (-2.00, 0.365, 0.02, 0.205, 0.74), (-1.00, 0.385, 0.0, 0.19, 0.745),
-            (0.15, 0.385, 0.0, 0.19, 0.745), (0.17, 0.383, 0.085, 0.235, 0.745), (1.10, 0.335, 0.165, 0.29, 0.73), (2.10, 0.245, 0.285, 0.365, 0.70), (2.85, 0.150, 0.40, 0.445, 0.655), (3.02, 0.110, 0.44, 0.47, 0.635)]
+            (STEP, 0.385, 0.0, 0.19, 0.745), (STEP + 0.02, 0.384, 0.06, 0.21, 0.745), (0.308, 0.375, 0.117, 0.252, 0.742), (0.986, 0.341, 0.183, 0.30, 0.732), (1.664, 0.284, 0.265, 0.356, 0.713),
+            (2.342, 0.214, 0.361, 0.425, 0.685), (3.02, 0.110, 0.482, 0.512, 0.635)]
     if LOD == 2:
-        hull = [hull[i] for i in (0, 2, 4, 6, 7, 9, 11)]
+        hull = [hull[i] for i in (0, 2, 4, 6, 7, 9, 12)]
     for s in (-1, 1):
         cx = s * 1.27
         rings = []
@@ -632,7 +635,7 @@ def finish():
         for a, b in ((0, 3.2), (3.2, SPAN / 2)):  # the wing rises toward the tip
             m = WING_Z + (a + b) / 2 * DIHEDRAL
             shapes.append(box((min(s * a, s * b), WING_LE, m - 0.09), (max(s * a, s * b), WING_LE + CHORD - 0.12, m + 0.17)))
-        shapes += [box((s * 1.27 - 0.37, -2.70, 0.03), (s * 1.27 + 0.37, 1.10, 0.74)), box((s * 1.27 - 0.22, 1.10, 0.28), (s * 1.27 + 0.22, 3.02, 0.71)), rod((s * 1.27, -2.70, 0.50), (s * 1.27, -3.35, 0.56), 0.16),
+        shapes += [box((s * 1.27 - 0.37, -2.70, 0.03), (s * 1.27 + 0.37, STEP, 0.74)), box((s * 1.27 - 0.35, STEP, 0.13), (s * 1.27 + 0.35, 1.30, 0.73)), box((s * 1.27 - 0.22, 1.30, 0.31), (s * 1.27 + 0.22, 3.02, 0.70)), rod((s * 1.27, -2.70, 0.50), (s * 1.27, -3.35, 0.56), 0.16),
                    rod((s * 0.55, -0.38, 1.32), (s * 2.95, WING_LE + 0.62, WING_Z), 0.05)]
         shapes += [rod((s * 0.46, a, 1.25), (s * 1.23, b, 0.72), 0.05) for a, b in ((-1.62, -1.50), (0.62, 0.78))]
     shapes += [rod((-1.27, y, 0.66), (1.27, y, 0.66), 0.045) for y in (-1.50, 0.78)]
@@ -641,7 +644,7 @@ def finish():
         shapes.append(rod((0, -3.63 + NOSE, AXIS), (1.12 * np.cos(a), -3.63 + NOSE, AXIS + 1.12 * np.sin(a)), 0.06))
     steady = lambda p, c: {"pos": turn(p), "color": c, "kind": "steady"}
     info = {"generator": "make_seaplane.py", "frame": "glTF: x left, y up, z forward, metres. Origin on the keel of the floats", "lod": [{"file": "bush_seaplane" + (f"-lod{i}" if i else "") + ".gltf", "triangles": n} for i, n in enumerate(count)],
-            "span": SPAN, "waterline": DRAFT, "centreOfGravity": turn((0, CG, 1.75)), "nodes": nodes,
+            "span": SPAN, "waterline": DRAFT, "trimDeg": TRIM, "centreOfGravity": turn((0, CG, 1.75)), "nodes": nodes,
             "lights": {"light_nav_L": steady((SPAN / 2 + 0.005, WING_LE + 0.72, tip), [1, 0, 0]), "light_nav_R": steady((-SPAN / 2 - 0.005, WING_LE + 0.72, tip), [0, 1, 0.25]), "light_nav_tail": steady((0, 4.57, 3.02), [1, 1, 1]),
                        "light_beacon_top": {"pos": turn((0, 4.20, 3.775)), "color": [1, 0, 0], "kind": "beacon"}},
             "colliders": shapes}
