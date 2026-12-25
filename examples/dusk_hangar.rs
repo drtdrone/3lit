@@ -6,7 +6,7 @@
 //! fixed-seed PRNG and fixed timestep (`dt = 1.0 / 60.0`):
 //! - Segment A (0–6 s, frames 0..360): high-altitude overview (3-cascade shadows, 2,400 3-species conifers, clustered lights)
 //! - Segment B (6–13 s, frames 360..780): low FPV skim over depth-tinted water past moored floatplane, pier streetlamps & spotlights
-//! - Segment C (13–18 s, frames 780..1080): hangar close-up framing DHC-2 bush floatplane, steel trusses, water jet, chimney smoke & skinned windsocks
+//! - Segment C (13–18 s, frames 780..1080): hangar close-up framing bush floatplane, steel trusses, water jet, chimney smoke & skinned windsocks
 //!
 //! Examples:
 //!   cargo run --release --example dusk_hangar
@@ -1022,7 +1022,7 @@ impl Demo for DuskHangar {
             Mat4::from_translation(Vec3::new(0.0, 28.0, 0.40)),
         ]);
 
-        // 6. Two bush floatplanes, after the DHC-2 but an eighth smaller (`seaplane/bush_seaplane.gltf`):
+        // 6. Two bush floatplanes (`seaplane/bush_seaplane.gltf`):
         //    #1 parked on beaching dolly at hangar threshold; #2 moored on the lake left of the pier!
         add_gltf_instanced(&mut sc, "seaplane/bush_seaplane.gltf", vec![
             Mat4::from_translation(Vec3::new(0.0, 22.8, 0.62)),

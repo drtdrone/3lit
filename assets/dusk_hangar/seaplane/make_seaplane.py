@@ -3,7 +3,7 @@
     blender -b --factory-startup -P make_seaplane.py     # mesh
     python3 make_seaplane.py                             # textures (Pillow, numpy) and materials
 
-A six-seat bush plane on floats, after the DHC-2 but about an eighth smaller. Sizes that a person meets are real ones: door 1.3 m high,
+A six-seat bush plane on floats, an invented aircraft a little smaller than the DHC-2 and not connected with any manufacturer. Sizes that a person meets are real ones: door 1.3 m high,
 seat 0.45 m wide, head room for 1.75 m on the float deck. Metres, nose toward -y, z up, z = 0 at the keel of the floats.
 
 Whatever moves is a node of its own with its origin on the hinge. Node extras: move = {kind, axis, angle} turns by angle (rad) x k about
