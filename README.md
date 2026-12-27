@@ -334,9 +334,11 @@ These keep tile-based GPUs (Apple) fast and cost nothing on desktop GPUs:
 ## Screenshots
 
 ![warehouse](docs/warehouse.jpg)
-![city at 150 m](docs/city_150m.jpg)
+![city from above the viaduct](docs/city_viaduct.jpg)
+![glass towers on both sides of the viaduct](docs/city_glass.jpg)
 
-Both scenes come from the flight simulator 3lit was built for (an indoor warehouse, and a virtual city seen from 150 m).
+The scenes come from the flight simulator 3lit was built for (an indoor warehouse, and a virtual city with an elevated road).
+The city was taken with the development version: the surroundings mirrored in near glass are not in this repository yet.
 
 ## License
 
