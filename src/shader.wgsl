@@ -181,6 +181,8 @@ struct VOutI {
 // removes branches of other materials (with all materials in one shader, every face pays the register and branch cost). −1 = read the material value (mat) at run time
 override MODE: f32 = -1.0;
 override GROUND: f32 = -1.0;
+// 1 = short way for simple materials in simple scenes (Tune::plain_materials)
+override PLAIN: f32 = 0.0;
 // 1 = dithered variant of a pipeline (Renderer::set_group_dither); 0 leaves the branch out so normal pipelines keep hidden surface removal
 override DITHER: f32 = 0.0;
 // 1 = display-space variant (Material::display): output sRGB-encoded colour to a non-sRGB view, so blending happens on display values
@@ -1559,7 +1561,29 @@ fn glow_gain() -> f32 { let c = u32(mat.wire.w); return select(fr.glow[c / 4u][c
 // Standard-material flags packed in imp.z (render.rs MatU): bit 0 = does not receive shadows
 fn mflag(bit: u32) -> bool { return mmode() < 0.5 && ((u32(mat.imp.z) >> bit) & 1u) == 1u; }
 
+// What shade() comes to for a material without roughness or maps in a scene without water, wet, ground tiles and extensions
+fn shade_plain(i: VOut, ff: bool) -> vec4<f32> {
+  var n = normalize(i.nrm);
+  if (!ff) { n = -n; }
+  var b = mat.base * i.col;
+  if (mat.flags.x > 0.5) { b *= textureSample(t_base, s_rep, i.uv); }
+  if (mat.photo.z > 0.5) { return vec4<f32>(fog_far(b.rgb * glow_gain(), i.wpos), b.a); }
+  var d = b.rgb;
+  if (mground() > 0.5 && fr.macro_hi.w > 0.5) {
+    let tp = i.wpos.xy * vec2<f32>(1.0, -1.0);
+    var mc = textureSample(t_macro, s_rep, tp / 173.0).r;
+    if (fr.macro_hi.w > 1.5) { mc = mc * 0.6 + textureSample(t_macro, s_rep, tp / 1130.0 + vec2<f32>(0.37, 0.61)).r * 0.4; }
+    d *= mix(vec3<f32>(1.0), mix(fr.macro_lo.rgb, fr.macro_hi.rgb, smoothstep(0.2, 0.8, mc)), 0.6);
+  }
+  let ndl = max(dot(n, fr.sun_dir.xyz), 0.0);
+  let recv = !mflag(0u);
+  let light = fr.sun_col.rgb * (ndl * shadow_if(recv && ndl > 0.0, i.wpos, n)) + mix(fr.hemi_gnd.rgb, fr.hemi_sky.rgb, n.z * 0.5 + 0.5) + dyn_lights_r(n, i.wpos, recv);
+  return vec4<f32>(fog_far(d * light * 0.31830988618 + mat.emissive.rgb * glow_gain(), i.wpos), b.a);
+}
+fn fog_far(c: vec3<f32>, p: vec3<f32>) -> vec3<f32> { return mix(c, fr.fog_col.rgb, fog_amount(p)); }
+
 fn shade(i: VOut, ff: bool) -> vec4<f32> {
+  if (PLAIN > 0.5) { return shade_plain(i, ff); }
   { var eo = vec4<f32>(0.0); if (ext_shade(i, ff, &eo)) { return eo; } }
   if (mmode() > 4.5 && mmode() < 5.5) { return water(i, ff); }
   var n = normalize(i.nrm);

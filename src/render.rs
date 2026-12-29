@@ -227,6 +227,8 @@ pub(crate) struct SceneGpu {
 }
 
 pub struct Renderer {
+    /// Images by number (`add_image`)
+    shared: Vec<Option<ImgView>>,
     /// Draw target: window surface (including display-sync and late acquire) or windowless image
     target: Target,
     device: wgpu::Device,
@@ -326,7 +328,7 @@ pub struct Renderer {
     pub prof: [f64; 5],
     frame_n: u32,
     /// Far shadow cascade slicing: last frame start, smoothed frame interval \[s\], frames since cascades 1 and 2 were drawn
-    sh_clock: Option<std::time::Instant>, sh_dt: f32, sh_age: [u32; 2],
+    sh_clock: Option<web_time::Instant>, sh_dt: f32, sh_age: [u32; 2],
     /// Automatic frame latency (Options::auto_latency, runs only on windows tied to display sync)
     auto_lat: Option<crate::latency::AutoLatency>,
     /// Ground height for the far shadow cascade (provided by the app; focus height if absent)
@@ -359,7 +361,7 @@ pub struct Renderer {
     /// Part handle generation counter (incremented on each part upload)
     gen_n: u32,
     /// Latency measurement (NATIVE_LAT): time input was read, and every 8 frames the time to that frame's GPU end \[ms\]
-    pub lat_in: Option<std::time::Instant>,
+    pub lat_in: Option<web_time::Instant>,
     pub lat: Vec<f32>,
     lat_n: u32,
     timer: Option<GpuTimer>,
@@ -398,9 +400,9 @@ impl PipeKit { pub(crate) fn wet(&self) -> Self { Self { wet: true, ..self.clone
 /// k: 0..6 outdoor variants, 6..12 indoor variants (same order), 12 = alpha-cut material depth pre-pass (no color), 13 = color only for pixels equal to that depth (outdoor).
 /// consts: shader pipeline constants (MODE and GROUND = fixed material kind; empty reads material values at runtime)
 /// (pipe index, MODE, GROUND, lean: the vertex shader hands over no part coordinates and image offset)
-pub(crate) type SpecKey = (usize, i32, i32, bool);
-fn spec_consts(key: SpecKey) -> [(&'static str, f64); 2] {
-    [("MODE", key.1 as f64), ("GROUND", key.2 as f64)]
+pub(crate) type SpecKey = (usize, i32, i32, bool, bool);
+fn spec_consts(key: SpecKey) -> [(&'static str, f64); 3] {
+    [("MODE", key.1 as f64), ("GROUND", key.2 as f64), ("PLAIN", key.4 as u8 as f64)]
 }
 /// A scene pipeline built on demand. Key as in Renderer::spec_key. Spec sorts before FadeSpec, which needs its index
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -419,12 +421,16 @@ impl PipeId {
             PipeId::Spec(k) => make_pipe(device, kit, k.0, k.3, &spec_consts(k)),
             PipeId::Base(k) => make_pipe(device, kit, k, false, &[]),
             PipeId::Display(k) => make_pipe(device, &PipeKit { format: kit.format.remove_srgb_suffix(), ..kit.clone() }, k, false, &[("DISPLAY", 1.0)]),
-            PipeId::FadeSpec(k) => { let c = spec_consts(k); make_pipe(device, kit, k.0, k.3, &[c[0], c[1], ON]) }
+            PipeId::FadeSpec(k) => { let c = spec_consts(k); make_pipe(device, kit, k.0, k.3, &[c[0], c[1], c[2], ON]) }
             PipeId::FadeBase(k) => make_pipe(device, kit, k, false, &[ON]),
         }
     }
     /// Build all at once, a thread each. `step` is called after each one
     fn make_all(ids: &[PipeId], device: &wgpu::Device, kit: &PipeKit, step: &(dyn Fn() + Sync)) -> Vec<(PipeId, wgpu::RenderPipeline)> {
+        // A browser compiles pipelines on threads of its own and gives wasm none
+        #[cfg(target_arch = "wasm32")]
+        return ids.iter().map(|&id| { let p = id.make(device, kit); step(); (id, p) }).collect();
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::scope(|sc| {
             let hs: Vec<_> = ids.iter().map(|&id| sc.spawn(move || { let p = id.make(device, kit); step(); (id, p) })).collect();
             hs.into_iter().map(|h| h.join().expect("pipeline build")).collect()
@@ -614,13 +620,18 @@ impl Progress {
     fn step(&self) { self.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct Opened { adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue, wt: WindowTarget, tinfo: String, ov: crate::overlay::Painter }
+#[cfg(not(target_arch = "wasm32"))]
 /// While heavy pipelines are built, only overlay is drawn to the window surface (that one pipeline is prebuilt by the thread that opened the device; the renderer reuses it)
 struct Splash { device: wgpu::Device, queue: wgpu::Queue, wt: WindowTarget, ov: crate::overlay::Painter }
+#[cfg(not(target_arch = "wasm32"))]
 enum StartState { Opening(std::sync::mpsc::Receiver<Result<Opened, crate::Error>>), Building(Splash, std::sync::mpsc::Receiver<Result<Renderer, crate::Error>>), Done }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Window renderer under construction. Meanwhile draw renders the loading screen (overlay), and poll returns the finished renderer
 pub struct Starting { state: StartState, opt: Options, progress: Arc<Progress> }
+#[cfg(not(target_arch = "wasm32"))]
 impl Starting {
     /// Result when done, None if not yet (does not wait). Once the device is open, heavy pipeline creation is handed to another thread
     pub fn poll(&mut self) -> Option<Result<Renderer, crate::Error>> {
@@ -700,9 +711,21 @@ impl Warm {
 struct Desc { format: wgpu::TextureFormat, size: (u32, u32), dpr: f32, late: bool }
 
 impl Renderer {
+    /// Renderer that draws to a browser canvas of `size` device pixels, `dpr` of them to a CSS pixel. The canvas must not have a 2D or WebGL context.
+    /// Call `frame` from `requestAnimationFrame`. Captures (`shot`, `read_screen`) do not work here: they wait for the GPU, which a browser forbids
+    #[cfg(target_arch = "wasm32")]
+    pub async fn new_canvas(canvas: web_sys::HtmlCanvasElement, size: (u32, u32), dpr: f32, opt: &Options) -> Result<Self, crate::Error> {
+        let instance = crate::backend::gpu::instance(Some(wgpu::Backends::BROWSER_WEBGPU));
+        let surface = instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas)).map_err(|source| crate::Error::Surface { backends: opt.backends, source })?;
+        let (adapter, device, queue) = crate::backend::gpu::open_async(&instance, Some(&surface), false, false).await?;
+        let (wt, tinfo) = WindowTarget::canvas(surface, size, dpr, &adapter, &device);
+        Self::build(adapter, device, queue, Target::Window(wt), tinfo, opt, None, None)
+    }
     /// Renderer that draws to a window (same as new_window)
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(window: Arc<Window>, opt: &Options) -> Result<Self, crate::Error> { Self::new_window(window, opt) }
     /// Renderer that draws to a window: the target decides whether the surface is decoupled from display sync (default unless vsync) and late acquire
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new_window(window: Arc<Window>, opt: &Options) -> Result<Self, crate::Error> {
         let instance = crate::backend::gpu::instance(opt.backends);
         let surface = instance.create_surface(window.clone()).map_err(|source| crate::Error::Surface { backends: opt.backends, source })?;
@@ -712,6 +735,7 @@ impl Renderer {
     }
     /// Start creating a window renderer on another thread (only the surface is created on this thread). During device open and pipeline compile (DX12 FXC: tens of seconds)
     /// the caller can keep handling window events (so Windows does not mark the window "Not Responding"). Starting::poll returns it when done
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn start_window(window: Arc<Window>, opt: &Options) -> Result<Starting, crate::Error> {
         let instance = crate::backend::gpu::instance(opt.backends);
         let surface = instance.create_surface(window.clone()).map_err(|source| crate::Error::Surface { backends: opt.backends, source })?;
@@ -731,6 +755,7 @@ impl Renderer {
         Ok(Starting { state: StartState::Opening(rx), opt, progress })
     }
     /// Windowless renderer (regression tests, sensor images). Size = pixels, device scale 1. Capture via frame's shot
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new_headless(size: (u32, u32), opt: &Options) -> Result<Self, crate::Error> {
         let instance = crate::backend::gpu::instance(opt.backends);
         let (adapter, device, queue) = crate::backend::gpu::open(&instance, None, opt.exit_on_gpu_error, opt.tune.ray_shadows)?;
@@ -916,7 +941,7 @@ impl Renderer {
         let mut post = crate::passes::post::PostPass::new(&device, &queue, format, DEPTH);
         let ibl = crate::passes::ibl::IblPass::new(&device, &queue);
         let tg = make_targets(&device, format, scene_fmt, (tw, th), rsize, msaa, &blit_bgl, &s_lin, desc.late, &grab_bgl, grab, opt.tune.half_res_scene_copy, opt.tune.post.active(), &mut post, &refl_dummy_v);
-        Ok(Self { rays, mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ripples: None, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_lean: crate::ext::lean(opt.ext.as_ref()), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, mats: Default::default(), uploads: Default::default(), dry: crate::wet::PipeSet { pipes, spec: vec![], dpipes: (0..14).map(|_| None).collect(), dspec: vec![], disp_pipes: Default::default(), sky: sky_pipe }, wet: Default::default(), pipe_ids: vec![], kit, spec_of: Default::default(), dith_need: Vec::new(), shadow_pipe, shadow_opaque_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
+        Ok(Self { shared: Vec::new(), rays, mipgen: crate::passes::mip::MipGen::new(&device), groups: Default::default(), white, white_lin, flat_nrm, ripples: None, ext_blend: opt.ext.as_ref().map(|e| e.blend_modes.clone()).unwrap_or_default(), ext_lean: crate::ext::lean(opt.ext.as_ref()), ext_bind, shader_src, target, device, queue, frame_bgl, mat_bgl, mats: Default::default(), uploads: Default::default(), dry: crate::wet::PipeSet { pipes, spec: vec![], dpipes: (0..14).map(|_| None).collect(), dspec: vec![], disp_pipes: Default::default(), sky: sky_pipe }, wet: Default::default(), pipe_ids: vec![], kit, spec_of: Default::default(), dith_need: Vec::new(), shadow_pipe, shadow_opaque_pipe, s_lin, s_rep, s_cmp, tg, blit_pipe, blit_bgl, grab_bgl, grab, scene: None, ov, detail: opt.detail, info,
             clear: [0.01, 0.01, 0.012], river_mud: [0.0; 4], sea_grids, shadow_ground: None, shadow_detail: None, lights: Vec::new(), n_dyn: 0, n_fix: 0, fix, fix_lights_shadowed: Vec::new(), probe_kit, probes, probe_budget: crate::passes::probes::FACES_PER_FRAME, probe_auto: false, glow: [[1.0; 4]; 4], refl: Default::default(), wetness: None, water_refl: None, water_refl_tex: None, refl_dummy_v, moon_tex, moon_view, moon_scale, dummy_scene_bg, light_pick: Vec::new(), spot_pipe, spot_opaque_pipe, spot_buf, spot_bg, spot_req: false, light_culler, joint_buf, joints: crate::joints::JointPool::new(max_joints), auto_lat: (opt.auto_latency && opt.vsync).then(|| crate::latency::AutoLatency::new(opt.max_latency)), cull: opt.tune.cull, lod_px: opt.tune.lod_px, cut_pre: opt.tune.cut_pre, px_cull: opt.tune.px_cull, tune: opt.tune.clone(), diag: opt.diag.clone(), drawn: (0, 0), quality, gpu_ms: f32::NAN, gpu_pass: [f32::NAN; NPASS], prof: [0.0; 5], frame_n: 0, sh_clock: None, sh_dt: 0.0, sh_age: [0; 2], inflight: Default::default(), imp: None, clouds: None, grass: None, particles: Default::default(), points: Default::default(), pools: Default::default(), prev_vp: None, hist_vp: None, sea: None, under: None, water: [0.0; 3], cloud_flow: ([0.0; 2], [0.0; 2], 0.0), gen_n: 0, lat_in: None, lat: Vec::with_capacity(1024), lat_n: 0, timer, post, ibl, half_res: None, scene_fmt, screens: Default::default(), scale, dpr, rsize })
     }
 
@@ -1036,7 +1061,7 @@ impl Renderer {
 
     /// Upload the scene to the GPU. Returns elapsed time \[ms\]
     pub fn set_scene(&mut self, scene: &Scene) -> f64 {
-        let t0 = std::time::Instant::now();
+        let t0 = web_time::Instant::now();
         if let Some(a) = &mut self.auto_lat { if a.new_scene() && !self.target.set_latency(&self.device, 1) { a.cur = 2; } }
         self.scene = None; self.clouds = None; self.grass = None; self.groups.reset();
         let d2 = wgpu::TextureDimension::D2; let d3 = wgpu::TextureDimension::D3;
@@ -1144,7 +1169,7 @@ impl Renderer {
         }
         // Tree impostors: baked on the same device after bark and leaf textures are uploaded
         if !scene.imp_bakes.is_empty() {
-            let tb = std::time::Instant::now();
+            let tb = web_time::Instant::now();
             let baker = self.imp.get_or_insert_with(|| crate::passes::impostor::ImpostorBaker::new(&self.device));
             for b in &scene.imp_bakes { let (srgb, lin) = baker.bake(&self.device, &self.queue, b, &img_views[b.bark].srgb, &img_views[b.leaf].srgb, self.quality.imp_cell, self.diag.impostor_dump.as_deref()); img_views[b.out] = ImgView { srgb, lin }; }
             if self.diag.verbose { eprintln!("impostor bake: {} species ({} ms)", scene.imp_bakes.len(), tb.elapsed().as_millis()); }
@@ -1208,10 +1233,15 @@ impl Renderer {
     fn lean(&self, m: &crate::scene::Material) -> bool {
         self.ext_lean && matches!(m.mode, 0 | 3) && m.ground_kind() < 2 && m.photo.is_none() && !m.has_tangent
     }
+    /// Takes the short way through the shader (`Tune::plain_materials`)
+    fn plain(&self, m: &crate::scene::Material, outdoor: bool) -> bool {
+        self.tune.plain_materials && outdoor && m.mode == 0 && m.ground_kind() < 2 && self.lean(m) && m.roughness <= 0.0 && m.metal <= 0.0 && m.screen.is_none()
+            && m.normal_map.is_none() && m.mr_map.is_none() && m.ao_map.is_none() && m.emissive_map.is_none() && m.panes == Default::default() && m.wire == Default::default()
+    }
     /// Key of a pipeline compiled separately per material kind. None (shared) for alpha-cut materials and NATIVE_NOSPEC
     fn spec_key(&self, m: &crate::scene::Material, outdoor: bool) -> Option<SpecKey> {
         let pipe = self.pipe_of(m);
-        (pipe != P_CUT && self.tune.material_pipelines).then(|| (pipe + if outdoor { 0 } else { 6 }, m.mode as i32, m.ground_kind() as i32, self.lean(m)))
+        (pipe != P_CUT && self.tune.material_pipelines).then(|| (pipe + if outdoor { 0 } else { 6 }, m.mode as i32, m.ground_kind() as i32, self.lean(m), self.plain(m, outdoor)))
     }
     /// Shared pipelines a material draws with when it has no per-material pipeline (kind with the indoor offset, plus the
     /// alpha-cut depth pre-pass pair)
@@ -1440,6 +1470,23 @@ impl Renderer {
         let x = self.upload_part(&d.part, &img_views, outdoor)?;
         self.insert_parts(vec![x]).pop()
     }
+    /// Upload an image that any number of parts may use (`add_part_shared`). Keeps nothing in main memory
+    pub fn add_image(&mut self, im: &crate::scene::Image) -> u32 {
+        let v = self.mipped_views(im.w, im.h, &im.rgba);
+        match self.shared.iter().position(|s| s.is_none()) { Some(k) => { self.shared[k] = Some(v); k as u32 } None => { self.shared.push(Some(v)); self.shared.len() as u32 - 1 } }
+    }
+    /// Give the number back. Parts that use the image keep it
+    pub fn remove_image(&mut self, id: u32) { if let Some(s) = self.shared.get_mut(id as usize) { *s = None; } }
+    /// Like `add_part`, but the image numbers in the materials are those of `add_image`
+    pub fn add_part_shared(&mut self, part: crate::scene::Part) -> Option<PartId> {
+        let outdoor = self.scene.as_ref()?.outdoor;
+        let white = ImgView { srgb: self.white.clone(), lin: self.white_lin.clone() };
+        let views: Vec<ImgView> = self.shared.iter().map(|v| v.clone().unwrap_or_else(|| white.clone())).collect();
+        let x = self.upload_part(&part, &views, outdoor)?;
+        self.insert_parts(vec![x]).pop()
+    }
+    /// The GPU queue, to wait for the frames drawn so far
+    pub fn queue(&self) -> &wgpu::Queue { &self.queue }
     /// Put uploaded parts into free slots (generation 0) or at the end and re-sort the draw order once. Grows the visible-instance buffer if too small (allocation only outside a frame)
     fn insert_parts(&mut self, items: Vec<(PartGpu, Vec<Draw>)>) -> Vec<PartId> {
         let Some(sc) = self.scene.as_mut() else { return vec![] };
@@ -1681,11 +1728,12 @@ impl Renderer {
     /// Acquire the next frame's surface ahead (waits for the display to free one). Read input after acquiring. Surface acquire time is added to prof\[0\]
     pub fn acquire(&mut self) {
         if (self.target.late() || self.target.uncap()) && self.scene.is_some() { return; }
-        let t0 = std::time::Instant::now();
+        let t0 = web_time::Instant::now();
         self.target.acquire_ahead(&self.device);
         self.prof[0] += t0.elapsed().as_secs_f64() * 1e3;
     }
     /// Attach the window surface (after windowless creation on another thread). Overlay also reuses the one used by the loading screen (uploaded textures kept)
+    #[cfg(not(target_arch = "wasm32"))]
     fn attach_window(&mut self, wt: WindowTarget, ov: crate::overlay::Painter) {
         self.dpr = wt.dpr();
         self.target = Target::Window(wt);
@@ -2130,7 +2178,7 @@ impl Renderer {
     pub fn frame(&mut self, view: Option<&View>, ui: Option<Ui>, shot: Option<&std::path::Path>) -> Result<(), crate::Error> {
         self.pump_uploads();
         self.ensure_sea();
-        let t0 = std::time::Instant::now();
+        let t0 = web_time::Instant::now();
         let uncap = self.target.uncap();
         if uncap {
             use std::sync::atomic::Ordering;
@@ -2138,7 +2186,7 @@ impl Renderer {
             if self.frame_n % 120 == 0 { self.target.refresh_period(); }
         }
         self.frame_n = self.frame_n.wrapping_add(1);
-        let now = std::time::Instant::now();
+        let now = web_time::Instant::now();
         if let Some(t) = self.sh_clock {
             let dt = (now - t).as_secs_f32().min(0.25);
             self.sh_dt = if self.sh_dt > 0.0 { self.sh_dt + (dt - self.sh_dt) * 0.1 } else { dt };
@@ -2150,9 +2198,9 @@ impl Renderer {
         let mut tex: Option<Out> = if late { self.target.take_pending() } else { match self.target.get(&self.device)? { Some(o) => Some(o), None => return Ok(()) } };
         // Whether to present this frame (decoupled window: only after 0.9 of a display period has passed; capture frames always)
         let present = self.target.want_present(late, shot.is_some());
-        let t1 = std::time::Instant::now();
+        let t1 = web_time::Instant::now();
         let mut t2 = t1;
-        let t_sync = self.diag.gpu_sync.then(std::time::Instant::now); // Diagnostics: draw recording start → GPU end (independent of present wait)
+        let t_sync = self.diag.gpu_sync.then(web_time::Instant::now); // Diagnostics: draw recording start → GPU end (independent of present wait)
         let mut enc = self.device.create_command_encoder(&Default::default());
         if let (Some(r), Some(sc), true) = (&mut self.rays, &mut self.scene, view.is_some()) {
             let did = r.update(&self.device, &self.queue, &mut enc, sc);
@@ -2303,7 +2351,7 @@ impl Renderer {
                     let mut v: Vec<(u32, u64, &str)> = sc.parts.iter().filter(|p| p.show).map(|p| { let n: u32 = (0..p.lod_err.len()).map(|l| p.vis[l][0].1).sum(); let t: u64 = (0..p.lod_err.len()).map(|l| p.lod_tris[l] * p.vis[l][0].1 as u64).sum(); (n, t, p.name.as_str()) }).collect();
                     v.sort_unstable_by(|a, b| b.1.cmp(&a.1)); eprintln!("parts: {:?}", &v[..v.len().min(12)]);
                 }
-                t2 = std::time::Instant::now();
+                t2 = web_time::Instant::now();
                 if !sc.scratch.is_empty() { self.uploads.write(&self.device, &sc.vis_buf, 0, bytemuck::cast_slice(&sc.scratch)); }
                 if wet { sc.bundles = None; } // recorded with the dry pipelines
                 if !wet && self.tune.bundles && self.device.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE) {
@@ -2432,7 +2480,7 @@ impl Renderer {
                             if tex.is_none() {
                                 let done = std::mem::replace(&mut enc, self.device.create_command_encoder(&Default::default()));
                                 self.uploads.submit(&self.queue, done.finish());
-                                let ta = std::time::Instant::now();
+                                let ta = web_time::Instant::now();
                                 let Some(t) = self.target.get(&self.device)? else { return Ok(()) };
                                 self.prof[0] += ta.elapsed().as_secs_f64() * 1e3;
                                 tex = Some(t);
@@ -2471,28 +2519,28 @@ impl Renderer {
             Some((buf, bpr, w, h))
         } _ => None };
         if let Some(t) = &self.timer { t.resolve(&mut enc); }
-        let t3 = std::time::Instant::now();
+        let t3 = web_time::Instant::now();
         self.uploads.submit(&self.queue, enc.finish());
         if uncap {
             let n = self.inflight.clone(); n.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             self.queue.on_submitted_work_done(move || { n.fetch_sub(1, std::sync::atomic::Ordering::AcqRel); });
         }
         if let Some(t) = t_sync { let _ = self.device.poll(wgpu::PollType::wait_indefinitely()); if self.lat.len() < self.lat.capacity() { self.lat.push(t.elapsed().as_secs_f32() * 1e3); } }
-        let t4 = std::time::Instant::now();
+        let t4 = web_time::Instant::now();
         if let Some(t) = &self.timer { t.submitted(&self.queue, ts_slot.filter(|_| view.is_some() && self.scene.is_some())); }
         let presented = tex.is_some();
         if let Some(t) = tex { self.target.present(&self.queue, t); }
-        let t5 = std::time::Instant::now();
+        let t5 = web_time::Instant::now();
         if let (Some(a), true, true, Target::Window(_)) = (self.auto_lat.as_mut(), presented, view.is_some(), &self.target) {
             if self.frame_n % 120 == 0 { self.target.refresh_period(); }
             let cpu = ((t4 - t1).as_secs_f64() * 1e3) as f32;
-            if let Some(n) = a.after_present(std::time::Instant::now(), self.target.period(), cpu, self.gpu_ms) { if !self.target.set_latency(&self.device, n) { a.cur = 3 - n; } }
+            if let Some(n) = a.after_present(web_time::Instant::now(), self.target.period(), cpu, self.gpu_ms) { if !self.target.set_latency(&self.device, n) { a.cur = 3 - n; } }
         }
         if let Some(ti) = self.lat_in.take() {
             self.lat_n = self.lat_n.wrapping_add(1);
             if self.lat_n % 8 == 0 { let _ = self.device.poll(wgpu::PollType::wait_indefinitely()); if self.lat.len() < self.lat.capacity() { self.lat.push(ti.elapsed().as_secs_f32() * 1e3); } }
         }
-        let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e3;
+        let ms = |a: web_time::Instant, b: web_time::Instant| (b - a).as_secs_f64() * 1e3;
         for (k, v) in [ms(t0, t1), ms(t1, t2), ms(t2, t3), ms(t3, t4), ms(t4, t5)].into_iter().enumerate() { self.prof[k] += v; }
         if let (Some((buf, bpr, w, h)), Some(path)) = (readback, shot) {
             buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});

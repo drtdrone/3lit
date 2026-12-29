@@ -2005,6 +2005,8 @@ dependencies = [
  "image",
  "meshopt",
  "pollster",
+ "web-sys",
+ "web-time",
  "wgpu",
  "winit",
 ]

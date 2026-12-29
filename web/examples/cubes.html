@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>3lit: cubes</title>
+<style>html,body{margin:0;height:100%}canvas{display:block;width:100vw;height:100vh}</style>
+<canvas id="c"></canvas>
+<script type="module">
+// The smallest scene: one mesh with 400 moving instances, an image, sun, fog and shadows
+import { Renderer } from '../js/3lit.js';
+import { box, at } from './shapes.js';
+
+const r = await Renderer.create(document.getElementById('c'), { shadow: { near: 20, depth: 200 } });
+
+const pic = new OffscreenCanvas(256, 256), g = pic.getContext('2d');
+g.fillStyle = '#e8e4da'; g.fillRect(0, 0, 256, 256); g.fillStyle = '#b5472f'; g.font = 'bold 120px sans-serif'; g.textAlign = 'center'; g.fillText('3lit', 128, 165);
+const map = r.addImage(pic), K = 20, matrices = new Float32Array(K * K * 16);
+const cubes = r.addMesh({ ...box(), material: { map }, matrices });
+r.addMesh({ ...box(200, 1, 200), material: { color: [0.25, 0.3, 0.2] }, matrices: at(0, -0.5, 0) });
+r.setEnvironment({ sunDir: [0.5, 0.7, 0.4], fog: { color: [0.55, 0.7, 0.88], density: 0.004 } });
+
+requestAnimationFrame(function loop(t) {
+  for (let i = 0; i < K * K; i++) {
+    const x = (i % K - K / 2) * 1.8, z = ((i / K | 0) - K / 2) * 1.8, a = t / 1500 + i, c = Math.cos(a), s = Math.sin(a);
+    matrices.set([c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, x, 0.5 + Math.abs(Math.sin(t / 700 + i * 0.7)), z, 1], i * 16);
+  }
+  r.setMatrices(cubes, matrices);
+  r.resize(innerWidth, innerHeight);
+  r.render({ position: [14, 9, 20], target: [0, 0, 0], fovY: 0.9 });
+  requestAnimationFrame(loop);
+});
+</script>

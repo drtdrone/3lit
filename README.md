@@ -293,6 +293,18 @@ These keep tile-based GPUs (Apple) fast and cost nothing on desktop GPUs:
   The scene copy (refraction, heat haze, soft particles) works with MSAA enabled
   as well (resolving multisampled depth automatically).
 
+## In the browser
+
+[`web/`](web/README.md) builds the renderer to WebAssembly (WebGPU) and gives it two JavaScript interfaces: an API of its own
+(`web/js/3lit.js`), and an adapter that draws an existing three.js scene (`web/js/three-3lit.js`). It is an early version with
+meshes, materials, lights, sky, fog and shadows; the [limits](web/README.md#limits) say what is missing.
+
+```js
+const r = await Renderer.create(canvas);
+const box = r.addMesh({ positions, normals, indices, material: { color: [0.8, 0.3, 0.2] } });
+r.render({ position: [5, 3, 8], target: [0, 0, 0] });
+```
+
 ## Building with AI Agents
 
 `3lit` includes dedicated documentation for AI coding agents (Antigravity, Claude Code, Codex, Cursor, etc.) and for users building 3D scenes or apps with them:

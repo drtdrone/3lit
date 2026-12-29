@@ -154,7 +154,7 @@ impl Renderer {
     pub fn pump_uploads(&mut self) -> usize {
         self.groups.last_ms = 0.0;
         if !self.groups.busy() || self.scene.is_none() { return 0; }
-        let t0 = std::time::Instant::now();
+        let t0 = web_time::Instant::now();
         let budget = self.groups.budget_ms as f64;
         let outdoor = self.scene.as_ref().is_some_and(|s| s.outdoor);
         let mut ready = 0;
@@ -184,7 +184,7 @@ impl Renderer {
                     break 'groups;
                 }
                 first = false;
-                let ti = std::time::Instant::now();
+                let ti = web_time::Instant::now();
                 match kind {
                     0 => {
                         let im = &p.desc.images[p.imgs.len()];
@@ -219,7 +219,10 @@ impl Renderer {
                 self.groups.cost.learn(kind, bytes, ms);
                 if kind == 2 {
                     // Dropping a completed group's source data (image rgba, part vertices, tens of MB) here costs 1.5 ms for the drop alone (measured on Windows): drop it on another thread
+                    #[cfg(not(target_arch = "wasm32"))]
                     std::thread::spawn(move || drop(p));
+                    #[cfg(target_arch = "wasm32")]
+                    drop(p);
                     break;
                 }
             }

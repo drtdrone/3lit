@@ -23,7 +23,7 @@ const DEAR: (f32, f32) = (2.0, 0.02);
 /// Lower to 1 by measurement: CPU + GPU within FIT for this many frames in a row
 const FIT_RUN: u32 = 600;
 
-pub(crate) struct AutoLatency { pub cur: u32, last: Option<std::time::Instant>, frame: u32, miss: [u32; MISSES as usize], mi: usize, ok: u32, hold: u32, since: u32, pub switches: u32,
+pub(crate) struct AutoLatency { pub cur: u32, last: Option<web_time::Instant>, frame: u32, miss: [u32; MISSES as usize], mi: usize, ok: u32, hold: u32, since: u32, pub switches: u32,
     /// The next interval holds the rebuilt surface / such an interval was too long
     rebuilt: bool, dear: bool }
 
@@ -37,7 +37,7 @@ impl AutoLatency {
         lower
     }
     /// Call after present, at time now. period = display refresh period \[s\], cpu, gpu = this frame's CPU draw work and GPU time \[ms\] (NaN if GPU cannot be measured). Returns: frame latency to switch to
-    pub fn after_present(&mut self, now: std::time::Instant, period: f32, cpu_ms: f32, gpu_ms: f32) -> Option<u32> {
+    pub fn after_present(&mut self, now: web_time::Instant, period: f32, cpu_ms: f32, gpu_ms: f32) -> Option<u32> {
         let mut dt = self.last.map(|t| (now - t).as_secs_f32()); self.last = Some(now);
         if std::mem::take(&mut self.rebuilt) {
             if let Some(d) = dt.take() { self.dear |= d > DEAR.0 * period + DEAR.1; }
@@ -71,7 +71,7 @@ mod tests {
     /// the picture still for `freeze` ms. Returns the intervals over 50 ms and the state
     fn fly(a: &mut AutoLatency, freeze: f64) -> u32 {
         let p = 1.0 / 144.0;
-        let (mut t, mut long, mut extra) = (std::time::Instant::now(), 0, 0.0);
+        let (mut t, mut long, mut extra) = (web_time::Instant::now(), 0, 0.0);
         for k in 0..120 * 144u32 {
             let dt = p + extra + if a.cur == 1 && k % 10 == 0 { p } else { 0.0 };
             long += (dt > 0.05) as u32;

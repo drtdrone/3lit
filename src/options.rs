@@ -27,6 +27,10 @@ pub struct Tune {
     pub lod: bool, pub lod_px: f32, pub lod_normal_weight: f32,
     /// Pipeline per material kind (off = shared pipeline)
     pub material_pipelines: bool,
+    /// Short shader for standard materials that use nothing but colour, image, `ground` variation and sun, sky and dynamic light (no roughness or PBR
+    /// maps, sand, panes, wire). It leaves out what the scene may do to every surface: sea and its bed, wet lines, banks, haze in the colour of the sky, the view from under water,
+    /// ground tiles and shader extensions, so set it only for scenes without these. About half the time of the scene pass on an integrated GPU. Needs `material_pipelines`. Off by default
+    pub plain_materials: bool,
     /// Draw blended (transparent) materials with blending (off = draw as opaque)
     pub blend: bool,
     /// Sun shadows
@@ -126,7 +130,7 @@ impl Post {
 
 impl Default for Tune {
     fn default() -> Self {
-        Tune { cull: true, cut_pre: true, px_cull: true, lod: true, lod_px: 0.5, lod_normal_weight: 0.3, material_pipelines: true, blend: true, shadows: true, ray_shadows: false, shadow_far_hz: [30.0, 15.0],
+        Tune { cull: true, cut_pre: true, px_cull: true, lod: true, lod_px: 0.5, lod_normal_weight: 0.3, material_pipelines: true, plain_materials: false, blend: true, shadows: true, ray_shadows: false, shadow_far_hz: [30.0, 15.0],
             msaa: None, shadow_size: None, macro_layers: None, uncapped: true, late_acquire: false, scene_copy: false, cloud_taa: true, bundles: false, light_clusters: true, pbr: true, ibl: true, skinning: true, particle_sort: true, particle_depth_collision: true, post: Post::default(), compact_hdr: false,
             front_to_back: true, half_res_mist: true, half_res_scene_copy: false, water_ssr: 0, glossy_ssr: 0, gpu_cull: false }
     }

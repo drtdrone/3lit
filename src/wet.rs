@@ -57,11 +57,15 @@ impl Wet {
                 let (device, kit, sky) = (device.clone(), kit.wet(), self.have.is_empty());
                 let todo = ids[self.asked..].to_vec();
                 self.asked = ids.len();
-                std::thread::spawn(move || {
+                let job = move || {
                     let mut out: Vec<Built> = todo.into_iter().map(|id| (Some(id), id.make(&device, &kit))).collect();
                     if sky { out.push((None, crate::render::make_sky(&device, &kit))); }
                     let _ = tx.send(out);
-                });
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                std::thread::spawn(job);
+                #[cfg(target_arch = "wasm32")]
+                job();
                 self.job = Some(rx);
             }
             let got = match &self.job {

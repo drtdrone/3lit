@@ -11,8 +11,13 @@ pub fn instance(pick: Option<wgpu::Backends>) -> wgpu::Instance {
 }
 
 /// High-performance adapter, device and queue. `rays` = with ray queries if the adapter has them (experimental in wgpu). If surface is given, only adapters that can draw to it. Timestamps (TIMESTAMP_QUERY) are enabled when supported
+#[cfg(not(target_arch = "wasm32"))]
 pub fn open(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, exit_on_error: bool, rays: bool) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), crate::Error> {
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: surface, force_fallback_adapter: false, apply_limit_buckets: false }))
+    pollster::block_on(open_async(instance, surface, exit_on_error, rays))
+}
+/// `open` without blocking: in a browser the answers come only after control goes back to the event loop
+pub(crate) async fn open_async(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, exit_on_error: bool, rays: bool) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), crate::Error> {
+    let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: surface, force_fallback_adapter: false, apply_limit_buckets: false }).await
         .map_err(crate::Error::NoAdapter)?;
     let want = wgpu::Features::TIMESTAMP_QUERY
         | wgpu::Features::INDIRECT_FIRST_INSTANCE
@@ -23,7 +28,7 @@ pub fn open(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, exit
         | if rays { wgpu::Features::EXPERIMENTAL_RAY_QUERY } else { wgpu::Features::empty() };
     // SAFETY: the token only states that the caller accepts bugs in unfinished wgpu features; it is taken only for the asked-for ray queries
     let experimental_features = if rays && adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) { unsafe { wgpu::ExperimentalFeatures::enabled() } } else { wgpu::ExperimentalFeatures::disabled() };
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: None, default_queue: wgpu::QueueDescriptor { label: None }, required_features: adapter.features() & want, required_limits: adapter.limits(), memory_hints: wgpu::MemoryHints::Performance, experimental_features, trace: wgpu::Trace::Off }))
+    let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor { label: None, default_queue: wgpu::QueueDescriptor { label: None }, required_features: adapter.features() & want, required_limits: adapter.limits(), memory_hints: wgpu::MemoryHints::Performance, experimental_features, trace: wgpu::Trace::Off }).await
         .map_err(crate::Error::Device)?;
     device.on_uncaptured_error(std::sync::Arc::new(move |e| { if exit_on_error { eprintln!("wgpu error: {e:?}"); std::process::exit(3); } panic!("wgpu error: {e}"); }));
     Ok((adapter, device, queue))

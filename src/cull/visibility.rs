@@ -381,7 +381,7 @@ mod tests {
             let mut sc = Vec::with_capacity(2 * n * VIEWS);
             let mut t = vec![];
             for _ in 0..40 {
-                let t0 = std::time::Instant::now();
+                let t0 = web_time::Instant::now();
                 if clustered { select(&mut ps, &mut sc, &q); } else { select_ref(&mut ps, &mut sc, &q); }
                 t.push(t0.elapsed().as_secs_f64() * 1e3);
             }

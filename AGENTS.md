@@ -91,6 +91,7 @@ For interactive windowed demos with built-in `--shot`, `--bench`, `--size`, and 
 | Skeletal animation (GPU skinning) | `skin::Skin`, `skin::Clip`, `sk.pose(Some(&clip), t, true, &mut joints)` → `r.update_joints(id, &joints)` | `examples/pbr_post_skin.rs`, `examples/dusk_hangar.rs` |
 | Custom WGSL material / ground hook | `Options { ext: Some(ShaderExt { .. }), .. }` (`mode >= 6`, `t_scene`/`t_sdepth` pre-declared) | `examples/shader_ext.rs`, `examples/glass_heat.rs` |
 | Streaming world tiles | `r.add_group`, `r.remove_group`, `r.set_group_dither`, `r.set_upload_budget` | `examples/streaming.rs` |
+| Browser (WebAssembly, WebGPU) | `node web/build.mjs`, then `web/js/3lit.js` (`Renderer.create`, `addMesh`, `render`) or `web/js/three-3lit.js` for a three.js scene; from Rust `Renderer::new_canvas`. No threads and no waiting for the GPU there | `web/README.md`, `web/examples/` |
 | 2D HUD / UI overlay | `overlay::Frame { verts, idx, draws, writes }` passed to `r.frame(Some(&view), Some(&ov), None)` | `examples/overlay_ui.rs`, `examples/dusk_hangar.rs` |
 
 ---

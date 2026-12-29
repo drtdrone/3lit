@@ -18,8 +18,13 @@ glam = { version = "0.29", features = ["bytemuck"] }
 bytemuck = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 half = "2"
+# std::time::Instant as it is, except in a browser, where std has no clock
+web-time = "1"
 meshopt = "0.7.0"
 gltf = { version = "1.4", default-features = false, features = ["utils", "names", "extensions", "KHR_lights_punctual", "KHR_materials_unlit", "KHR_materials_emissive_strength", "KHR_texture_transform"], optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-sys = { version = "0.3", features = ["HtmlCanvasElement"] }
 
 [features]
 default = ["gltf"]

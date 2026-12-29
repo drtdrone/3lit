@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>3lit: a three.js scene</title>
+<style>html,body{margin:0;height:100%}canvas{position:absolute;inset:0;width:100vw;height:100vh}p{position:absolute;left:12px;top:0;font:16px sans-serif;color:#fff;text-shadow:0 1px 2px #000}</style>
+<script type="importmap">{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }</script>
+<p id="what"></p>
+<script type="module">
+// An ordinary three.js scene, drawn by 3lit where the browser has WebGPU and by WebGLRenderer elsewhere. Space or a click switches between the two
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { supported } from '../js/3lit.js';
+import { ThreeRenderer } from '../js/three-3lit.js';
+
+const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(50, 1, 0.1, 500);
+scene.background = new THREE.Color(0x9fc4e8); scene.fog = new THREE.Fog(0x9fc4e8, 40, 160);
+camera.position.set(9, 6, 13);
+const sun = new THREE.DirectionalLight(0xfff2dd, 3); sun.position.set(12, 20, 8); sun.castShadow = true;
+Object.assign(sun.shadow.camera, { left: -20, right: 20, top: 20, bottom: -20, far: 80 }); sun.shadow.mapSize.set(2048, 2048);
+scene.add(sun, new THREE.HemisphereLight(0xbfd8ff, 0x59604a, 1.2));
+
+const add = (geometry, material, parent = scene) => { const m = new THREE.Mesh(geometry, material); m.castShadow = m.receiveShadow = true; parent.add(m); return m; };
+add(new THREE.PlaneGeometry(400, 400).rotateX(-Math.PI / 2), new THREE.MeshLambertMaterial({ color: 0x6f8a55 }));
+const mill = new THREE.Group(); mill.position.set(-3, 0, 0); scene.add(mill);
+add(new THREE.CylinderGeometry(0.7, 1.2, 5, 24).translate(0, 2.5, 0), new THREE.MeshStandardMaterial({ color: 0xe9e2d3, roughness: 0.9 }), mill);
+const rotor = new THREE.Group(); rotor.position.set(0, 4.6, 1.1); mill.add(rotor);
+for (let i = 0; i < 4; i++) add(new THREE.BoxGeometry(0.5, 2.8, 0.06).translate(0, 1.7, 0).rotateZ(i * Math.PI / 2), new THREE.MeshLambertMaterial({ color: 0xb5472f }), rotor);
+const knot = add(new THREE.TorusKnotGeometry(1, 0.32, 160, 24), new THREE.MeshStandardMaterial({ color: 0xd9a441, roughness: 0.25, metalness: 1 })); knot.position.set(3, 2, 0);
+const stones = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.3, 1), new THREE.MeshStandardMaterial({ color: 0x8d8d88, roughness: 0.8 }), 300), m = new THREE.Matrix4();
+for (let i = 0; i < stones.count; i++) { const a = i * 2.39996, d = 6 + Math.sqrt(i) * 1.8; stones.setMatrixAt(i, m.makeTranslation(Math.cos(a) * d, 0.1, Math.sin(a) * d)); }
+stones.castShadow = stones.receiveShadow = true; scene.add(stones);
+
+const canvas = () => document.body.insertBefore(document.createElement('canvas'), document.getElementById('what')); // one for each: a canvas is either WebGL or WebGPU
+const gl = new THREE.WebGLRenderer({ canvas: canvas(), antialias: true }); gl.shadowMap.enabled = true;
+const own = await supported() ? await ThreeRenderer.create(canvas(), { scene }) : null;
+let use = own;
+const show = () => { gl.domElement.style.visibility = use ? 'hidden' : ''; if (own) own.canvas.style.visibility = use ? '' : 'hidden'; document.getElementById('what').textContent = use ? 'Drawn by 3lit (WebGPU)' : own ? 'Drawn by three.js (WebGL)' : 'Drawn by three.js: this browser has no WebGPU'; };
+const change = () => { use = use ? null : own; show(); };
+addEventListener('keydown', (e) => { if (e.code === 'Space') change(); }); document.getElementById('what').addEventListener('click', change); show();
+
+const controls = new OrbitControls(camera, document.body); controls.target.set(0, 1.5, 0); controls.update();
+requestAnimationFrame(function loop(t) {
+  rotor.rotation.z = t / 1200; knot.rotation.set(t / 1900, t / 1300, 0);
+  if (camera.aspect !== innerWidth / innerHeight) { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); }
+  if (use) { use.setSize(innerWidth, innerHeight, devicePixelRatio); use.render(scene, camera); }
+  else { gl.setPixelRatio(devicePixelRatio); gl.setSize(innerWidth, innerHeight, false); gl.render(scene, camera); }
+  requestAnimationFrame(loop);
+});
+</script>
