@@ -18,3 +18,13 @@ unsafe extern "C" fn _ZdlPv(p: *mut u8) {
     let b = p.sub(HEAD);
     dealloc(b, layout((b as *const usize).read()));
 }
+
+// Arrays, and the forms of `delete` that are told the size (clang uses them by default since version 19)
+#[no_mangle]
+unsafe extern "C" fn _Znam(n: usize) -> *mut u8 { _Znwm(n) }
+#[no_mangle]
+unsafe extern "C" fn _ZdaPv(p: *mut u8) { _ZdlPv(p) }
+#[no_mangle]
+unsafe extern "C" fn _ZdlPvm(p: *mut u8, _: usize) { _ZdlPv(p) }
+#[no_mangle]
+unsafe extern "C" fn _ZdaPvm(p: *mut u8, _: usize) { _ZdlPv(p) }

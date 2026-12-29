@@ -287,7 +287,7 @@ These keep tile-based GPUs (Apple) fast and cost nothing on desktop GPUs:
 - No `discard` in opaque shaders. Alpha-cut materials draw a depth pre-pass,
   then shade only equal depth.
 - No allocation inside a frame. Adding and removing parts happens between frames.
-- MSAA is off by default on Metal, where the multisample targets cost a lot
+- MSAA is off by default on Metal, and in browsers on Apple GPUs, phones and tablets, where the multisample targets cost a lot
   of tile memory and bandwidth. Turn it on with
   `Options { tune: Tune { msaa: Some(true), ..Default::default() }, .. }`.
   The scene copy (refraction, heat haze, soft particles) works with MSAA enabled

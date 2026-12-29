@@ -775,7 +775,9 @@ impl Renderer {
         let mut quality = crate::quality::pick(&opt.quality, &ai.name);
         // On Apple GPUs (Metal), drawing triangles with 4x MSAA makes the scene pass several times slower (city 12~18 ms vs 3~6 ms at full resolution without MSAA).
         // Retina displays have dense pixels, so full resolution without MSAA is faster and shows less aliasing
-        if ai.backend == wgpu::Backend::Metal { quality.msaa = false; }
+        // A browser hides the GPU's name. ASTC textures tell: Apple GPUs and those of phones and tablets, which are tile-based too, read them; desktop GPUs do not
+        let tiled = ai.backend == wgpu::Backend::BrowserWebGpu && adapter.features().contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC);
+        if ai.backend == wgpu::Backend::Metal || tiled { quality.msaa = false; }
         // Diagnostics: toggle stage values one at a time
         if let Some(v) = opt.tune.msaa { quality.msaa = v; }
         if let Some(v) = opt.tune.shadow_size { quality.shadow = v; }

@@ -32,7 +32,7 @@ export class Renderer {
    * @param {object} [o]
    * @param {'y'|'z'} [o.up] axis that points up in everything given to this renderer (default 'y')
    * @param {'auto'|'low'|'medium'|'high'|'native'} [o.quality]
-   * @param {boolean} [o.msaa] instead of what the quality has
+   * @param {boolean} [o.msaa] instead of what the quality has (Apple GPUs, phones and tablets: off)
    * @param {number} [o.scale] 0.5..1, resolution of the scene
    * @param {number} [o.pixelRatio]
    * @param {{on?: boolean, near?: number, mid?: number, depth?: number}} [o.shadow] half widths [m] of the sharp and the wide sun shadow, and how deep it reaches
