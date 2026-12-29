@@ -19,7 +19,7 @@ fn v3(v: &Value, d: [f32; 3]) -> [f32; 3] { if v.is_array() { [num(&v[0], d[0]),
 fn yes(v: &Value, d: bool) -> bool { v.as_bool().unwrap_or(d) }
 
 #[wasm_bindgen]
-pub struct Core { r: Renderer, parts: Vec<Option<PartId>>, yup: bool, env: Env }
+pub struct Core { r: Renderer, parts: Vec<Option<PartId>>, /** Meshes of a glTF file, each with the places of its nodes in the model */ models: Vec<Option<Vec<(PartId, Vec<Mat4>)>>>, yup: bool, env: Env }
 
 #[wasm_bindgen]
 impl Core {
@@ -42,7 +42,7 @@ impl Core {
         env.shadow_half2 = num(&s["mid"], env.shadow_half2);
         env.shadow_far = num(&s["depth"], env.shadow_far);
         r.set_scene(&Scene { env: Some(env.clone()), ..Default::default() });
-        Ok(Core { r, parts: vec![], yup: j["up"].as_str() != Some("z"), env })
+        Ok(Core { r, parts: vec![], models: vec![], yup: j["up"].as_str() != Some("z"), env })
     }
 
     pub fn add_image(&mut self, w: u32, h: u32, rgba: Vec<u8>) -> Result<u32, JsValue> {
@@ -76,6 +76,52 @@ impl Core {
         }
     }
     pub fn remove_mesh(&mut self, mesh: u32) { if let Some(id) = self.parts.get_mut(mesh as usize).and_then(|p| p.take()) { self.r.remove_part(id); } }
+
+    /// A .glb (or a .gltf that holds everything itself). `mats` = one matrix for each copy. Returns JSON: number, names of the meshes, bounds, warnings
+    pub fn add_model(&mut self, name: String, bytes: &[u8], mats: &[f32], lod: bool) -> Result<String, JsValue> {
+        let bad = |m: &str| JsValue::from_str(&format!("loadGltf {name}: {m}"));
+        if mats.is_empty() || mats.len() % 16 != 0 { return Err(bad("matrices need sixteen numbers per copy")); }
+        let mut m = trilit::gltf::from_slice(bytes, None, &name, Default::default()).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        if !m.skins.is_empty() || !m.clips.is_empty() { m.warnings.push("skeletons and animations are not played".into()); }
+        if !m.lights.is_empty() { m.warnings.push(format!("{} lights ignored", m.lights.len())); }
+        let images: Vec<usize> = m.images.iter().map(|i| self.r.add_image(i) as usize).collect();
+        let places = self.mats(mats);
+        let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        let (mut names, mut made) = (vec![], vec![]);
+        for mut p in m.parts {
+            for pr in &mut p.prims {
+                for slot in [&mut pr.mat.image, &mut pr.mat.normal_map, &mut pr.mat.mr_map, &mut pr.mat.ao_map, &mut pr.mat.emissive_map] { if let Some(i) = slot { *i = images[*i]; } }
+                for n in &p.instances { for v in &pr.verts { let q = n.transform_point3(v.pos.into()); lo = lo.min(q); hi = hi.max(q); } }
+            }
+            let nodes = std::mem::take(&mut p.instances);
+            p.instances = places.iter().flat_map(|w| nodes.iter().map(move |n| *w * *n)).collect();
+            p.lod_auto = lod;
+            names.push(p.name.clone());
+            if let Some(id) = self.r.add_part_shared(p) { made.push((id, nodes)); }
+        }
+        for i in images { self.r.remove_image(i as u32); } // the parts keep what they use
+        if made.is_empty() { return Err(bad("nothing to draw")); }
+        // Bounds in the axes of the caller
+        let (min, max) = if self.yup { ([lo.x, lo.z, -hi.y], [hi.x, hi.z, -lo.y]) } else { (lo.to_array(), hi.to_array()) };
+        let k = match self.models.iter().position(|p| p.is_none()) { Some(k) => { self.models[k] = Some(made); k } None => { self.models.push(Some(made)); self.models.len() - 1 } };
+        Ok(serde_json::json!({ "id": k, "copies": places.len(), "names": names, "min": min, "max": max, "warnings": m.warnings }).to_string())
+    }
+    pub fn remove_model(&mut self, model: u32) { for (id, _) in self.models.get_mut(model as usize).and_then(|m| m.take()).into_iter().flatten() { self.r.remove_part(id); } }
+    /// Matrices of the copies from `first` on
+    pub fn set_model_matrices(&mut self, model: u32, first: u32, mats: &[f32]) {
+        let places = self.mats(mats);
+        for (id, nodes) in self.models.get(model as usize).into_iter().flatten().flatten() {
+            let m: Vec<Mat4> = places.iter().flat_map(|w| nodes.iter().map(move |n| *w * *n)).collect();
+            self.r.update_instances(*id, first * nodes.len() as u32, &m);
+        }
+    }
+    /// Colour and opacity of one copy
+    pub fn set_model_tint(&mut self, model: u32, copy: u32, c: &[f32]) {
+        for (id, nodes) in self.models.get(model as usize).into_iter().flatten().flatten() {
+            let n = nodes.len();
+            self.r.update_instance_colors(*id, copy * n as u32, &vec![[c[0], c[1], c[2]]; n]); self.r.update_instance_alpha(*id, copy * n as u32, &vec![c[3]; n]);
+        }
+    }
 
     /// Matrices of the instances from `first` on
     pub fn set_matrices(&mut self, mesh: u32, first: u32, mats: &[f32]) { if let Some(id) = self.id(mesh) { let m = self.mats(mats); self.r.update_instances(id, first, &m); } }

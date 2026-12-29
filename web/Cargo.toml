@@ -10,7 +10,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-trilit = { path = "..", default-features = false }
+trilit = { path = "..", default-features = false, features = ["gltf"] }
 glam = { version = "0.29", features = ["bytemuck"] }
 serde_json = "1"
 wasm-bindgen = "0.2"

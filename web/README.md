@@ -8,7 +8,7 @@ The renderer of this repository as WebAssembly, drawing with WebGPU. There are t
 | Drawing a three.js scene | [`js/three-3lit.js`](js/three-3lit.js) | keeps the scene: loading, positions, cameras | projects that already use three.js |
 
 The second is written on the first, so a project can begin with its three.js scene and add things with the
-3lit API to the same picture (`renderer.r` is the `Renderer` below).
+3lit API to the same picture ([how](#drawing-a-threejs-scene)).
 
 This is an early version. It covers meshes, materials, lights, sky, fog and shadows; see [Limits](#limits).
 
@@ -18,7 +18,7 @@ This is an early version. It covers meshes, materials, lights, sky, fog and shad
 node web/build.mjs
 ```
 
-writes `web/pkg/`. Serve `js/` and `pkg/` side by side; nothing else is needed at run time (under 2 MB, less when the server compresses it).
+writes `web/pkg/`. Serve `js/` and `pkg/` side by side; nothing else is needed at run time (2.5 MB, less when the server compresses it).
 
 You need
 
@@ -34,7 +34,9 @@ Serve the folder `web` with any static server, for example `python3 -m http.serv
 |---|---|
 | `examples/cubes.html` | the smallest scene: one mesh with 400 moving instances, an image, sun, fog, shadows |
 | `examples/lights.html` | roughness and metal, point lights, a spot light with a shadow, tints that change every frame |
+| `examples/model.html` | `.glb` models without three.js: one that moves, one drawn many times; drop a file of your own on the page |
 | `examples/three.html` | an ordinary three.js scene; the space bar switches between 3lit and `WebGLRenderer` |
+| `examples/mixed.html` | a three.js scene with models and meshes added through the 3lit API |
 
 ## 3lit alone
 
@@ -61,13 +63,34 @@ Units are metres, colours linear RGB, angles radians, matrices 16 numbers column
 | To | Call |
 |---|---|
 | open | `supported()`, `Renderer.create(canvas, options)` |
-| add and remove | `addImage`, `removeImage`, `addMesh`, `removeMesh` |
+| add and remove | `addImage`, `removeImage`, `addMesh`, `loadGltf`, `removeMesh` |
 | move | `setMatrix`, `setMatrices` (instances of one mesh), `setMatricesOf` (many meshes in one call) |
 | change colour or opacity | `setTint`, `setTintsOf`, `setInstanceColors` |
 | light | `setEnvironment` (sun, sky, fog), `setLights` (point and spot) |
 | draw | `render`, `resize`, `setScale` |
 | measure | `stats`, `passes`, `finished()` |
 | end | `dispose` |
+
+### Models
+
+```js
+const plane = await r.loadGltf('plane.glb');                       // also a File, Blob, Response or bytes
+r.setMatrix(plane, matrix);                                        // moves the whole model
+const crates = await r.loadGltf('crate.glb', { matrices });        // one matrix for each copy
+r.setMatrix(crates, matrix, 7);                                    // moves the eighth
+```
+
+`setMatrix`, `setMatrices`, `setTint` and `removeMesh` take a model as they take a mesh. `min` and `max` are its bounds, and
+`warnings` lists what the file has and 3lit left out: skeletons, animations and lights are not used, and the parts of
+a model cannot be moved one by one.
+
+A `.gltf` loads only if it holds its data itself. One that names other files is packed into a `.glb` with
+
+```bash
+node web/gltf2glb.mjs model.gltf model.glb
+```
+
+Meshes compressed with Draco are not read; those of meshopt (`EXT_meshopt_compression`) are.
 
 What makes it fast:
 
@@ -89,6 +112,15 @@ if (await supported()) {
 }
 ```
 
+To add things that are not in the three.js scene, use the `Renderer` inside:
+
+```js
+const plane = await r.r.loadGltf('plane.glb');
+r.r.setMatrix(plane, matrix);         // before r.render, which draws both in one picture
+```
+
+Depth, light and shadows are shared. Sun, fog and lamps come from the scene: the adapter calls `setEnvironment` and `setLights` itself, so do not call them there.
+
 - The canvas has to be a new one: a canvas that has a WebGL context cannot be used for WebGPU.
 - The adapter does not import three.js. It was tried with r160.
 - Drawn: `Mesh` and `InstancedMesh`, `LOD`, visibility and layers, the standard, physical, phong, lambert and basic
@@ -106,7 +138,7 @@ if (await supported()) {
 
 - WebGPU only. Ask `supported()` and keep another renderer for browsers without it.
 - Of the native renderer these are not in the JavaScript API yet: water and sea, clouds, grass, particles, skinning, the night sky,
-  baked light, post-processing, reading the picture back.
+  baked light, moving the parts of a glTF model, post-processing, reading the picture back.
 - WebAssembly has no threads here: pipelines are made one after another while the scene loads.
 - Simple materials (no roughness, no maps but the colour) are drawn by a shorter shader, `Tune::plain_materials`. It leaves out what
   this API cannot switch on anyway. In the native renderer it is off by default.

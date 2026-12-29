@@ -19,6 +19,13 @@ export async function supported() { try { return !!(await navigator.gpu?.request
 const F0 = new Float32Array(0), IDENTITY = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 const f32 = (a) => (a == null ? F0 : a instanceof Float32Array ? a : new Float32Array(a));
 
+/** What `loadGltf` gives. Pass it to setMatrix, setMatrices, setTint and removeMesh like a mesh number */
+export class Model {
+  constructor(o) { Object.assign(this, o); }
+  /** @type {string[]} */ names; /** @type {number[]} lowest corner of the bounds, before any matrix */ min; /** @type {number[]} */ max;
+  /** @type {string[]} what the file has and 3lit left out */ warnings; /** @type {number} */ copies;
+}
+
 export class Renderer {
   /**
    * @param {HTMLCanvasElement} canvas without a 2D or WebGL context
@@ -89,16 +96,33 @@ export class Renderer {
     const idx = m.indices ? (m.indices instanceof Uint32Array ? m.indices : new Uint32Array(m.indices)) : Uint32Array.from({ length: pos.length / 3 }, (_, i) => i);
     return this.core.add_mesh(m.name ?? '', pos, f32(m.normals), f32(m.uvs), f32(m.colors), idx, m.matrices ? f32(m.matrices) : IDENTITY, f32(m.instanceColors), JSON.stringify(m.material ?? {}), m.lod !== false);
   }
-  removeMesh(mesh) { this.core.remove_mesh(mesh); }
+  removeMesh(mesh) { if (mesh instanceof Model) this.core.remove_model(mesh.id); else this.core.remove_mesh(mesh); }
+
+  /**
+   * Load a .glb, with its images and materials and with its nodes in place. A .gltf works if it names no other files; web/gltf2glb.mjs packs one that does.
+   * Skeletons, animations, lights and cameras in the file are left out (see `warnings`).
+   * @param {string|URL|Response|Blob|ArrayBuffer|Uint8Array} src address or contents
+   * @param {{matrices?: ArrayLike<number>, lod?: boolean, name?: string}} [o] matrices = one for each copy (default: one copy at the origin)
+   * @returns {Promise<Model>}
+   */
+  async loadGltf(src, o = {}) {
+    let data = src;
+    if (typeof src === 'string' || src instanceof URL) { data = await fetch(src); }
+    if (data instanceof Response) { if (!data.ok) throw new Error(`loadGltf ${data.url}: ${data.status} ${data.statusText}`); data = await data.arrayBuffer(); }
+    else if (data instanceof Blob) data = await data.arrayBuffer();
+    const bytes = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
+    const name = o.name ?? src.name ?? (typeof src === 'string' || src instanceof URL ? String(src).split(/[?#]/)[0].split('/').pop() : 'model');
+    return new Model(JSON.parse(this.core.add_model(name, bytes, o.matrices ? f32(o.matrices) : IDENTITY, o.lod !== false)));
+  }
 
   /** Move one instance. A matrix of zeros hides it */
-  setMatrix(mesh, matrix, instance = 0) { this.core.set_matrices(mesh, instance, f32(matrix)); }
+  setMatrix(mesh, matrix, instance = 0) { this.setMatrices(mesh, matrix, instance); }
   /** Move the instances from `first` on */
-  setMatrices(mesh, matrices, first = 0) { this.core.set_matrices(mesh, first, f32(matrices)); }
+  setMatrices(mesh, matrices, first = 0) { if (mesh instanceof Model) this.core.set_model_matrices(mesh.id, first, f32(matrices)); else this.core.set_matrices(mesh, first, f32(matrices)); }
   /** Move single instances of many meshes in one call, the fastest way: `at` = mesh, instance, mesh, instance, … and one matrix for each pair */
   setMatricesOf(at, matrices) { this.core.set_matrices_of(at instanceof Uint32Array ? at : new Uint32Array(at), f32(matrices)); }
   /** Colour and opacity of one instance, times those of the material: the way to animate them. Opacity needs `transparent` */
-  setTint(mesh, color, opacity = 1, instance = 0) { this.core.set_tints_of(new Uint32Array([mesh, instance]), new Float32Array([...color, opacity])); }
+  setTint(mesh, color, opacity = 1, instance = 0) { if (mesh instanceof Model) this.core.set_model_tint(mesh.id, instance, new Float32Array([...color, opacity])); else this.core.set_tints_of(new Uint32Array([mesh, instance]), new Float32Array([...color, opacity])); }
   /** The same for many: `at` = mesh, instance, … and four numbers (red, green, blue, opacity) for each pair */
   setTintsOf(at, rgba) { this.core.set_tints_of(at instanceof Uint32Array ? at : new Uint32Array(at), f32(rgba)); }
   setInstanceColors(mesh, colors, first = 0) { this.core.set_colors(mesh, first, f32(colors)); }
