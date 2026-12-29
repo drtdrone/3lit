@@ -1,6 +1,6 @@
 // Particle compute: inject (CPU spawns from the inbox), step (one thread per slot: acceleration, linear drag toward the wind,
 // collision planes that bounce or kill and may spawn splash particles into another system, ageing), compact (list of live slots
-// and the instance count of the indirect draw). Every spawn takes its slot from the system's head counter (ctl[4]).
+// and the instance count of the indirect draw). Sorting that list is particles_sort.wgsl. Every spawn takes its slot from the system's head counter (ctl[4]).
 struct Particle { p0: vec4<f32>, p1: vec4<f32>, p2: vec4<f32> }; // (pos, age), (vel, life), (size scale, seed, distance flown, 0)
 struct PartU {
   accel: vec4<f32>,  // xyz acceleration, w = dt
@@ -11,11 +11,11 @@ struct PartU {
   cnt: vec4<f32>,    // plane count, splash plane mask, frame seed, inbox count
   misc: vec4<f32>,   // capacity, splash target count, sort n_pow2, 0
   quad: vec4<f32>,   // quadratic drag k, breakup distance (0 = none), drag share before breakup, sideways kick at breakup
-  cam: vec4<f32>,    // camera eye position xyz (for back-to-front depth sorting)
+  cam: vec4<f32>,    // camera eye position xyz (read by particles_sort.wgsl)
   dcol: vec4<f32>,   // x = depth-buffer collision (>0 bounce, <0 kill, 0 off), y = prev_vp valid (0/1)
   prev_vp: mat4x4<f32>, // previous frame view_proj for scene depth-buffer collision
   // per splash target: (count, cone half-angle, along-surface share, start disc radius), (speed share min, max, off-surface speed min, max),
-  // (life min, max, size min, max), (target capacity, 0, 0, 0)
+  // (life min, max, size min, max), (target capacity, which child buffer, 0, 0)
   splash: array<vec4<f32>, 12>,
   planes: array<vec4<f32>, 32>, // per plane: (centre, bounce), (normal, friction), (u axis, half u; 0 = unbounded), (v axis, half v)
 };
@@ -24,7 +24,7 @@ struct PartU {
 @group(0) @binding(2) var<storage, read_write> ctl: array<atomic<u32>, 8>; // indirect draw (4 vertices, instances, 0, 0), head
 @group(0) @binding(3) var<storage, read> inbox: array<Particle>;
 @group(0) @binding(4) var<storage, read_write> alive: array<u32>;
-// Splash targets (rings and their control words); a missing target is a 1-slot dummy with capacity 0 in the uniform
+// Splash targets (rings and their control words), no buffer twice; a missing target is a 1-slot dummy no splash entry names
 @group(0) @binding(5) var<storage, read_write> child0: array<Particle>;
 @group(0) @binding(6) var<storage, read_write> child0_ctl: array<atomic<u32>, 8>;
 @group(0) @binding(7) var<storage, read_write> child1: array<Particle>;
@@ -32,7 +32,6 @@ struct PartU {
 @group(0) @binding(9) var<storage, read_write> child2: array<Particle>;
 @group(0) @binding(10) var<storage, read_write> child2_ctl: array<atomic<u32>, 8>;
 @group(0) @binding(11) var t_prev_depth: texture_depth_2d;
-@group(1) @binding(0) var<uniform> sort_p: vec4<u32>; // (j, k, 0, 0) for bitonic sort stage
 
 @compute @workgroup_size(64)
 fn inject(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -50,8 +49,9 @@ fn hash(a: u32) -> f32 {
 fn put_child(t: u32, q: Particle) {
   let cap = u32(pu.splash[t * 4u + 3u].x);
   if (cap == 0u) { return; }
-  if (t == 0u) { child0[atomicAdd(&child0_ctl[4], 1u) % cap] = q; }
-  else if (t == 1u) { child1[atomicAdd(&child1_ctl[4], 1u) % cap] = q; }
+  let c = u32(pu.splash[t * 4u + 3u].y);
+  if (c == 0u) { child0[atomicAdd(&child0_ctl[4], 1u) % cap] = q; }
+  else if (c == 1u) { child1[atomicAdd(&child1_ctl[4], 1u) % cap] = q; }
   else { child2[atomicAdd(&child2_ctl[4], 1u) % cap] = q; }
 }
 
@@ -172,43 +172,4 @@ fn compact(@builtin(global_invocation_id) id: vec3<u32>) {
   let q = parts[i];
   if (q.p0.w >= q.p1.w) { return; }
   alive[atomicAdd(&ctl[1], 1u)] = i;
-}
-
-const DEAD_SLOT: u32 = 0xFFFFFFFFu;
-
-fn sort_key(idx: u32) -> f32 {
-  if (idx == DEAD_SLOT) { return -1.0; }
-  let d = parts[idx].p0.xyz - pu.cam.xyz;
-  return dot(d, d);
-}
-
-@compute @workgroup_size(64)
-fn sort_init(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = id.x;
-  let n = u32(pu.misc.z);
-  if (i >= n) { return; }
-  let live = atomicLoad(&ctl[1]);
-  if (i >= live) { alive[i] = DEAD_SLOT; }
-}
-
-@compute @workgroup_size(64)
-fn sort_step(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = id.x;
-  let n = u32(pu.misc.z);
-  if (i >= n) { return; }
-  let j = sort_p.x;
-  let k = sort_p.y;
-  let ixj = i ^ j;
-  if (ixj > i && ixj < n) {
-    let a = alive[i];
-    let b = alive[ixj];
-    let da = sort_key(a);
-    let db = sort_key(b);
-    // Final merge (k == n) has (i & k) == 0 -> descending (far-to-near back-to-front).
-    let asc = (i & k) != 0u;
-    if ((asc && da > db) || (!asc && da < db)) {
-      alive[i] = b;
-      alive[ixj] = a;
-    }
-  }
 }

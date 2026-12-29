@@ -146,8 +146,30 @@ struct PartU {
     splash: [[f32; 4]; MAX_SPLASH * 4], planes: [[f32; 4]; MAX_PLANES * 4],
 }
 
-/// Max power-of-two capacity supported by GPU bitonic sort (65536 = 16 stages, 136 compare-swap passes)
+/// Max power-of-two capacity supported by GPU bitonic sort (65536 = 16 stages, 136 compare-swap steps in 45 dispatches)
 const MAX_SORT_CAP: u32 = 1 << 16;
+/// Slots one workgroup sorts in its own memory (BLOCK in particles_sort.wgsl)
+const SORT_BLOCK: u32 = 256;
+
+/// One dispatch of the bitonic sort. Steps that compare slots less than a block apart run together in workgroup memory,
+/// so the dispatches that wait for each other are few. The steps of a smaller sort are the first ones of a larger sort
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SortPass {
+    /// Drops the dead slots and sorts every block (stages up to k = SORT_BLOCK)
+    First,
+    /// One step of stage k that compares slots j apart (j >= SORT_BLOCK)
+    Far { j: u32, k: u32 },
+    /// The rest of stage k, inside the blocks
+    Block { k: u32 },
+}
+
+/// Dispatches that sort n slots (a power of two)
+fn sort_passes(n: u32) -> impl Iterator<Item = SortPass> {
+    let stages = (SORT_BLOCK.ilog2() + 1..=n.max(1).ilog2()).map(|b| 1u32 << b);
+    std::iter::once(SortPass::First).chain(stages.flat_map(|k| {
+        (SORT_BLOCK.ilog2()..k.ilog2()).rev().map(move |b| SortPass::Far { j: 1 << b, k }).chain(std::iter::once(SortPass::Block { k }))
+    }))
+}
 
 /// ctl buffer: indirect draw arguments (vertex count 4, instance count, first vertex, first instance), spawn head, 3 spare
 const CTL_INIT: [u32; 8] = [4, 0, 0, 0, 0, 0, 0, 0];
@@ -169,23 +191,38 @@ pub(crate) struct System {
     /// CPU spawns waiting for the next frame, and the GPU inbox they are copied to (grows when needed)
     stage: Vec<Slot>,
     inbox: wgpu::Buffer,
-    sim_bg: Option<wgpu::BindGroup>,
+    sim_bg: Option<SimBg>,
     /// One per `lightpoints::Side`
     draw_bg: [wgpu::BindGroup; 3],
     /// Time not yet simulated \[s\]
     dt: f32,
 }
 
-/// Pipelines shared by all systems (made on the first system)
-pub(crate) struct Kit {
+/// What each kernel of the simulation binds. They are apart so that no kernel names more than 8 storage buffers (the WebGPU
+/// default) and the sort, many dispatches in a row, writes one buffer only
+struct SimBg { feed: wgpu::BindGroup, step: wgpu::BindGroup, sort: wgpu::BindGroup }
+
+/// Compute half of the kit
+struct Sim {
     inject: wgpu::ComputePipeline,
     step: wgpu::ComputePipeline,
     compact: wgpu::ComputePipeline,
-    sort_init: wgpu::ComputePipeline,
-    sort_step: wgpu::ComputePipeline,
-    sim_bgl: wgpu::BindGroupLayout,
-    sort_bg: wgpu::BindGroup,
-    _sort_buf: wgpu::Buffer,
+    sort_block: wgpu::ComputePipeline,
+    sort_far: wgpu::ComputePipeline,
+    feed_bgl: wgpu::BindGroupLayout,
+    step_bgl: wgpu::BindGroupLayout,
+    sort_bgl: wgpu::BindGroupLayout,
+    /// The pass a dispatch runs (dynamic offset: 256 bytes per pass of `sort_passes`)
+    pass_bg: wgpu::BindGroup,
+    /// Bound in place of missing splash targets (one each: a buffer may not be bound for writing twice)
+    no_child: [(wgpu::Buffer, wgpu::Buffer); MAX_SPLASH],
+    /// 1x1 dummy depth texture when scene_copy is off
+    dummy_depth: wgpu::TextureView,
+}
+
+/// Pipelines shared by all systems (made on the first system)
+pub(crate) struct Kit {
+    sim: Sim,
     draw_bgl: wgpu::BindGroupLayout,
     /// (side, cloud base z, 0, 0) for each `lightpoints::Side`
     sides: [wgpu::Buffer; 3],
@@ -193,10 +230,6 @@ pub(crate) struct Kit {
     add: wgpu::RenderPipeline,
     alpha_half: wgpu::RenderPipeline,
     add_half: wgpu::RenderPipeline,
-    /// Bound in place of missing splash targets
-    no_child: (wgpu::Buffer, wgpu::Buffer),
-    /// 1x1 dummy depth texture when scene_copy is off
-    dummy_depth: wgpu::TextureView,
 }
 
 #[derive(Default)]
@@ -216,13 +249,15 @@ fn storage(device: &wgpu::Device, label: &str, size: u64, extra: wgpu::BufferUsa
     device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size.max(16), usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra, mapped_at_creation: false })
 }
 
+fn entry(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> { wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() } }
+
 impl Particles {
     pub fn is_empty(&self) -> bool { self.sys.is_empty() }
 
     #[allow(clippy::too_many_arguments)]
     pub fn add(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame_bgl: &wgpu::BindGroupLayout, grab_bgl: &wgpu::BindGroupLayout, shader_src: &str,
                format: wgpu::TextureFormat, msaa: u32, depth: wgpu::TextureFormat, capacity: u32, look: Look, forces: Forces) -> ParticlesId {
-        let kit = self.kit.get_or_insert_with(|| Kit::new(device, queue, frame_bgl, grab_bgl, shader_src, format, msaa, depth));
+        let kit = self.kit.get_or_insert_with(|| Kit::new(device, frame_bgl, grab_bgl, shader_src, format, msaa, depth));
         let cap = capacity.max(1);
         let slot = std::mem::size_of::<Slot>() as u64;
         // Fresh buffers are zeroed: age 0 >= life 0 means dead
@@ -288,6 +323,13 @@ impl Particles {
         for s in &mut self.sys { s.sim_bg = None; }
     }
 
+    /// Systems `s` splashes into, each once, in binding order (u32::MAX = none)
+    fn targets(&self, s: &System) -> [u32; MAX_SPLASH] {
+        let (mut t, mut n) = ([u32::MAX; MAX_SPLASH], 0);
+        for k in &s.splash { if !t.contains(&k.into.0) && self.sys.iter().any(|c| c.id == k.into.0) { t[n] = k.into.0; n += 1; } }
+        t
+    }
+
     fn uniform(&self, s: &System, dt: f32, inbox: u32, eye: glam::Vec3, prev_vp: Option<glam::Mat4>, dcol_on: bool) -> PartU {
         let (f, l) = (&s.forces, &s.look);
         let sort_n = s.cap.next_power_of_two().min(MAX_SORT_CAP);
@@ -314,13 +356,16 @@ impl Particles {
             n += 1;
         }
         u.cnt[0] = n as f32;
+        let targets = self.targets(s);
         let mut ns = 0;
         for k in &s.splash {
             let Some(c) = self.sys.iter().find(|c| c.id == k.into.0) else { continue };
             u.splash[ns * 4] = [k.count.max(0.0), k.spread, k.along.clamp(0.0, 1.0), k.radius.max(0.0)];
             u.splash[ns * 4 + 1] = [k.speed[0], k.speed[1], k.out[0], k.out[1]];
             u.splash[ns * 4 + 2] = [k.life[0], k.life[1], k.size[0], k.size[1]];
-            u.splash[ns * 4 + 3] = [c.cap as f32, 0.0, 0.0, 0.0];
+            // Entries that splash into the same system share its binding
+            let slot = targets.iter().position(|t| *t == c.id).unwrap_or(0);
+            u.splash[ns * 4 + 3] = [c.cap as f32, slot as f32, 0.0, 0.0];
             ns += 1;
         }
         if ns > 0 { u.cnt[1] = mask as f32; }
@@ -351,64 +396,37 @@ impl Particles {
             queue.write_buffer(&s.ubo, 0, bytemuck::bytes_of(&u));
             queue.write_buffer(&s.ctl, 4, bytemuck::bytes_of(&0u32)); // live count, refilled by compact
         }
-        let depth_v = prev_depth.unwrap_or(&kit.dummy_depth);
+        let depth_v = prev_depth.unwrap_or(&kit.sim.dummy_depth);
         for k in 0..self.sys.len() {
             if self.sys[k].sim_bg.is_some() { continue; }
             let s = &self.sys[k];
-            // Same order as the uniform's splash entries (targets that no longer exist are skipped in both)
-            let mut child = [(&kit.no_child.0, &kit.no_child.1); MAX_SPLASH];
-            for (j, c) in s.splash.iter().filter_map(|sp| self.sys.iter().find(|c| c.id == sp.into.0)).enumerate() { child[j] = (&c.buf, &c.ctl); }
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("particles-sim"), layout: &kit.sim_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: s.buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: s.ubo.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: s.ctl.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: s.inbox.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: s.alive.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: child[0].0.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: child[0].1.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: child[1].0.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 8, resource: child[1].1.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 9, resource: child[2].0.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 10, resource: child[2].1.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(depth_v) },
-                ] });
-            self.sys[k].sim_bg = Some(bg);
+            let targets = self.targets(s);
+            let child: [_; MAX_SPLASH] = std::array::from_fn(|j| self.sys.iter().find(|c| c.id == targets[j]).map_or((&kit.sim.no_child[j].0, &kit.sim.no_child[j].1), |c| (&c.buf, &c.ctl)));
+            let e = entry;
+            let feed = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("particles-feed"), layout: &kit.sim.feed_bgl,
+                entries: &[e(0, &s.buf), e(1, &s.ubo), e(2, &s.ctl), e(3, &s.inbox), e(4, &s.alive)] });
+            let step = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("particles-step"), layout: &kit.sim.step_bgl,
+                entries: &[e(0, &s.buf), e(1, &s.ubo), e(5, child[0].0), e(6, child[0].1), e(7, child[1].0), e(8, child[1].1), e(9, child[2].0), e(10, child[2].1),
+                    wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(depth_v) }] });
+            let sort = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("particles-sort"), layout: &kit.sim.sort_bgl,
+                entries: &[e(0, &s.buf), e(1, &s.ubo), e(2, &s.ctl), e(3, &s.alive)] });
+            self.sys[k].sim_bg = Some(SimBg { feed, step, sort });
         }
         let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("particles"), timestamp_writes: ts });
         for s in &mut self.sys {
             let Some(bg) = &s.sim_bg else { continue };
-            cp.set_bind_group(0, bg, &[]);
+            cp.set_bind_group(0, &bg.feed, &[]);
             let groups = s.cap.div_ceil(64);
-            if !s.stage.is_empty() { cp.set_pipeline(&kit.inject); cp.dispatch_workgroups((s.stage.len() as u32).div_ceil(64), 1, 1); }
+            if !s.stage.is_empty() { cp.set_pipeline(&kit.sim.inject); cp.dispatch_workgroups((s.stage.len() as u32).div_ceil(64), 1, 1); }
             if s.dt > 0.0 {
-                cp.set_pipeline(&kit.step);
+                cp.set_bind_group(0, &bg.step, &[]);
+                cp.set_pipeline(&kit.sim.step);
                 for _ in 0..(s.dt / MAX_STEP).ceil().max(1.0) as u32 { cp.dispatch_workgroups(groups, 1, 1); }
             }
-            cp.set_pipeline(&kit.compact);
+            cp.set_bind_group(0, &bg.feed, &[]);
+            cp.set_pipeline(&kit.sim.compact);
             cp.dispatch_workgroups(groups, 1, 1);
-            if s.sort && sort_on && s.cap <= MAX_SORT_CAP {
-                let n = s.cap.next_power_of_two();
-                if n >= 2 {
-                    let sg = n.div_ceil(64);
-                    cp.set_bind_group(1, &kit.sort_bg, &[0]);
-                    cp.set_pipeline(&kit.sort_init);
-                    cp.dispatch_workgroups(sg, 1, 1);
-                    cp.set_pipeline(&kit.sort_step);
-                    let mut idx = 0u32;
-                    let mut k = 2u32;
-                    while k <= n {
-                        let mut j = k >> 1;
-                        while j > 0 {
-                            cp.set_bind_group(1, &kit.sort_bg, &[idx * 256]);
-                            cp.dispatch_workgroups(sg, 1, 1);
-                            idx += 1;
-                            j >>= 1;
-                        }
-                        k <<= 1;
-                    }
-                }
-            }
+            if s.sort && sort_on && (2..=MAX_SORT_CAP).contains(&s.cap) { kit.sim.sort(&mut cp, &bg.sort, s.cap.next_power_of_two()); }
             s.stage.clear();
             s.dt = 0.0;
         }
@@ -441,48 +459,74 @@ impl Particles {
     pub fn slots(&self) -> u32 { self.sys.iter().map(|s| s.cap).sum() }
 }
 
+impl Sim {
+    fn new(device: &wgpu::Device) -> Self {
+        let c = wgpu::ShaderStages::COMPUTE;
+        let buf_entry = |n: u32, read_only: bool| wgpu::BindGroupLayoutEntry { binding: n, visibility: c,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None }, count: None };
+        let ubo_entry = |n: u32| wgpu::BindGroupLayoutEntry { binding: n, visibility: c,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None };
+        let bgl = |label: &str, entries: &[wgpu::BindGroupLayoutEntry]| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries });
+        let feed_bgl = bgl("particles-feed", &[buf_entry(0, false), ubo_entry(1), buf_entry(2, false), buf_entry(3, true), buf_entry(4, false)]);
+        let step_bgl = bgl("particles-step", &[buf_entry(0, false), ubo_entry(1),
+            buf_entry(5, false), buf_entry(6, false), buf_entry(7, false), buf_entry(8, false), buf_entry(9, false), buf_entry(10, false),
+            wgpu::BindGroupLayoutEntry { binding: 11, visibility: c, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None }]);
+        let sort_bgl = bgl("particles-sort", &[buf_entry(0, true), ubo_entry(1), buf_entry(2, true), buf_entry(3, false)]);
+        let pass_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("particles-sort-pass"),
+            entries: &[wgpu::BindGroupLayoutEntry { binding: 0, visibility: c, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(16) }, count: None }] });
+        let sim_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("particles-sim"), source: wgpu::ShaderSource::Wgsl(include_str!("particles_sim.wgsl").into()) });
+        let sort_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("particles-sort"), source: wgpu::ShaderSource::Wgsl(include_str!("particles_sort.wgsl").into()) });
+        let cpipe = |module: &wgpu::ShaderModule, entry: &str, groups: &[Option<&wgpu::BindGroupLayout>]| {
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(entry), bind_group_layouts: groups, immediate_size: 0 });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: Some(&layout), module, entry_point: Some(entry),
+                // Workgroup memory is filled before it is read
+                compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() }, cache: None })
+        };
+        // (j, k, first pass, 0) of every pass of the largest sort, one dynamic offset each
+        let passes: Vec<u32> = sort_passes(MAX_SORT_CAP).flat_map(|p| {
+            let mut slot = [0u32; 64];
+            slot[..3].copy_from_slice(&match p { SortPass::First => [0, 0, 1], SortPass::Far { j, k } => [j, k, 0], SortPass::Block { k } => [0, k, 0] });
+            slot
+        }).collect();
+        let pass_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("particles-sort-passes"), usage: wgpu::BufferUsages::UNIFORM, contents: bytemuck::cast_slice(&passes) });
+        let pass_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("particles-sort-pass"), layout: &pass_bgl, entries: &[wgpu::BindGroupEntry { binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &pass_buf, offset: 0, size: wgpu::BufferSize::new(16) }) }] });
+        let dummy_depth = device.create_texture(&wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some("particles-dummy-depth"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Depth32Float, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[] }).create_view(&Default::default());
+        let no_child = std::array::from_fn(|_| (storage(device, "particles-none", std::mem::size_of::<Slot>() as u64, wgpu::BufferUsages::empty()), storage(device, "particles-none-ctl", 32, wgpu::BufferUsages::empty())));
+        Sim {
+            inject: cpipe(&sim_mod, "inject", &[Some(&feed_bgl)]), step: cpipe(&sim_mod, "step", &[Some(&step_bgl)]), compact: cpipe(&sim_mod, "compact", &[Some(&feed_bgl)]),
+            sort_block: cpipe(&sort_mod, "sort_block", &[Some(&sort_bgl), Some(&pass_bgl)]), sort_far: cpipe(&sort_mod, "sort_far", &[Some(&sort_bgl), Some(&pass_bgl)]),
+            feed_bgl, step_bgl, sort_bgl, pass_bg, no_child, dummy_depth }
+    }
+
+    /// Sorts the first n slots of the live list (n = misc.z of the uniform)
+    fn sort(&self, cp: &mut wgpu::ComputePass, bg: &wgpu::BindGroup, n: u32) {
+        cp.set_bind_group(0, bg, &[]);
+        for (i, p) in sort_passes(n).enumerate() {
+            cp.set_bind_group(1, &self.pass_bg, &[i as u32 * 256]);
+            if let SortPass::Far { .. } = p {
+                cp.set_pipeline(&self.sort_far);
+                cp.dispatch_workgroups((n / 2).div_ceil(64), 1, 1);
+            } else {
+                cp.set_pipeline(&self.sort_block);
+                cp.dispatch_workgroups(n.div_ceil(SORT_BLOCK), 1, 1);
+            }
+        }
+    }
+}
+
 impl Kit {
     #[allow(clippy::too_many_arguments)]
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, frame_bgl: &wgpu::BindGroupLayout, grab_bgl: &wgpu::BindGroupLayout, shader_src: &str,
+    fn new(device: &wgpu::Device, frame_bgl: &wgpu::BindGroupLayout, grab_bgl: &wgpu::BindGroupLayout, shader_src: &str,
            format: wgpu::TextureFormat, msaa: u32, depth: wgpu::TextureFormat) -> Self {
         let buf_entry = |n: u32, vis: wgpu::ShaderStages, read_only: bool| wgpu::BindGroupLayoutEntry { binding: n, visibility: vis,
             ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None }, count: None };
         let ubo_entry = |n: u32, vis: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry { binding: n, visibility: vis,
             ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None };
-        let c = wgpu::ShaderStages::COMPUTE;
-        let sim_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("particles-sim"),
-            entries: &[buf_entry(0, c, false), ubo_entry(1, c), buf_entry(2, c, false), buf_entry(3, c, true), buf_entry(4, c, false),
-                buf_entry(5, c, false), buf_entry(6, c, false), buf_entry(7, c, false), buf_entry(8, c, false), buf_entry(9, c, false), buf_entry(10, c, false),
-                wgpu::BindGroupLayoutEntry { binding: 11, visibility: c, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None }] });
-        let sort_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("particles-sort"),
-            entries: &[wgpu::BindGroupLayoutEntry { binding: 0, visibility: c, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(16) }, count: None }] });
         let draw_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("particles-draw"),
             entries: &[buf_entry(30, wgpu::ShaderStages::VERTEX, true), ubo_entry(31, wgpu::ShaderStages::VERTEX_FRAGMENT), buf_entry(32, wgpu::ShaderStages::VERTEX, true), ubo_entry(33, wgpu::ShaderStages::VERTEX)] });
         let sides = [0.0f32, 1.0, 2.0].map(|side| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("particles-side"), usage: wgpu::BufferUsages::UNIFORM,
             contents: bytemuck::cast_slice(&[side, crate::clouds::Clouds::BASE, 0.0, 0.0]) }));
-        let sim_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("particles-sim"), source: wgpu::ShaderSource::Wgsl(include_str!("particles_sim.wgsl").into()) });
-        let sim_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&sim_bgl)], immediate_size: 0 });
-        let sort_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&sim_bgl), Some(&sort_bgl)], immediate_size: 0 });
-        let cpipe = |entry: &str, lo: &wgpu::PipelineLayout| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: Some(lo), module: &sim_mod,
-            entry_point: Some(entry), compilation_options: Default::default(), cache: None });
-        // Pre-populate all (j, k) bitonic sort stage uniforms (256-byte aligned dynamic slots) up to MAX_SORT_CAP
-        let mut sort_data = Vec::<u8>::new();
-        let mut k = 2u32;
-        while k <= MAX_SORT_CAP {
-            let mut j = k >> 1;
-            while j > 0 {
-                let mut slot = [0u8; 256];
-                slot[..16].copy_from_slice(bytemuck::cast_slice(&[j, k, 0u32, 0u32]));
-                sort_data.extend_from_slice(&slot);
-                j >>= 1;
-            }
-            k <<= 1;
-        }
-        let sort_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("particles-sort-params"), size: sort_data.len() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        queue.write_buffer(&sort_buf, 0, &sort_data);
-        let sort_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("particles-sort"), layout: &sort_bgl, entries: &[wgpu::BindGroupEntry { binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &sort_buf, offset: 0, size: wgpu::BufferSize::new(16) }) }] });
-        let dummy_depth = device.create_texture(&wgpu::TextureDescriptor { texture_binding_view_dimension: None, label: Some("particles-dummy-depth"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Depth32Float, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[] }).create_view(&Default::default());
         let src = format!("{shader_src}\n{}", include_str!("particles.wgsl"));
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("particles"), source: wgpu::ShaderSource::Wgsl(src.into()) });
         // group(2) is left to shader extensions (they may declare scene-copy bindings there); the particle shader reads the copy at group(3)
@@ -511,12 +555,60 @@ impl Kit {
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, cull_mode: None, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState { format: depth, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::GreaterEqual), stencil: Default::default(), bias: Default::default() }),
             multisample: Default::default(), multiview_mask: None, cache: None });
-        let no_child = (storage(device, "particles-none", std::mem::size_of::<Slot>() as u64, wgpu::BufferUsages::empty()), storage(device, "particles-none-ctl", 32, wgpu::BufferUsages::empty()));
-        queue.write_buffer(&no_child.1, 0, bytemuck::cast_slice(&CTL_INIT));
         Kit { alpha: pipe(wgpu::BlendState::ALPHA_BLENDING, "particles-alpha"), add: pipe(add, "particles-add"),
             alpha_half: pipe_half(alpha_half_blend, "particles-alpha-half"), add_half: pipe_half(add_half_blend, "particles-add-half"),
-            inject: cpipe("inject", &sim_layout), step: cpipe("step", &sim_layout), compact: cpipe("compact", &sim_layout),
-            sort_init: cpipe("sort_init", &sort_layout), sort_step: cpipe("sort_step", &sort_layout),
-            sim_bgl, sort_bg, _sort_buf: sort_buf, draw_bgl, sides, no_child, dummy_depth }
+            sim: Sim::new(device), draw_bgl, sides }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_smaller_sort_is_the_start_of_a_larger_one() {
+        let all: Vec<_> = sort_passes(MAX_SORT_CAP).collect();
+        for (n, dispatches) in [(2, 1), (256, 1), (512, 3), (1024, 6), (4096, 15), (MAX_SORT_CAP, 45)] {
+            let p: Vec<_> = sort_passes(n).collect();
+            assert_eq!(p.len(), dispatches, "{n} slots");
+            assert_eq!(p[..], all[..p.len()], "{n} slots");
+        }
+    }
+
+    /// Runs on a device with the WebGPU default limits, so the kernels also have to fit into those
+    #[test]
+    fn the_live_list_comes_out_far_to_near() {
+        let inst = wgpu::Instance::default();
+        let a = pollster::block_on(inst.request_adapter(&Default::default())).expect("adapter");
+        let (dev, q) = pollster::block_on(a.request_device(&Default::default())).expect("device");
+        assert_eq!(dev.limits().max_storage_buffers_per_shader_stage, 8);
+        let sim = Sim::new(&dev);
+        for (cap, live) in [(2u32, 2u32), (16, 5), (200, 200), (256, 0), (300, 299), (1024, 1000), (5000, 4321), (MAX_SORT_CAP, 60_000)] {
+            let n = cap.next_power_of_two();
+            // Every slot at another distance; the list starts shuffled, with old entries behind the live ones
+            let dist = |slot: u32| 1.0 + (slot as u64 * 7919 % 65_537) as f32 * 0.25;
+            let slots: Vec<Slot> = (0..cap).map(|k| Slot { p0: [3.0, 4.0 + dist(k), 5.0, 0.0], p1: [0.0; 4], p2: [0.0; 4] }).collect();
+            let list: Vec<u32> = (0..n).map(|k| if k < live { cap - 1 - k } else { k % cap }).collect();
+            let mut u: PartU = bytemuck::Zeroable::zeroed();
+            u.misc = [cap as f32, 0.0, n as f32, 0.0];
+            u.cam = [3.0, 4.0, 5.0, 0.0];
+            let make = |usage: wgpu::BufferUsages, contents: &[u8]| dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, usage, contents });
+            let st = wgpu::BufferUsages::STORAGE;
+            let (parts, alive) = (make(st, bytemuck::cast_slice(&slots)), make(st | wgpu::BufferUsages::COPY_SRC, bytemuck::cast_slice(&list)));
+            let (ubo, ctl) = (make(wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&u)), make(st, bytemuck::cast_slice(&[4u32, live, 0, 0, 0, 0, 0, 0])));
+            let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &sim.sort_bgl, entries: &[entry(0, &parts), entry(1, &ubo), entry(2, &ctl), entry(3, &alive)] });
+            let back = dev.create_buffer(&wgpu::BufferDescriptor { label: None, size: n as u64 * 4, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            let mut enc = dev.create_command_encoder(&Default::default());
+            sim.sort(&mut enc.begin_compute_pass(&Default::default()), &bg, n);
+            enc.copy_buffer_to_buffer(&alive, 0, &back, 0, n as u64 * 4);
+            q.submit([enc.finish()]);
+            back.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+            dev.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+            let got: Vec<u32> = bytemuck::cast_slice(&back.slice(..).get_mapped_range().expect("range")).to_vec();
+            let mut want = list[..live as usize].to_vec();
+            want.sort_by(|a, b| dist(*b).total_cmp(&dist(*a)));
+            assert!(got[..live as usize] == want[..], "{cap} slots, {live} live: wrong order");
+            assert!(got[live as usize..].iter().all(|v| *v == u32::MAX), "{cap} slots, {live} live: dead slots stayed in the list");
+        }
     }
 }

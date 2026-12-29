@@ -147,6 +147,20 @@ fn splash_spawns_into_the_target() {
     assert_eq!(g, 0, "a plane without splash must not throw particles");
 }
 
+/// Two kinds of splash into one system: both arrive (small and far apart, so the pixels count the particles)
+#[test]
+fn two_splashes_into_the_same_target() {
+    let s = Spawn { pos: [0.0, 0.0, 3.0], vel: [4.0, 0.0, 0.0], life: 5.0, size: 1.0 };
+    let thrown = |counts: &[f32]| glow_with(s, NO_G, 45, |r, id, green| {
+        r.set_particle_planes(id, &[wall(0.0, true)]);
+        let k: Vec<Splash> = counts.iter().map(|c| Splash { count: *c, spread: 1.2, speed: [0.5, 1.0], life: [3.0, 3.0], size: [0.4, 0.4], ..Splash::new(green) }).collect();
+        r.set_particle_splash(id, &k);
+    }).1;
+    let (one, two) = (thrown(&[4.0]), thrown(&[4.0, 12.0]));
+    eprintln!("one splash {one}, two splashes {two} green pixels");
+    assert!(one > 0 && two > one * 2, "the second splash must add particles ({one} then {two} green pixels)");
+}
+
 #[test]
 fn quadratic_drag_after_breakup() {
     // No gravity, 10 m/s along x, k = 0.5/m. No drag until 2 m flown (before = 0, no kick), then v ← v / (1 + k v dt)
