@@ -32,7 +32,7 @@ jobs:
       - name: Build
         run: cargo build --release --all-targets
       - name: Golden-image tests
-        run: cargo test --release
+        run: cargo test --release --no-fail-fast
       - name: Examples render headless
         shell: bash
         run: |
