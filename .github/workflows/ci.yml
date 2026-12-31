@@ -20,8 +20,8 @@ jobs:
           - os: macos-latest
           # Vulkan on the software rasteriser (lavapipe): frames are checked for being drawn.
           - os: ubuntu-24.04
-          # DX12 on WARP (software): frames are checked for being drawn.
-          - os: windows-2022
+          # DX12 on WARP (software): frames are checked for being drawn. The WARP of windows-2022 loses the device while drawing.
+          - os: windows-2025
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -29,8 +29,22 @@ jobs:
       - name: Install lavapipe
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1
+      # DXC makes the DX12 tests about twice as fast; without a dxcompiler.dll wgpu takes FXC, so the scene shader is compiled with that too
+      - name: Get DXC
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          curl -sfL -o dxc.zip https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.dxc/1.10.2611.19/microsoft.direct3d.dxc.1.10.2611.19.nupkg
+          7z e -y -o"$RUNNER_TEMP/dxc" dxc.zip build/native/bin/x64/dxcompiler.dll build/native/bin/x64/dxil.dll
+          rm dxc.zip
+          cygpath -w "$RUNNER_TEMP/dxc" >> "$GITHUB_PATH"
       - name: Build
         run: cargo build --release --all-targets
+      - name: Compile the scene shader with FXC
+        if: runner.os == 'Windows'
+        env:
+          WGPU_DX12_COMPILER: fxc
+        run: cargo test --release --lib warmed_pipelines_compile
       - name: Golden-image tests
         run: cargo test --release --no-fail-fast
       - name: Examples render headless

@@ -2691,10 +2691,8 @@ mod warm_tests {
     use super::*;
     use std::sync::atomic::Ordering;
 
-    /// What warm_with builds on another thread is all that a scene, its fading groups and an open sea draw with: nothing is left to build on
-    /// the draw thread, and the picture is the same as without warming
-    #[test]
-    fn warming_leaves_nothing_to_the_draw_thread() {
+    /// Blended and added quads, and what fades: a solid and an alpha-cut quad
+    fn quads() -> (Scene, Vec<crate::scene::Part>) {
         use crate::scene::{Env, Material, Part};
         let quad = |x: f32, mat: Material| {
             let v = |a: f32, b: f32| Vertex { pos: [x + a, 6.0, b + 1.0], nrm: [0.0, -1.0, 0.0], uv: [a, b], col: [1.0; 4], ext: [0.0; 4] };
@@ -2704,8 +2702,24 @@ mod warm_tests {
         let cut = Material { base: [0.6, 0.5, 0.3, 1.0], cut: 0.5, double: true, ..Default::default() };
         let glow = Material { base: [0.2, 0.3, 0.9, 0.5], blend: true, unlit: true, display: true, ..Default::default() };
         let add = Material { add: true, blend: false, ..glow.clone() };
-        let scene = Scene { env: Some(Env { shadow: false, ..Default::default() }), parts: vec![quad(0.0, glow), quad(1.8, add)], ..Default::default() };
-        let fades = || vec![quad(-1.8, solid.clone()), quad(-3.6, cut.clone())];
+        (Scene { env: Some(Env { shadow: false, ..Default::default() }), parts: vec![quad(0.0, glow), quad(1.8, add)], ..Default::default() }, vec![quad(-1.8, solid), quad(-3.6, cut)])
+    }
+
+    /// The scene shader compiles for these and for an open sea. Nothing is drawn, so FXC can be checked on WARP: that crashes in its own
+    /// shader translation when the next test draws with what FXC made
+    #[test]
+    fn warmed_pipelines_compile() {
+        let (scene, fades) = quads();
+        let w = Renderer::new_headless((64, 64), &Options::default()).unwrap().warm_with(&scene, WarmExtra { fades: &fades, sea: true });
+        assert!(w.run(None, None, &|| {}).pipes.len() > 4);
+    }
+
+    /// What warm_with builds on another thread is all that a scene, its fading groups and an open sea draw with: nothing is left to build on
+    /// the draw thread, and the picture is the same as without warming
+    #[test]
+    fn warming_leaves_nothing_to_the_draw_thread() {
+        let (scene, _) = quads();
+        let fades = || quads().1;
         let view = View { view_proj: Mat4::perspective_infinite_reverse_rh(1.1, 1.5, 0.1) * Mat4::look_to_rh(Vec3::new(0.0, 0.0, 1.0), Vec3::Y, Vec3::Z), eye: Vec3::new(0.0, 0.0, 1.0), fwd: Vec3::Y, focus: Vec3::Y, fov_y: 1.1 };
         let shot = |r: &mut Renderer, warm: bool| {
             if warm {
