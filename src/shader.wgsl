@@ -1318,10 +1318,14 @@ fn sea_trails(q: vec2<f32>, deep: f32) -> Trails {
       let t = 0.8 * f32(i); let s = smoothstep(0.0, hi - lo, f);
       // What each moment has left by now; the largest counts, rounded off so that no moment shows as a line
       let left = s * 1.0 * left_of(t, 2.4 * brew.y, 9.2, 0.06); let l2 = left * left;
-      o.share[wave] += l2 * l2;
+      // Never write part of a vector by a variable index (o.share[wave]): on Vulkan with an NVIDIA GPU such writes got lost in this loop, and FXC (DX12) does not compile it
+      if (wave == 0) { o.share.x += l2 * l2; } else { o.share.y += l2 * l2; }
       milk += 0.45 * brew.x * s * exp(-t / (2.8 * brew.z));
       if (i == 0) { o.crest = s; }
-    } else if (last > 0.0) { age[wave] = 0.8 * (f32(i - 1) + last / (last - f)); }
+    } else if (last > 0.0) {
+      let since = 0.8 * (f32(i - 1) + last / (last - f));
+      if (wave == 0) { age.x = since; } else { age.y = since; }
+    }
     last = f;
   }
   o.share = min(sqrt(sqrt(o.share)) * brew.x, vec2<f32>(0.95));
@@ -1359,10 +1363,13 @@ fn sea_dash(q: vec2<f32>, rk: vec3<f32>) -> Trails {
       let t = 0.9 * f32(i); let s = smoothstep(0.0, hi - lo, f);
       let out = far * (0.25 + 0.75 * (1.0 - exp(-t / 1.6)));
       let left = s * 1.15 * left_of(t, 2.6 * brew.y, 7.0, 0.07) * (1.0 - smoothstep(0.35 * out, out, e)); let l2 = left * left;
-      o.share[wave] += l2 * l2;
+      if (wave == 0) { o.share.x += l2 * l2; } else { o.share.y += l2 * l2; }
       milk += 0.7 * brew.x * s * exp(-t / (2.5 * brew.z)) * (1.0 - smoothstep(0.2 * out, 0.9 * out, e));
       if (i == 0) { o.crest = s * (1.0 - smoothstep(0.1, 0.45, e / far)); }
-    } else if (last > 0.0) { age[wave] = 0.9 * (f32(i - 1) + last / (last - f)); }
+    } else if (last > 0.0) {
+      let since = 0.9 * (f32(i - 1) + last / (last - f));
+      if (wave == 0) { age.x = since; } else { age.y = since; }
+    }
     last = f;
   }
   let much = faces * min(fr.sea.rocks[1].z, 1.5) * smoothstep(0.03, 0.15, sg);
