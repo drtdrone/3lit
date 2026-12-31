@@ -8,6 +8,10 @@ use trilit::scene::{Env, Material, Part, Scene, Vertex};
 
 #[test]
 fn last_pass_has_a_time() {
+    // Some GPUs have no timestamps, such as the paravirtual one of a macOS virtual machine: gpu_ms then stays NaN, as documented
+    let (adapter, ..) = trilit::backend::gpu::open(&trilit::backend::gpu::instance(None), None, false, false).expect("device");
+    let timed = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+    if !timed { eprintln!("{} has no timestamps", adapter.get_info().name); }
     for copy in [false, true] {
         let mut r = Renderer::new_headless((1280, 720), &Options::default()).expect("renderer");
         r.set_scene_copy(copy);
@@ -23,6 +27,7 @@ fn last_pass_has_a_time() {
             if i == 0 && r.gpu_ms.is_nan() { continue; }
             if i >= 20 { n += 1; let t = r.gpu_pass[Pass::Scene as usize]; if t > 0.0 && r.gpu_ms >= t { got += 1; } }
         }
+        if !timed { assert!(r.gpu_ms.is_nan() && got == 0, "times without timestamps"); continue; }
         assert!(got == n, "scene pass time in {got} of {n} frames (scene copy {copy})");
     }
 }
