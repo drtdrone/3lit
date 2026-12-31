@@ -2123,6 +2123,13 @@ fn rip(p: vec2<f32>) -> vec2<f32> {
 }
 fn fnoise(p: vec2<f32>) -> f32 { return 0.5 + 0.5 * sin(p.x * 2.3 + sin(p.y * 1.7)) * sin(p.y * 2.9 + sin(p.x * 1.3)); }
 fn rh(c: vec2<f32>) -> f32 { return fract(sin(dot(c, vec2<f32>(127.1, 311.7))) * 43758.5453); }
+// Whole-number hash (0..1), the same on every GPU. A sine hash is not: it rounds differently from one GPU to the next
+fn ih(c: vec2<i32>) -> f32 {
+  let u = bitcast<vec2<u32>>(c);
+  var h = (u.x * 0x8da6b343u) ^ (u.y * 0xd8163841u);
+  h = (h ^ (h >> 13u)) * 0x5bd1e995u; h = (h ^ (h >> 15u)) * 0x27d4eb2du;
+  return f32((h ^ (h >> 16u)) >> 8u) / 16777216.0;
+}
 // Welded wire mesh (Material::wire): coverage of the wires at world point p on a face with normal n (1 = wire, 0 = gap).
 // Vertical wires run along the face's horizontal tangent, horizontal wires up world z. Past the pixel size the coverage
 // blends to the mesh's average (1.6 x wire / pitch, a little denser than geometric to read like the web build's film)
@@ -2156,7 +2163,8 @@ fn pane_normal(n: vec3<f32>, p: vec3<f32>, size: vec2<f32>, tilt: f32, bow: f32)
   let k = 1.0 - smoothstep(0.25, 0.5, max(fwidth(q.x), fwidth(q.y)));
   let c = floor(q);
   let f = fract(q) * 2.0 - 1.0;
-  let h = vec3<f32>(rh(c), rh(c + vec2<f32>(17.3, 5.1)), rh(c + vec2<f32>(3.7, 29.9))) * 2.0 - 1.0;
+  let ci = vec2<i32>(c);
+  let h = vec3<f32>(ih(ci), ih(ci + vec2<i32>(1733, 511)), ih(ci + vec2<i32>(371, 2999))) * 2.0 - 1.0;
   let d = h.xy * tilt + f * bow * (0.8 + 0.2 * h.z);
   return normalize(n + (t * d.x + b * d.y) * k);
 }
