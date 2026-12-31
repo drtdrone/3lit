@@ -12,6 +12,7 @@ jobs:
   test:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
@@ -20,7 +21,7 @@ jobs:
           - os: macos-latest
           # Vulkan on the software rasteriser (lavapipe): frames are checked for being drawn.
           - os: ubuntu-24.04
-          # DX12 on WARP (software): frames are checked for being drawn. The WARP of windows-2022 loses the device while drawing.
+          # DX12 on WARP (software): frames are checked for being drawn. WARP comes from nuget: the one in Windows hangs or crashes in its shader optimiser.
           - os: windows-2025
     steps:
       - uses: actions/checkout@v4
@@ -30,16 +31,29 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1
       # DXC makes the DX12 tests about twice as fast; without a dxcompiler.dll wgpu takes FXC, so the scene shader is compiled with that too
-      - name: Get DXC
+      - name: Get DXC and WARP
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          curl -sfL -o dxc.zip https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.dxc/1.10.2611.19/microsoft.direct3d.dxc.1.10.2611.19.nupkg
-          7z e -y -o"$RUNNER_TEMP/dxc" dxc.zip build/native/bin/x64/dxcompiler.dll build/native/bin/x64/dxil.dll
-          rm dxc.zip
-          cygpath -w "$RUNNER_TEMP/dxc" >> "$GITHUB_PATH"
+          get() { curl -sfL --retry 3 -o p.zip https://api.nuget.org/v3-flatcontainer/$1/$2/$1.$2.nupkg; 7z x -y -o"$RUNNER_TEMP/$1.$2" p.zip > /dev/null; rm p.zip; }
+          get microsoft.direct3d.dxc 1.10.2611.19
+          get microsoft.direct3d.warp 1.0.23
+          get microsoft.direct3d.warp 1.0.19
+          cygpath -w "$RUNNER_TEMP/microsoft.direct3d.dxc.1.10.2611.19/build/native/bin/x64" >> "$GITHUB_PATH"
       - name: Build
         run: cargo build --release --all-targets
+      # A d3d10warp.dll beside a program is used instead of the one in Windows. No version passes everything: 1.0.21 to 1.0.23 leave out an
+      # indirect draw that follows another draw in the same pass (particles), 1.0.18 to 1.0.20 lose the device in indoor scenes
+      - name: Put WARP beside the programs
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          warp() { cp "$RUNNER_TEMP/microsoft.direct3d.warp.$1/build/native/bin/x64/d3d10warp.dll" "$2/"; }
+          find target/release -name '*.exe' -printf '%h\n' | sort -u | while read -r d; do warp 1.0.23 "$d"; done
+          for t in particles clouds_above; do
+            exe=$(cargo test --release --test $t --no-run 2>&1 | grep -oE 'target[^)]*\.exe' | tr '\\' '/')
+            warp 1.0.19 "$(dirname "$exe")"
+          done
       - name: Compile the scene shader with FXC
         if: runner.os == 'Windows'
         env:

@@ -1,0 +1,2 @@
+# Shader sources are searched and patched as text: the same line ends on every system
+* text=auto eol=lf
